@@ -62,3 +62,19 @@ class VendorLowStockView(_VendorAnalyticsView):
     def get(self, request, *args, **kwargs):
         payload = vendor_services.build_low_stock(self._vendor_profile(request))
         return api_response(data=payload)
+
+
+class VendorCategoryBreakdownView(_VendorAnalyticsView):
+    """``GET /api/v1/vendor/dashboard/category-breakdown/?range=7d|30d|90d``.
+
+    Returns a pie-chart-friendly slice list representing the vendor's
+    revenue mix across product categories over the selected window. See
+    ``vendor_services.build_category_breakdown`` for the payload contract.
+    """
+
+    def get(self, request, *args, **kwargs):
+        window = vendor_services.parse_range(request)
+        payload = vendor_services.build_category_breakdown(
+            self._vendor_profile(request), window
+        )
+        return api_response(data=payload)

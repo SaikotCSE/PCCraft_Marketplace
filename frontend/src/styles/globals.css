@@ -100,3 +100,88 @@ h1, h2, h3, h4, h5, h6 {
            focus-visible:ring-accent-500 transition-all duration-200 ease-in-out;
   }
 }
+
+/* ──────────────────────────────────────────────────────────────
+   Animation primitives — used by the vendor dashboard's reveal
+   micro-interactions (cards stagger in, low-stock rows slide).
+   All keyframes respect `prefers-reduced-motion`.
+   ────────────────────────────────────────────────────────────── */
+@keyframes pccraft-fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pccraft-slide-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-12px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes pccraft-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes pccraft-pulse-dot {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.6);
+    opacity: 0.4;
+  }
+}
+
+@layer utilities {
+  .animate-pccraft-fade-up {
+    animation: pccraft-fade-up 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .animate-pccraft-slide-in {
+    animation: pccraft-slide-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .animate-pccraft-shimmer {
+    background: linear-gradient(
+      90deg,
+      rgba(226, 232, 240, 0.6) 0%,
+      rgba(241, 245, 249, 1) 50%,
+      rgba(226, 232, 240, 0.6) 100%
+    );
+    background-size: 200% 100%;
+    animation: pccraft-shimmer 1.6s linear infinite;
+  }
+  .animate-pccraft-pulse-dot {
+    animation: pccraft-pulse-dot 1.8s ease-in-out infinite;
+  }
+
+  /* Stagger helpers — applied via inline style for index, or via these
+     named delays for the dashboard sections. */
+  .pccraft-delay-1 { animation-delay: 60ms; }
+  .pccraft-delay-2 { animation-delay: 120ms; }
+  .pccraft-delay-3 { animation-delay: 180ms; }
+  .pccraft-delay-4 { animation-delay: 240ms; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pccraft-fade-up,
+  .animate-pccraft-slide-in,
+  .animate-pccraft-shimmer,
+  .animate-pccraft-pulse-dot {
+    animation: none !important;
+  }
+}

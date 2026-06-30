@@ -312,6 +312,96 @@ def build_low_stock(vendor_profile: VendorProfile) -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Category breakdown (pie chart series)
+# ---------------------------------------------------------------------------
+# Hard ceiling on the number of slices the frontend will draw. Anything past
+# this collapses into an "Other" bucket so the chart stays legible.
+_CATEGORY_PIE_LIMIT = 8
+
+
+def build_category_breakdown(
+    vendor_profile: VendorProfile, window: RangeWindow
+) -> List[dict]:
+    """Return the vendor's category sales mix for the given window.
+
+    Each row is shaped for direct consumption by a Recharts ``PieChart``::
+
+        {
+            "name":        "Graphics Cards",  # category name, or "Uncategorised"
+            "category_id": 12,               # null for the "Uncategorised" bucket
+            "units":       42,               # total quantity sold
+            "revenue":     1250000.0,        # revenue in BDT
+            "percentage":  34.5,             # share of total revenue, 0-100
+        }
+
+    Categories with zero sales are not included — the pie simply has fewer
+    slices. Categories beyond ``_CATEGORY_PIE_LIMIT`` are merged into a single
+    ``"Other"`` slice so the chart never blows up to dozens of tiny wedges.
+    """
+    rows = (
+        OrderItem.objects
+        .filter(
+            vendor=vendor_profile,
+            order__created_at__date__gte=window.start,
+            order__created_at__date__lte=window.end,
+            order_id__in=_paid_order_ids(),
+        )
+        .values("product__category_id", "product__category__name")
+        .annotate(
+            units=Coalesce(
+                Sum("quantity"),
+                Value(0),
+                output_field=DecimalField(),
+            ),
+            revenue=Coalesce(
+                Sum(F("unit_price") * F("quantity"), output_field=DecimalField()),
+                Value(Decimal("0")),
+                output_field=DecimalField(),
+            ),
+        )
+        .order_by("-revenue")
+    )
+
+    raw: List[dict] = []
+    for row in rows:
+        # ``order_by("-revenue")`` keeps NULL revenue last; skip empties so the
+        # chart only contains categories that actually sold something.
+        revenue_value = row["revenue"] or Decimal("0")
+        if revenue_value <= 0:
+            continue
+        raw.append({
+            "category_id": row["product__category_id"],
+            "name": row["product__category__name"] or "Uncategorised",
+            "units": int(row["units"] or 0),
+            "revenue": _coerce_float(revenue_value),
+        })
+
+    if not raw:
+        return []
+
+    # Collapse the tail into a single "Other" bucket so the slice count is
+    # bounded regardless of how sprawling the catalog is.
+    total_revenue = sum(item["revenue"] for item in raw)
+    if total_revenue <= 0:
+        return []
+
+    if len(raw) > _CATEGORY_PIE_LIMIT:
+        head = raw[: _CATEGORY_PIE_LIMIT - 1]
+        tail = raw[_CATEGORY_PIE_LIMIT - 1 :]
+        head.append({
+            "category_id": None,
+            "name": "Other",
+            "units": sum(item["units"] for item in tail),
+            "revenue": sum(item["revenue"] for item in tail),
+        })
+        raw = head
+
+    for item in raw:
+        item["percentage"] = round((item["revenue"] / total_revenue) * 100, 1)
+    return raw
+
+
+# ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 def _paid_order_ids():

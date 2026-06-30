@@ -22,6 +22,8 @@ export const vendorService = {
     api.get('/vendor/dashboard/top-products/', { params }).then(unwrap),
   dashboardLowStock: () =>
     api.get('/vendor/dashboard/low-stock/').then(unwrap),
+  dashboardCategoryBreakdown: (params = {}) =>
+    api.get('/vendor/dashboard/category-breakdown/', { params }).then(unwrap),
 
   // ---- vendor product writes ----
   createProduct: (payload) => api.post('/vendor/products/', payload).then(unwrap),

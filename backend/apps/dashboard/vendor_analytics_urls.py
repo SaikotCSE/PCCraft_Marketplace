@@ -27,4 +27,9 @@ urlpatterns: list = [
         vendor_views.VendorLowStockView.as_view(),
         name="low-stock",
     ),
-]
+    path(
+        "category-breakdown/",
+        vendor_views.VendorCategoryBreakdownView.as_view(),
+        name="category-breakdown",
+    ),
+]  # noqa: E800
