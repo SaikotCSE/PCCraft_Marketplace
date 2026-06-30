@@ -20,7 +20,9 @@
 //
 // Auth state lives in Zustand (useAuthStore). API calls always go
 // through the centralized axiosInstance — never raw fetch.
+import { useEffect } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import toast from 'react-hot-toast';
 import {
   BarChart3,
   Store,
@@ -96,6 +98,18 @@ export default function VendorShell() {
   // pending page rather than rendering the shell blank.
   const isApproved = Boolean(user?.vendor_meta?.is_approved);
   const isVendor = Boolean(user?.vendor_meta);
+
+  // Surface a visible toast the first time a vendor lands here without
+  // approval, so the "I clicked Vendor Dashboard and nothing happened"
+  // bug can no longer happen silently.
+  useEffect(() => {
+    if (isVendor && !isApproved) {
+      toast(
+        'Your vendor application is still pending review — the dashboard will unlock once an admin approves you.',
+        { id: 'vendor-pending', icon: '⏳', duration: 5000 },
+      );
+    }
+  }, [isApproved, isVendor]);
 
   const handleLogout = async () => {
     await logout();

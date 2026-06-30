@@ -416,9 +416,14 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "gender",
             "avatar",
             "is_active",
+            "is_verified",
             "date_joined",
         )
-        read_only_fields = ("id", "email", "role", "is_active", "date_joined")
+        # ``is_verified`` is server-managed (OTP flow / admin override),
+        # but the frontend needs the live value on every /auth/profile/
+        # read so role gates and toasts reflect reality instead of the
+        # stale claim baked into the access token at login time.
+        read_only_fields = ("id", "email", "role", "is_active", "is_verified", "date_joined")
 
     def validate_phone(self, value: str) -> str:
         if not value:

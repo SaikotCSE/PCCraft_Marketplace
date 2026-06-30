@@ -622,7 +622,17 @@ class ProfileView(APIView):
     def get(self, request: Request) -> Response:
         user = request.user
         if user.role == UserRole.VENDOR:
-            data = VendorProfileSerializer(self._vendor_profile(user)).data
+            # VendorProfileSerializer only carries store/business fields;
+            # the frontend's auth store also needs the live User claims
+            # (`role`, `is_verified`, `email`, `is_active`) on every read
+            # so role/verification gates don't drift against the stale
+            # claims baked into the access token at login time. We merge
+            # both shapes here so the response is self-contained — the
+            # PATCH path below stays unaffected and only touches the
+            # vendor-side fields the vendor is allowed to edit.
+            vendor_data = VendorProfileSerializer(self._vendor_profile(user)).data
+            user_data = UserProfileSerializer(user).data
+            data = {**user_data, **vendor_data}
         else:
             data = UserProfileSerializer(user).data
         return api_response(data=data, status=status.HTTP_200_OK)

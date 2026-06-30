@@ -30,14 +30,21 @@ export const useAuthStore = create(
     accessToken: initialTokens.accessToken || null,
     refreshToken: initialTokens.refreshToken || null,
     isAuthenticated: Boolean(initialTokens.accessToken),
+    // `role` is intentionally a computed alias for `user.role` — not a
+    // separate field. Storing it independently used to let it go stale
+    // (e.g. localStorage said `customer` while the server had promoted
+    // the user to `vendor`), which caused silent "That page isn't
+    // available for vendor accounts" toasts even when the dropdown
+    // rendered the vendor menu. Keep the field so existing selectors
+    // keep working, but always reflect `user.role` exactly.
     role: tokenStorage.readUser()?.role || null,
     isLoading: false,
     error: null,
 
     // ----- computed (selectors) -----
-    isCustomer: () => get().role === 'customer',
-    isVendor: () => get().role === 'vendor',
-    isAdmin: () => get().role === 'admin',
+    isCustomer: () => get().user?.role === 'customer',
+    isVendor: () => get().user?.role === 'vendor',
+    isAdmin: () => get().user?.role === 'admin',
     isVerified: () => Boolean(get().user?.is_verified),
 
     // ----- mutators -----
@@ -53,15 +60,39 @@ export const useAuthStore = create(
         accessToken: access,
         refreshToken: refresh,
         isAuthenticated: Boolean(access),
-        role: user?.role || null,
+        // Always derive from the user blob so role can never go stale
+        // relative to the server-authoritative user record.
+        role: user?.role ?? null,
         error: null,
       });
     },
 
-    /** Update only the user record (e.g. after /profile fetch). */
+    /**
+     * Update only the user record (e.g. after /profile fetch).
+     *
+     * IMPORTANT: this **merges** fields into the existing user record
+     * instead of wholesale-replacing it. A vendor profile response, for
+     * example, only carries store/business fields — replacing the in-
+     * memory user with that blob would silently drop `role`,
+     * `is_verified`, `email`, etc. and trip every protected-route gate.
+     * Anything the server sends overrides the previous value; anything
+     * the server omits is preserved from `prev.user`. `tokenStorage`
+     * stores the same merged blob so a page reload sees the same view.
+     */
     setUser: (user) => {
-      tokenStorage.writeUser(user);
-      set({ user, role: user?.role || get().role });
+      set((prev) => {
+        const prevUser = prev.user || {};
+        const incoming = user || {};
+        const merged = { ...prevUser, ...incoming };
+        tokenStorage.writeUser(merged);
+        return {
+          user: merged,
+          // Keep `role` in lockstep with `user.role`. Same fallback
+          // policy as before: trust the server, fall back to prev,
+          // last-ditch null.
+          role: merged.role ?? prev.role ?? null,
+        };
+      });
     },
 
     /** Update tokens after a successful refresh. */
