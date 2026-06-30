@@ -8,7 +8,17 @@
 // All actions go through returnService.{listVendorReturns,reviewReturn,markReceived}.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, Loader2, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Loader2,
+  Search,
+  X,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { returnService } from '@services/returnService';
@@ -46,6 +56,10 @@ const VendorReturnsPage = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
+  const [search, setSearch] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortNewest, setSortNewest] = useState(true);
   const [expandedId, setExpandedId] = useState(null);
   const [busyId, setBusyId] = useState(null);
 
@@ -70,6 +84,72 @@ const VendorReturnsPage = () => {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Debounced free-text search.
+  const [appliedSearch, setAppliedSearch] = useState('');
+  useEffect(() => {
+    const t = setTimeout(
+      () => setAppliedSearch(search.trim().toLowerCase()),
+      250,
+    );
+    return () => clearTimeout(t);
+  }, [search]);
+
+  // Counts follow the *currently fetched* set (i.e. the tab) so the
+  // badges stay responsive. Search/date/sort narrow further client-side.
+  const counts = useMemo(() => {
+    const c = { total: returns.length };
+    for (const r of returns) {
+      c[r.status] = (c[r.status] || 0) + 1;
+    }
+    return c;
+  }, [returns]);
+
+  const visibleRows = useMemo(() => {
+    const inDateRange = (iso) => {
+      if (!iso) return true;
+      const t = new Date(iso).getTime();
+      if (Number.isNaN(t)) return true;
+      if (dateFrom && t < new Date(dateFrom).getTime()) return false;
+      if (dateTo) {
+        // Treat dateTo as inclusive end-of-day.
+        const end = new Date(dateTo).getTime() + 24 * 60 * 60 * 1000 - 1;
+        if (t > end) return false;
+      }
+      return true;
+    };
+
+    const filtered = returns.filter((r) => {
+      if (!inDateRange(r.created_at)) return false;
+      if (!appliedSearch) return true;
+      const haystacks = [
+        r.return_number,
+        r.order_number,
+        r.order_item?.order?.order_number,
+        r.order?.order_number,
+        r.customer_name,
+        r.customer?.full_name,
+        r.product_name_snapshot,
+        r.order_item?.product_name_snapshot,
+      ];
+      return haystacks.some(
+        (h) => typeof h === 'string' && h.toLowerCase().includes(appliedSearch),
+      );
+    });
+
+    const ts = (r) => new Date(r.created_at || 0).getTime();
+    return [...filtered].sort((a, b) =>
+      sortNewest ? ts(b) - ts(a) : ts(a) - ts(b),
+    );
+  }, [returns, appliedSearch, dateFrom, dateTo, sortNewest]);
+
+  const filtersActive = Boolean(search || dateFrom || dateTo);
+  const clearFilters = () => {
+    setSearch('');
+    setDateFrom('');
+    setDateTo('');
+    setSortNewest(true);
+  };
 
   const setReviewFor = (id, patch) =>
     setReviewState((p) => ({ ...p, [id]: { action: 'APPROVED', notes: '', rejection: '', ...(p[id] || {}), ...patch } }));
@@ -126,14 +206,6 @@ const VendorReturnsPage = () => {
     }
   };
 
-  const counts = useMemo(() => {
-    const c = { total: returns.length };
-    for (const r of returns) {
-      c[r.status] = (c[r.status] || 0) + 1;
-    }
-    return c;
-  }, [returns]);
-
   return (
     <section className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
       <div className="mb-6 flex flex-wrap items-end justify-between gap-3">
@@ -147,7 +219,7 @@ const VendorReturnsPage = () => {
         </div>
       </div>
 
-      {/* Status filter */}
+      {/* Status tabs (counts reflect the fetched page only). */}
       <div className="mb-4 flex flex-wrap gap-2">
         {STATUS_FILTERS.map((f) => {
           const active = statusFilter === f.value;
@@ -172,6 +244,58 @@ const VendorReturnsPage = () => {
         })}
       </div>
 
+      {/* Filter bar */}
+      <form
+        onSubmit={(e) => e.preventDefault()}
+        className="mb-6 flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3"
+      >
+        <div className="relative min-w-[220px] flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-text-secondary" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search return #, order #, customer, or product…"
+            className="w-full rounded-md border border-border bg-surface py-1.5 pl-8 pr-3 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
+          />
+        </div>
+
+        <DateField label="From" value={dateFrom} onChange={setDateFrom} />
+        <DateField label="To" value={dateTo} onChange={setDateTo} />
+
+        <button
+          type="button"
+          onClick={() => setSortNewest((v) => !v)}
+          aria-pressed={sortNewest}
+          title={sortNewest ? 'Showing newest first' : 'Showing oldest first'}
+          className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-100"
+        >
+          {sortNewest ? (
+            <>
+              <ArrowDown className="h-3.5 w-3.5" /> Newest first
+            </>
+          ) : (
+            <>
+              <ArrowUp className="h-3.5 w-3.5" /> Oldest first
+            </>
+          )}
+        </button>
+
+        {filtersActive && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-100"
+          >
+            <X className="h-3 w-3" /> Clear
+          </button>
+        )}
+
+        <span className="ml-auto text-xs text-text-secondary">
+          {visibleRows.length} of {returns.length} return{returns.length === 1 ? '' : 's'}
+        </span>
+      </form>
+
       {loading ? (
         <div className="space-y-3">
           {[...Array(4)].map((_, i) => (
@@ -182,10 +306,16 @@ const VendorReturnsPage = () => {
         <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">
           {error}
         </div>
-      ) : returns.length === 0 ? (
+      ) : visibleRows.length === 0 ? (
         <EmptyState
-          title="No return requests"
-          description="When a customer requests a return for one of your products, it'll show up here."
+          title={filtersActive ? 'No returns match your filters' : 'No return requests'}
+          description={
+            filtersActive
+              ? 'Try clearing the search or date range.'
+              : "When a customer requests a return for one of your products, it'll show up here."
+          }
+          actionLabel={filtersActive ? 'Clear filters' : null}
+          onAction={filtersActive ? clearFilters : undefined}
         />
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-surface shadow-sm">
@@ -203,7 +333,7 @@ const VendorReturnsPage = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {returns.map((r) => {
+              {visibleRows.map((r) => {
                 const expanded = expandedId === r.id;
                 const rs = reviewState[r.id] || { action: 'APPROVED', notes: '', rejection: '' };
                 const evidence = r.evidence || r.evidence_items || [];
@@ -418,5 +548,19 @@ const FragmentRow = ({
     </>
   );
 };
+
+// ── tiny date input used in the filter bar ─────────────────────────
+const DateField = ({ label, value, onChange }) => (
+  <label className="flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-text-secondary">
+    <Calendar className="h-3.5 w-3.5" />
+    <span>{label}</span>
+    <input
+      type="date"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="border-0 bg-transparent p-0 text-xs text-text-primary focus:outline-none focus:ring-0"
+    />
+  </label>
+);
 
 export default VendorReturnsPage;
