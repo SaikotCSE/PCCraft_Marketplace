@@ -489,6 +489,7 @@ class OrderService:
         )
         if status:
             qs = qs.filter(item_status=status)
+        return qs
 
 
 # ===========================================================================
