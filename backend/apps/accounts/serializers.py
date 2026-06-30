@@ -436,6 +436,23 @@ class UserProfileSerializer(serializers.ModelSerializer):
         return value
 
 
+class _ClearableImageField(serializers.ImageField):
+    """``ImageField`` variant that treats an empty string as ``None``.
+
+    HTML form submissions serialize a present-but-empty file input as
+    ``""``; DRF's stock ``ImageField.to_internal_value`` raises
+    ``"The submitted data was not a file"`` for that. The frontend
+    sends ``store_logo=<empty>`` / ``store_banner=<empty>`` when the
+    vendor clicks "Remove" in the branding modal — that needs to map
+    to clearing the field (``NULL`` on the model), not to a 400.
+    """
+
+    def to_internal_value(self, data):
+        if data in ("", None):
+            return None
+        return super().to_internal_value(data)
+
+
 # ====================================================================
 # Vendor profile (GET / PATCH store fields)
 # ====================================================================
@@ -444,9 +461,31 @@ class VendorProfileSerializer(serializers.ModelSerializer):
 
     ``status`` and ``rejection_reason`` are read-only -- staff change
     them via the admin queue, not via the API.
+
+    The trade-license and NID *documents* (file URLs) are read-only
+    too: the frontend surfaces them so the vendor can confirm what's
+    on file, but uploads flow through ``/auth/vendor/documents/`` which
+    resets ``status`` back to PENDING for re-review.
     """
 
     business_address = serializers.JSONField()
+    trade_license_doc = serializers.SerializerMethodField()
+    nid_doc = serializers.SerializerMethodField()
+    # Explicitly redeclare `store_logo` / `store_banner` (a) so a PATCH
+    # with empty/null clears them — the ModelSerializer default has no
+    # `allow_null`, which would cause an explicit "remove" to fail
+    # validation and be silently dropped — and (b) so we can normalize
+    # multipart empty-string fields (which DRF rejects as "not a file")
+    # to None. The fields stay writable for normal uploads; we
+    # rewrite their output to absolute URLs in to_representation below
+    # because the Vite dev server only proxies /api/*, not /media/*.
+    #
+    # We use a tiny subclass that maps an empty-string input to ``None``
+    # because HTML forms serialize a present-but-empty file input as
+    # ``""``, and DRF's stock ``ImageField.to_internal_value`` raises
+    # `invalid` on that before the field-level validators run.
+    store_logo = _ClearableImageField(required=False, allow_null=True)
+    store_banner = _ClearableImageField(required=False, allow_null=True)
 
     class Meta:
         model = VendorProfile
@@ -457,6 +496,9 @@ class VendorProfileSerializer(serializers.ModelSerializer):
             "business_type",
             "business_phone",
             "trade_license_number",
+            "trade_license_doc",
+            "nid_number",
+            "nid_doc",
             "business_address",
             "status",
             "rejection_reason",
@@ -469,14 +511,63 @@ class VendorProfileSerializer(serializers.ModelSerializer):
             "vendor_return_policy",
             "low_stock_threshold",
             "approved_at",
+            "created_at",
         )
         read_only_fields = (
             "id",
             "status",
             "rejection_reason",
             "store_slug",
+            "trade_license_doc",
+            "nid_doc",
             "approved_at",
+            "created_at",
         )
+
+    @staticmethod
+    def _absolute_file_url(serializer, obj, field_name):
+        """Return an absolute URL for a ``FileField`` (or ``None``).
+
+        Mirrors :meth:`AdminVendorApplicationSerializer.get_trade_license_doc`:
+        swallows ``ValueError`` raised by ``FileField.url`` when no
+        file has been uploaded yet, and falls back to a relative URL
+        when no request is in the serializer context.
+        """
+        file_field = getattr(obj, field_name, None)
+        if not file_field:
+            return None
+        try:
+            url = file_field.url
+        except ValueError:
+            return None
+        request = serializer.context.get("request")
+        return request.build_absolute_uri(url) if request else url
+
+    def get_trade_license_doc(self, obj: VendorProfile):
+        return self._absolute_file_url(self, obj, "trade_license_doc")
+
+    def get_nid_doc(self, obj: VendorProfile):
+        return self._absolute_file_url(self, obj, "nid_doc")
+
+    def to_representation(self, instance):
+        """Rewrite `store_logo` and `store_banner` to absolute URLs.
+
+        Default ``ModelSerializer.to_representation`` returns ``/media/...``
+        (relative) for FileField / ImageField outputs. The frontend
+        serves at ``:5173`` and only proxies ``/api/*`` to Django at
+        ``:8000`` — so a relative URL would resolve against the React
+        dev server and 404. Emitting absolute URLs makes the
+        ``<img src>`` work everywhere.
+        """
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        for field_name in ("store_logo", "store_banner"):
+            url = data.get(field_name)
+            if not url:
+                continue
+            if request and url.startswith("/"):
+                data[field_name] = request.build_absolute_uri(url)
+        return data
 
 
 # ====================================================================

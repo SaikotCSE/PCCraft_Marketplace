@@ -181,8 +181,8 @@ class VendorRegisterView(APIView):
         except AuthServiceError as exc:
             return _service_error_to_response(exc)
         body = {
-            "user": UserProfileSerializer(user).data,
-            "vendor": VendorProfileSerializer(profile).data,
+            "user": UserProfileSerializer(user, context={"request": request}).data,
+            "vendor": VendorProfileSerializer(profile, context={"request": request}).data,
             "message": (
                 "Application submitted. Your account is pending review; "
                 "you'll receive an email once approved."
@@ -630,11 +630,13 @@ class ProfileView(APIView):
             # both shapes here so the response is self-contained — the
             # PATCH path below stays unaffected and only touches the
             # vendor-side fields the vendor is allowed to edit.
-            vendor_data = VendorProfileSerializer(self._vendor_profile(user)).data
-            user_data = UserProfileSerializer(user).data
+            vendor_data = VendorProfileSerializer(
+                self._vendor_profile(user), context={"request": request}
+            ).data
+            user_data = UserProfileSerializer(user, context={"request": request}).data
             data = {**user_data, **vendor_data}
         else:
-            data = UserProfileSerializer(user).data
+            data = UserProfileSerializer(user, context={"request": request}).data
         return api_response(data=data, status=status.HTTP_200_OK)
 
     def patch(self, request: Request) -> Response:
@@ -642,10 +644,18 @@ class ProfileView(APIView):
         if user.role == UserRole.VENDOR:
             profile = self._vendor_profile(user)
             serializer = VendorProfileSerializer(
-                profile, data=request.data, partial=True
+                profile,
+                data=request.data,
+                partial=True,
+                context={"request": request},
             )
         else:
-            serializer = UserProfileSerializer(user, data=request.data, partial=True)
+            serializer = UserProfileSerializer(
+                user,
+                data=request.data,
+                partial=True,
+                context={"request": request},
+            )
 
         if not serializer.is_valid():
             return _bad_request(
@@ -695,7 +705,7 @@ class VendorDocumentUploadView(APIView):
             updated_fields,
         )
         return api_response(
-            data=VendorProfileSerializer(profile).data,
+            data=VendorProfileSerializer(profile, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -988,7 +998,7 @@ class AdminVendorApproveView(APIView):
         except VendorAdminServiceError as exc:
             return _vendor_error_to_response(exc)
         return api_response(
-            data=AdminVendorApplicationSerializer(vendor).data,
+            data=AdminVendorApplicationSerializer(vendor, context={"request": request}).data,
             message="Vendor approved.",
         )
 
@@ -1011,7 +1021,7 @@ class AdminVendorRejectView(APIView):
         except VendorAdminServiceError as exc:
             return _vendor_error_to_response(exc)
         return api_response(
-            data=AdminVendorApplicationSerializer(vendor).data,
+            data=AdminVendorApplicationSerializer(vendor, context={"request": request}).data,
             message="Vendor rejected.",
         )
 
@@ -1033,6 +1043,6 @@ class AdminVendorRequestInfoView(APIView):
         except VendorAdminServiceError as exc:
             return _vendor_error_to_response(exc)
         return api_response(
-            data=AdminVendorApplicationSerializer(vendor).data,
+            data=AdminVendorApplicationSerializer(vendor, context={"request": request}).data,
             message="Info request sent.",
         )
