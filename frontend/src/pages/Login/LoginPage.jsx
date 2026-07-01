@@ -131,6 +131,17 @@ export default function LoginPage() {
       } else if (code === 'account_inactive') {
         setError('root', { message });
         toast.error(message);
+      } else if (code === 'account_locked') {
+        // 423 LOCKED — too many recent failed attempts; backend auto-unlocks
+        // after LOCKOUT_MINUTES (15). Surface the server-supplied message
+        // verbatim because it tells the user exactly when to retry.
+        setError('root', { message });
+        toast.error(message);
+      } else if (code === 'no_active_account') {
+        // SIMPLE_JWT default — wrong email/password, or account inactive.
+        // Don't show "Email or password is incorrect" on the wrong-field
+        // because the user already filled it; route through `password`.
+        setError('password', { type: 'server', message: 'Email or password is incorrect.' });
       } else {
         setError('root', { message: 'Unexpected error. Please try again.' });
       }
