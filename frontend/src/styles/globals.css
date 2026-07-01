@@ -37,6 +37,79 @@
   /* Typography */
   --font-sans:    "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-heading: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-mono:    ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+
+  /* ──────────────────────────────────────────────────────────────
+     Scoped tokens for the Vendor Product Form (Add / Edit).
+
+     These do NOT replace the global --color-accent-* indigo above;
+     they sit alongside it so this single page can have a "precision
+     instrument" feel (cyan + graphite + amber-for-state) without
+     retinting the rest of the storefront. Components opt in by using
+     `bg-cyan-500`, `text-ink-900`, etc.
+
+     Palette intent:
+       • Cyan   — primary action, focus, links, spec values
+       • Amber  — ONLY for "needs attention" / pending state
+       • Ink    — near-black text on light surfaces
+       • Slate  — warm-neutral grays for chrome / borders / page bg
+     ────────────────────────────────────────────────────────────── */
+
+  /* Cyan — primary accent for the form */
+  --color-cyan-50:  #ECFEFF;
+  --color-cyan-100: #CFFAFE;
+  --color-cyan-200: #A5F3FC;
+  --color-cyan-300: #67E8F9;
+  --color-cyan-400: #22D3EE;
+  --color-cyan-500: #06B6D4;
+  --color-cyan-600: #0891B2;
+  --color-cyan-700: #0E7490;
+
+  /* Amber — state only */
+  --color-amber-50:  #FFFBEB;
+  --color-amber-100: #FEF3C7;
+  --color-amber-200: #FDE68A;
+  --color-amber-500: #F59E0B;
+  --color-amber-600: #D97706;
+  --color-amber-700: #B45309;
+
+  /* Ink — text scale (near-black to muted) */
+  --color-ink-900: #0E1116;
+  --color-ink-800: #1A1F28;
+  --color-ink-700: #2A313C;
+  --color-ink-500: #5B6472;
+  --color-ink-400: #7A8392;
+  --color-ink-300: #A6AEBB;
+
+  /* Slate — warm-neutral surfaces, borders, page bg */
+  --color-slate-50:  #F6F7F9;
+  --color-slate-100: #EDEFF3;
+  --color-slate-150: #E4E7EC;
+  --color-slate-200: #DDE1E8;
+  --color-slate-300: #C9CED7;
+  --color-slate-400: #B0B7C2;
+  --color-slate-500: #9098A4;
+  --color-slate-600: #6B7383;
+  --color-slate-700: #3B424E;
+  --color-slate-800: #262B33;
+  --color-slate-900: #161A21;
+
+  /* Success / danger (form-scoped; existing globals already have them) */
+  --color-success-100: #D1FAE5;
+  --color-success-500: #10B981;
+  --color-success-700: #047857;
+  --color-danger-100: #FEE2E2;
+  --color-danger-500: #EF4444;
+  --color-danger-700: #B91C1C;
+
+  /* Layered elevation — replaces the single `shadow-sm` everywhere */
+  --shadow-elev-xs: 0 1px 0 0 rgba(14, 17, 22, 0.04);
+  --shadow-elev-sm: 0 1px 2px -1px rgba(14, 17, 22, 0.06), 0 1px 0 0 rgba(14, 17, 22, 0.04);
+  --shadow-elev-md: 0 1px 1px rgba(14, 17, 22, 0.04), 0 4px 8px -2px rgba(14, 17, 22, 0.06), 0 12px 24px -8px rgba(14, 17, 22, 0.08);
+  --shadow-elev-lg: 0 1px 1px rgba(14, 17, 22, 0.04), 0 8px 16px -4px rgba(14, 17, 22, 0.08), 0 24px 48px -16px rgba(14, 17, 22, 0.12);
+  --shadow-ring-cyan: 0 0 0 3px rgba(6, 182, 212, 0.22);
+  --shadow-ring-danger: 0 0 0 3px rgba(239, 68, 68, 0.18);
 }
 
 /* ──────────────────────────────────────────────────────────────
@@ -183,5 +256,46 @@ h1, h2, h3, h4, h5, h6 {
   .animate-pccraft-shimmer,
   .animate-pccraft-pulse-dot {
     animation: none !important;
+  }
+}
+
+/* ──────────────────────────────────────────────────────────────
+   Page-scoped utilities used by the Vendor Product Form.
+   Designed to be opt-in (apply only where used) so they don't
+   leak into the rest of the storefront.
+   ────────────────────────────────────────────────────────────── */
+@layer utilities {
+  /* Hairline 1px grid — emulates a PCB solder-mask under an empty
+     storefront preview so the placeholder feels intentional, not broken. */
+  .bg-circuit-grid {
+    background-color: var(--color-slate-100);
+    background-image:
+      linear-gradient(to right, rgba(14, 17, 22, 0.045) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(14, 17, 22, 0.045) 1px, transparent 1px);
+    background-size: 16px 16px;
+    background-position: -1px -1px;
+  }
+
+  /* Tabular-nums + monospace — spec values align in columns. */
+  .tabular-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1, "zero" 1;
+  }
+
+  /* Subtle 1px highlight on top edge of cards so they sit cleanly
+     against the warmer page background. */
+  .card-top-hairline::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 1px;
+    background: linear-gradient(
+      to right,
+      transparent,
+      rgba(255, 255, 255, 0.7),
+      transparent
+    );
+    pointer-events: none;
   }
 }
