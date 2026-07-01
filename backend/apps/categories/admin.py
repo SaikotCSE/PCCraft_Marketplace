@@ -15,10 +15,11 @@ class CategoryAdmin(admin.ModelAdmin):
         "parent",
         "display_order",
         "is_active",
+        "created_by_vendor",
         "icon_thumb",
         "updated_at",
     )
-    list_filter = ("is_active", "parent")
+    list_filter = ("is_active", "created_by_vendor", "parent")
     search_fields = ("name", "slug", "description")
     prepopulated_fields = {"slug": ("name",)}
     readonly_fields = ("id", "created_at", "updated_at")

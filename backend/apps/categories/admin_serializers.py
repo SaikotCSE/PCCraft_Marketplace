@@ -23,6 +23,7 @@ class CategoryAdminListSerializer(serializers.ModelSerializer):
             "image",
             "display_order",
             "is_active",
+            "created_by_vendor",
             "product_count",
             "created_at",
             "updated_at",

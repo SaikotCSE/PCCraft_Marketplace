@@ -7,6 +7,10 @@ Endpoint summary (mounted under ``/api/v1/categories/``):
 * ``GET    /{slug}/``    — public; single category detail.
 * ``PATCH  /{slug}/``    — admin only.
 * ``DELETE /{slug}/``    — admin only; soft delete.
+
+Vendors do not create categories — they pick from the admin-curated
+tree when listing products. See ``/api/v1/admin/categories/`` for the
+admin CRUD surface.
 """
 from __future__ import annotations
 

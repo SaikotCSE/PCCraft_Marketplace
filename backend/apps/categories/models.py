@@ -78,6 +78,17 @@ class Category(TimeStampedModel):
     # we can sort child lists with no extra work.
     display_order = models.PositiveSmallIntegerField(default=0, db_index=True)
 
+    # True when this category was proposed by a vendor (not curated by
+    # platform admins). Vendors cannot create categories any more, so
+    # this flag is currently informational only; kept on the model so
+    # legacy rows and any future vendor contribution flow keep their
+    # audit marker.
+    created_by_vendor = models.BooleanField(
+        _("created by vendor"),
+        default=False,
+        db_index=True,
+    )
+
     # Spec schema template for products in this category. Shape::
     #
     #   [

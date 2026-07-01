@@ -163,13 +163,60 @@ CATEGORY_TREE: list[dict] = [
         "slug": "laptops",
         "description": "Ultrabooks, gaming laptops and mobile workstations.",
         "spec_template": [
-            {"key": "cpu", "label": "CPU", "type": "str"},
-            {"key": "gpu", "label": "GPU", "type": "str"},
-            {"key": "ram_gb", "label": "RAM (GB)", "type": "int"},
-            {"key": "storage_gb", "label": "Storage (GB)", "type": "int"},
-            {"key": "display_size_inch", "label": "Display Size (in)", "type": "float"},
-            {"key": "resolution", "label": "Resolution", "type": "str"},
-            {"key": "battery_wh", "label": "Battery (Wh)", "type": "int"},
+            # Processor ----------------------------------------------------------
+            {"group": "Processor", "key": "processor_brand", "label": "Processor Brand", "type": "str"},
+            {"group": "Processor", "key": "processor_model", "label": "Processor Model", "type": "str"},
+            {"group": "Processor", "key": "processor_series", "label": "Processor Series", "type": "str"},
+            {"group": "Processor", "key": "cores", "label": "Cores", "type": "int"},
+            {"group": "Processor", "key": "threads", "label": "Threads", "type": "int"},
+            {"group": "Processor", "key": "npu", "label": "NPU / AI Engine", "type": "str"},
+            # Memory --------------------------------------------------------------
+            {"group": "Memory", "key": "memory_size", "label": "Memory Size", "type": "str"},
+            {"group": "Memory", "key": "memory_type", "label": "Memory Type", "type": "str"},
+            {"group": "Memory", "key": "memory_slot", "label": "Memory Slot", "type": "str"},
+            {"group": "Memory", "key": "max_memory_size", "label": "Max Memory Size", "type": "str"},
+            # Storage -------------------------------------------------------------
+            {"group": "Storage", "key": "storage", "label": "Storage", "type": "str"},
+            {"group": "Storage", "key": "storage_slots", "label": "Storage Slots", "type": "str"},
+            # Display -------------------------------------------------------------
+            {"group": "Display", "key": "screen_size", "label": "Screen Size", "type": "str"},
+            {"group": "Display", "key": "display_type", "label": "Display Type", "type": "str"},
+            {"group": "Display", "key": "resolution", "label": "Resolution", "type": "str"},
+            {"group": "Display", "key": "brightness", "label": "Brightness", "type": "str"},
+            {"group": "Display", "key": "refresh_rate", "label": "Refresh Rate", "type": "str"},
+            {"group": "Display", "key": "display_touch", "label": "Touchscreen", "type": "bool"},
+            {"group": "Display", "key": "color_gamut", "label": "Color Gamut", "type": "str"},
+            {"group": "Display", "key": "color_support", "label": "Color Support", "type": "str"},
+            # Graphics ------------------------------------------------------------
+            {"group": "Graphics", "key": "gpu_brand", "label": "GPU Chipset", "type": "str"},
+            {"group": "Graphics", "key": "gpu_memory_type", "label": "GPU Memory Type", "type": "str"},
+            {"group": "Graphics", "key": "graphics", "label": "Graphics Model", "type": "str"},
+            # Keyboard / Touch ----------------------------------------------------
+            {"group": "Keyboard", "key": "keyboard", "label": "Keyboard", "type": "str"},
+            {"group": "Touchpad", "key": "touchpad", "label": "Touchpad", "type": "str"},
+            # Camera / Audio ------------------------------------------------------
+            {"group": "Camera", "key": "webcam", "label": "Webcam", "type": "str"},
+            {"group": "Audio", "key": "built_in_mic", "label": "Built-in Mic", "type": "bool"},
+            {"group": "Audio", "key": "audio_technology", "label": "Audio Technology", "type": "str"},
+            # Networking ----------------------------------------------------------
+            {"group": "Networking", "key": "lan", "label": "LAN", "type": "str"},
+            {"group": "Networking", "key": "wifi", "label": "Wi-Fi", "type": "str"},
+            {"group": "Networking", "key": "bluetooth", "label": "Bluetooth", "type": "str"},
+            # Ports ---------------------------------------------------------------
+            {"group": "Ports", "key": "dp_port", "label": "DisplayPort", "type": "str"},
+            {"group": "Ports", "key": "hdmi", "label": "HDMI", "type": "str"},
+            {"group": "Ports", "key": "usb", "label": "USB", "type": "str"},
+            {"group": "Ports", "key": "type_c", "label": "USB Type-C / Thunderbolt", "type": "str"},
+            {"group": "Ports", "key": "card_reader", "label": "Card Reader", "type": "str"},
+            {"group": "Ports", "key": "power_connector", "label": "Power Connector", "type": "str"},
+            # Software / Security ------------------------------------------------
+            {"group": "Software", "key": "operating_system", "label": "Operating System", "type": "str"},
+            {"group": "Security", "key": "fingerprint", "label": "Fingerprint Sensor", "type": "bool"},
+            {"group": "Special Features", "key": "special_features", "label": "Special Features", "type": "str"},
+            # Physical & Warranty ------------------------------------------------
+            {"group": "Physical", "key": "color", "label": "Color", "type": "str"},
+            {"group": "Physical", "key": "weight_kg", "label": "Weight (kg)", "type": "float"},
+            {"group": "Warranty", "key": "warranty", "label": "Warranty", "type": "str"},
         ],
         "children": [],
     },

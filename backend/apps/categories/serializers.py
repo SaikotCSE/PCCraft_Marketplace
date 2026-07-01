@@ -27,6 +27,9 @@ class CategoryListSerializer(serializers.ModelSerializer):
             "display_order",
             "is_active",
             "product_count",
+            # Exposed so the vendor product form can render category-specific
+            # spec inputs (specs: keyboard tpl, powersupply tpl, …).
+            "spec_template",
         )
 
     def get_product_count(self, obj: Category) -> int:
@@ -110,10 +113,12 @@ class CategoryWriteSerializer(serializers.ModelSerializer):
             "display_order",
             "is_active",
             "spec_template",
+            "created_by_vendor",
         )
-        read_only_fields = ("id",)
+        read_only_fields = ("id", "created_by_vendor")
         extra_kwargs = {
             "slug": {"required": False, "allow_blank": True},
+            "created_by_vendor": {"required": False},
         }
 
     def validate(self, attrs):
