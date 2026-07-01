@@ -26,7 +26,6 @@ import toast from 'react-hot-toast';
 import {
   BarChart3,
   Store,
-  Package,
   Truck,
   Undo2,
   Star,
@@ -43,6 +42,12 @@ import VendorHeader from '@components/layout/VendorHeader';
 // ---------------------------------------------------------------------------
 // Sidebar entries (spec §Module 10 — Vendor sidebar links)
 // ---------------------------------------------------------------------------
+// Sidebar entries (spec §Module 10 — Vendor sidebar links).
+//
+// Products used to be a dedicated sidebar entry; it now lives inside
+// "My Store" as a category-grouped shelves surface (see VendorStorePage).
+// Keeping a redundant top-level "Products" link split the catalog
+// across two pages, so it was dropped.
 const SIDEBAR_LINKS = [
   {
     to: ROUTE_PATHS.VENDOR_DASHBOARD,
@@ -54,11 +59,6 @@ const SIDEBAR_LINKS = [
     to: ROUTE_PATHS.VENDOR_STORE,
     label: 'My Store',
     icon: Store,
-  },
-  {
-    to: ROUTE_PATHS.VENDOR_PRODUCTS,
-    label: 'Products',
-    icon: Package,
   },
   {
     to: ROUTE_PATHS.VENDOR_ORDERS,
