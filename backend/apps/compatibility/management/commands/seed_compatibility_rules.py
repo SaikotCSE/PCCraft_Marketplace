@@ -22,6 +22,7 @@ from __future__ import annotations
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
+from apps.categories.management.commands.backfill_category_templates import SLUG_ALIASES
 from apps.categories.models import Category
 from apps.compatibility.models import (
     AttributeDataType,
@@ -30,6 +31,17 @@ from apps.compatibility.models import (
     RuleSeverity,
     RuleType,
 )
+
+
+def _resolve(slug: str) -> str:
+    """Map a seed-catalog (plural) slug to the live (singular) one.
+
+    Mirrors ``backfill_category_templates.SLUG_ALIASES`` so both
+    management commands agree on which category a rule actually points
+    at. Falls back to the slug itself when no alias exists (e.g. for
+    new categories added without an alias entry).
+    """
+    return SLUG_ALIASES.get(slug, slug)
 
 
 # ====================================================================
@@ -163,16 +175,24 @@ class Command(BaseCommand):
             self._log("attribute", obj, created)
 
         # Pre-fetch all categories once -- the rule engine needs both
-        # sides resolved to FKs.
+        # sides resolved to FKs. Live DB uses singular slugs; the seed
+        # data uses plural, so resolve through SLUG_ALIASES.
         cat_by_slug = {c.slug: c for c in Category.objects.all()}
 
         for (
             rule_name, slug_a, slug_b, attr_a, attr_b,
             rule_type, severity, description,
         ) in RULES:
-            cat_a = cat_by_slug.get(slug_a)
-            cat_b = cat_by_slug.get(slug_b)
+            live_a = _resolve(slug_a)
+            live_b = _resolve(slug_b)
+            cat_a = cat_by_slug.get(live_a)
+            cat_b = cat_by_slug.get(live_b)
             if cat_a is None or cat_b is None:
+                self.stdout.write(self.style.ERROR(
+                    "Skipping %s -- category missing: %s / %s (looked up %s / %s)"
+                    % (rule_name, slug_a, slug_b, live_a, live_b)
+                ))
+                continue
                 self.stdout.write(self.style.ERROR(
                     "Skipping %s -- category missing: %s / %s"
                     % (rule_name, slug_a, slug_b)
