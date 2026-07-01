@@ -130,7 +130,7 @@ const SearchBar = ({
       }
       if (item.type === 'category' && item.slug) {
         setOpen(false);
-        navigate(`${paths.categoryDetail(item.slug)}`);
+        navigate(`${paths.products()}?category=${encodeURIComponent(item.slug)}`);
         return;
       }
       commit(item.query);

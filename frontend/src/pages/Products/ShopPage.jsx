@@ -10,9 +10,11 @@ import ProductGrid from '@/components/products/ProductGrid';
 import ProductFilters from '@/components/products/ProductFilters';
 import Pagination from '@/components/products/Pagination';
 import Skeleton from '@/components/common/Skeleton';
+import RecommendationCarousel from '@components/recommendation/RecommendationCarousel';
 import { productService } from '@/services/productService';
 import { categoryService } from '@/services/categoryService';
 import { brandService } from '@/services/brandService';
+import { recommendationService } from '@services/recommendationService';
 import { PAGINATION_DEFAULTS } from '@/utils/constants';
 
 const SORT_OPTIONS = [
@@ -70,6 +72,22 @@ const ShopPage = () => {
     queryKey: ['brands-all'],
     queryFn: () => brandService.list({ page_size: 100 }),
   });
+
+  // Resolve the current category slug → human label so the
+  // "Trending in <category>" carousel reads nicely.
+  const activeCategoryLabel = useMemo(() => {
+    const slug = filters.category;
+    if (!slug) return null;
+    const tree = Array.isArray(cats) ? cats : cats?.results ?? [];
+    const stack = [...tree];
+    while (stack.length) {
+      const node = stack.shift();
+      if (!node) continue;
+      if (node.slug === slug) return node.name || slug;
+      if (Array.isArray(node.children)) stack.push(...node.children);
+    }
+    return slug;
+  }, [cats, filters.category]);
 
   const products = Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : [];
   const pagination = data?.pagination ?? {
@@ -148,6 +166,18 @@ const ShopPage = () => {
             onPageChange={(p) => patchSp({ page: p })}
             onPageSizeChange={(n) => patchSp({ page_size: n, page: 1 })}
           />
+
+          {filters.category ? (
+            <RecommendationCarousel
+              title={`Trending in ${activeCategoryLabel || 'this category'}`}
+              fetchFn={() =>
+                recommendationService.getTrending({
+                  category_id: filters.category,
+                  limit: 10,
+                })
+              }
+            />
+          ) : null}
         </section>
       </div>
     </div>

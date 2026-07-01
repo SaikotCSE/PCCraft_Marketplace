@@ -97,7 +97,7 @@ const NavCategoryMenu = ({ onClose }) => {
             </p>
           </div>
           <Link
-            to={paths.products()}
+            to={paths.categories()}
             onClick={onClose}
             className="inline-flex items-center gap-1 rounded-md bg-accent-500 px-3 py-1.5 text-xs font-semibold text-primary-900 transition hover:bg-accent-400"
           >

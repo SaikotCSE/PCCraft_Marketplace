@@ -22,7 +22,6 @@ export const ROUTE_PATHS = Object.freeze({
   PRODUCTS: '/products',
   PRODUCT_DETAIL: '/products/:slug',
   CATEGORIES: '/categories',
-  CATEGORY_DETAIL: '/categories/:slug',
   BRANDS: '/brands',
   BRAND_DETAIL: '/brands/:slug',
   SEARCH: '/search',
@@ -94,7 +93,6 @@ export const paths = {
   productDetail: (slug) => buildPath(ROUTE_PATHS.PRODUCT_DETAIL, { slug }),
 
   categories: () => ROUTE_PATHS.CATEGORIES,
-  categoryDetail: (slug) => buildPath(ROUTE_PATHS.CATEGORY_DETAIL, { slug }),
 
   brands: () => ROUTE_PATHS.BRANDS,
   brandDetail: (slug) => buildPath(ROUTE_PATHS.BRAND_DETAIL, { slug }),
