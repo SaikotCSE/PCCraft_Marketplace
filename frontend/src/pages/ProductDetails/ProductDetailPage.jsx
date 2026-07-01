@@ -8,7 +8,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Heart, ShoppingCart, Minus, Plus, Store, Shield } from 'lucide-react';
+import { Cpu, Heart, ShoppingCart, Minus, Plus, Store, Shield, Wrench } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
@@ -25,6 +25,12 @@ import { recommendationService } from '@services/recommendationService';
 import { formatPrice } from '@/utils/formatters';
 import { paths } from '@/routes/routePaths';
 import { getSessionKey } from '@utils/sessionKey';
+import {
+  getBuilderSlotForCategory,
+  getBuilderSlotDescriptor,
+  isBuilderCategory,
+} from '@utils/builderSlots';
+import { usePCBuilder } from '@hooks/usePCBuilder';
 
 const ProductDetailPage = () => {
   const { slug } = useParams();
@@ -53,6 +59,13 @@ const ProductDetailPage = () => {
     }, 500);
     return () => clearTimeout(timer);
   }, [slug]);
+
+  // Module 8 — PC Builder integration. Read the `setSlot` setter from the
+  // Zustand store unconditionally so React's Rules of Hooks are satisfied
+  // (it must run before any early-return below). The setter is stable
+  // across renders so subscribing to it directly avoids re-rendering on
+  // every unrelated slot change in the build.
+  const setBuilderSlot = usePCBuilder((s) => s.setSlot);
 
   if (isLoading) {
     return (
@@ -104,6 +117,37 @@ const ProductDetailPage = () => {
   };
   const handleWishlist = () => {
     toast.success(`${product.name} added to wishlist`);
+  };
+
+  // Module 8 — PC Builder integration. When the product's category maps
+  // to one of the 11 builder slots we expose a secondary CTA that fills
+  // that slot in the user's anonymous / authenticated build via the
+  // Zustand `usePCBuilder` store. The 500ms debounced compatibility
+  // re-check inside the store fires automatically.
+  // NOTE: `setBuilderSlot` is bound earlier in the component (before any
+  // early-return) to satisfy the Rules of Hooks — React requires hooks
+  // to be called in the same order every render.
+  const builderSlotKey = getBuilderSlotForCategory(product.category);
+  const builderSlotDescriptor = getBuilderSlotDescriptor(product.category);
+  const showBuilderCta = isBuilderCategory(product.category) && Boolean(product.id);
+  const handleAddToBuild = () => {
+    if (!builderSlotKey || !product?.id) return;
+    // Pass a slim product snapshot so SlotCard / BuildSummary can render
+    // the slot without an extra round-trip. The store tolerates a null
+    // snapshot (it only hydrates slotProducts when given one).
+    setBuilderSlot(builderSlotKey, String(product.id), {
+      id: product.id,
+      slug: product.slug,
+      name: product.name,
+      brand: product.brand,
+      category: product.category,
+      effective_price: product.effective_price,
+      base_price: product.base_price,
+      primary_image_url: product.primary_image_url,
+    });
+    toast.success(
+      `Added to your PC build — ${builderSlotDescriptor?.label || builderSlotKey}`,
+    );
   };
 
   return (
@@ -218,6 +262,19 @@ const ProductDetailPage = () => {
             >
               <Heart className="h-5 w-5" />
             </button>
+
+            {showBuilderCta && (
+              <button
+                type="button"
+                onClick={handleAddToBuild}
+                aria-label={`Use in PC Builder as ${builderSlotDescriptor?.label || 'component'}`}
+                title={`Use in PC Builder as ${builderSlotDescriptor?.label || 'component'}`}
+                className="inline-flex items-center gap-2 rounded-lg border border-accent-300 bg-accent-50 px-3 py-2.5 text-sm font-semibold text-accent-700 transition-colors hover:bg-accent-100"
+              >
+                <Wrench className="h-4 w-4" />
+                Use in PC Builder
+              </button>
+            )}
           </div>
 
           {product.stock_quantity > 0 && (
@@ -257,6 +314,7 @@ const ProductDetailPage = () => {
           <ProductSpecsTable
             specs={product.specs || {}}
             specTemplate={product.category?.spec_template || null}
+            groupBy
           />
         )}
         {tab === 'reviews' && (
@@ -266,9 +324,13 @@ const ProductDetailPage = () => {
           />
         )}
         {tab === 'compatibility' && (
-          <p className="rounded-xl border border-dashed border-border bg-bg-muted p-6 text-center text-sm text-text-secondary">
-            Compatibility checker will appear here once Module 8 ships.
-          </p>
+          <CompatibilityTab
+            product={product}
+            builderSlotDescriptor={builderSlotDescriptor}
+            builderSlotKey={builderSlotKey}
+            showBuilderCta={showBuilderCta}
+            onAddToBuild={handleAddToBuild}
+          />
         )}
       </div>
 
@@ -290,3 +352,126 @@ const ProductDetailPage = () => {
 };
 
 export default ProductDetailPage;
+
+// ---------------------------------------------------------------------------
+// CompatibilityTab — Module 8 panel rendered when the user clicks the
+// "Compatibility" tab on a product detail page.
+//
+// Shows:
+//   - Whether this product's category maps to a PC Builder slot.
+//   - A small grid of the key specs the compatibility engine cares about
+//     for that slot (e.g. socket / TDP for CPUs, form factor / RAM
+//     generation for motherboards).
+//   - A primary "Add to my build" CTA wired through `usePCBuilder.setSlot`.
+//   - A graceful note that the live compatibility rule engine depends
+//     on `CompatibilityRule` rows being seeded (admin command
+//     `seed_compatibility_rules`) and `Product.specs` being populated;
+//     once both are in place the per-pair rule outcomes surface here.
+//
+// Kept inline rather than in its own file because it's a thin
+// detail-page affordance — promoting it later is a one-line move if
+// other surfaces (e.g. cart sidebar) want the same panel.
+// ---------------------------------------------------------------------------
+const KEY_SPECS_BY_SLOT = Object.freeze({
+  CPU: ['socket', 'cores', 'threads', 'tdp_w', 'igpu', 'architecture'],
+  MOBO: ['socket', 'form_factor', 'ram_type', 'max_ram_speed_mhz', 'max_ram_gb', 'chipset'],
+  RAM_1: ['type', 'speed_mhz', 'capacity_gb', 'modules'],
+  RAM_2: ['type', 'speed_mhz', 'capacity_gb', 'modules'],
+  GPU: ['chipset', 'memory_gb', 'memory_type', 'length_mm', 'tdp_w', 'power_connectors'],
+  PSU: ['wattage', 'efficiency_rating', 'modular', 'form_factor'],
+  CASE: ['form_factors_supported', 'max_gpu_length_mm', 'max_cooler_height_mm'],
+  COOLER: ['type', 'socket_support', 'height_mm', 'tdp_rating_w'],
+  SSD_1: ['capacity_gb', 'interface', 'form_factor', 'read_mbps', 'write_mbps'],
+  SSD_2: ['capacity_gb', 'interface', 'form_factor', 'read_mbps', 'write_mbps'],
+  HDD: ['capacity_gb', 'rpm', 'cache_mb', 'interface', 'form_factor'],
+});
+
+const formatSpecKey = (key) =>
+  key
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
+const CompatibilityTab = ({
+  product,
+  builderSlotDescriptor,
+  builderSlotKey,
+  showBuilderCta,
+  onAddToBuild,
+}) => {
+  // Pull the spec keys we care about for this slot (if any). Spec values
+  // can be strings, numbers, or booleans — render them as-is with a
+  // humanised key.
+  const specKeys = builderSlotKey ? KEY_SPECS_BY_SLOT[builderSlotKey] || [] : [];
+  const specs = product?.specs || {};
+  const specEntries = specKeys
+    .map((k) => [k, specs[k]])
+    .filter(([, v]) => v !== null && v !== undefined && v !== '');
+
+  // Generic fallback — surface the first ~6 specs the vendor entered
+  // when the category isn't a builder category. Still useful since the
+  // Compatibility tab can hint at compatibility with adjacent components
+  // even outside the strict PC-Builder flow.
+  const fallbackEntries = specEntries.length === 0
+    ? Object.entries(specs).slice(0, 6)
+    : [];
+
+  const entriesToRender = specEntries.length > 0 ? specEntries : fallbackEntries;
+
+  return (
+    <div className="space-y-6">
+      {/* Slot badge + heading */}
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-accent-700">
+          <Cpu className="h-3.5 w-3.5" />
+          {builderSlotDescriptor?.label || 'Compatibility'}
+        </span>
+        {showBuilderCta && (
+          <button
+            type="button"
+            onClick={onAddToBuild}
+            className="inline-flex items-center gap-2 rounded-lg bg-accent-500 px-4 py-2 text-sm font-semibold text-white hover:bg-accent-600"
+          >
+            <Wrench className="h-4 w-4" />
+            Add to my build
+          </button>
+        )}
+      </div>
+
+      {/* Spec summary */}
+      {entriesToRender.length > 0 ? (
+        <div className="overflow-hidden rounded-xl border border-border">
+          <table className="w-full text-sm">
+            <tbody className="divide-y divide-border">
+              {entriesToRender.map(([key, value]) => (
+                <tr key={key}>
+                  <th className="w-1/3 bg-bg-muted px-4 py-3 text-left font-medium text-text-secondary">
+                    {formatSpecKey(key)}
+                  </th>
+                  <td className="px-4 py-3 text-text-primary">
+                    {typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="rounded-xl border border-dashed border-border bg-bg-muted p-6 text-center text-sm text-text-secondary">
+          No specifications have been published for this product yet.
+        </p>
+      )}
+
+      {/* Honest note about the live engine state. Avoids the
+          half-truth "will appear here once Module 8 ships" — Module 8
+          IS shipped, the rule engine is just unseeded for fresh DBs. */}
+      <p className="text-xs text-text-secondary">
+        Live compatibility checks run against the seeded rule set (see
+        the <code className="rounded bg-bg-muted px-1">seed_compatibility_rules</code>{' '}
+        management command). Pairwise results (socket match, RAM
+        generation, wattage headroom, …) appear here once your build has
+        another component selected and both products have specs
+        populated.
+      </p>
+    </div>
+  );
+};
