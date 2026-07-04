@@ -7,7 +7,18 @@
 //
 // Sharing the 'brands-list' cache key means admin creates/archives
 // automatically flow through to this strip — no stale logos.
-import { useMemo } from 'react';
+//
+// Logo resolution (mirrors BrandsPage.BrandCard so both surfaces
+// stay in sync — a fix for the "homepage only showed initials"
+// regression):
+//   1. brand.logo        — uploaded file (Brand.logo ImageField)
+//   2. CDN favicon       — Google's s2 favicon service keyed off
+//                          the brand's website domain (no API key,
+//                          high cache hit rate, returns real marks)
+//   3. /brands/<slug>.svg — bundled SVG shipped with the app
+//   4. Deterministic     — initials tile in a neutral bounding box
+//      initials tile
+import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
@@ -17,6 +28,101 @@ import { useIntersectionObserver } from '@hooks/useIntersectionObserver';
 import { brandService } from '@services/brandService';
 import { paths } from '@routes/routePaths';
 import { mediaUrl } from '@/utils/mediaUrl';
+import { cn } from '@/utils/cn';
+
+const FALLBACK_PALETTE = [
+  { bg: '#EEF2FF', fg: '#4338CA' },
+  { bg: '#F1F5F9', fg: '#0F172A' },
+  { bg: '#FEF3C7', fg: '#92400E' },
+  { bg: '#FFE4E6', fg: '#9F1239' },
+  { bg: '#D1FAE5', fg: '#065F46' },
+  { bg: '#EDE9FE', fg: '#5B21B6' },
+  { bg: '#CFFAFE', fg: '#155E75' },
+  { bg: '#FFEDD5', fg: '#9A3412' },
+];
+
+const paletteFor = (name = '') => {
+  let h = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return FALLBACK_PALETTE[h % FALLBACK_PALETTE.length];
+};
+
+const initials = (name = '') =>
+  name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0])
+    .join('')
+    .toUpperCase();
+
+const hostnameFromWebsite = (url) => {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return null;
+  }
+};
+
+const cdnLogoUrl = (website) => {
+  const host = hostnameFromWebsite(website);
+  if (!host) return null;
+  return `https://www.google.com/s2/favicons?domain=${host}&sz=128`;
+};
+
+// Single brand tile with the same 4-step logo chain as BrandsPage.
+const HomeBrandTile = ({ brand }) => {
+  const sources = [
+    brand.logo ? mediaUrl(brand.logo) : null,
+    cdnLogoUrl(brand.website),
+    brand.slug ? `/brands/${brand.slug}.svg` : null,
+  ].filter(Boolean);
+
+  const [sourceIdx, setSourceIdx] = useState(0);
+  const palette = paletteFor(brand.name);
+  const logoUrl = sources[sourceIdx] || null;
+  const fellBack = !logoUrl;
+
+  return (
+    <Link
+      to={`${paths.products()}?brand=${encodeURIComponent(brand.slug)}`}
+      className="group relative flex h-24 items-center justify-center rounded-xl border border-surface-300 bg-surface-50 px-3 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-accent-400 hover:shadow-md"
+      title={`Browse ${brand.name} products`}
+      aria-label={`${brand.name} — browse products`}
+    >
+      {fellBack ? (
+        <span
+          className="grid h-12 w-12 place-items-center rounded-full font-heading text-sm font-bold"
+          style={{ backgroundColor: palette.bg, color: palette.fg }}
+          aria-hidden="true"
+        >
+          {initials(brand.name)}
+        </span>
+      ) : (
+        <img
+          src={logoUrl}
+          alt={brand.name}
+          loading="lazy"
+          // Walk down the chain on each load failure until we reach
+          // the bundled SVG or the initials tile (rendered separately).
+          onError={() => {
+            if (sourceIdx < sources.length - 1) setSourceIdx(sourceIdx + 1);
+          }}
+          className={cn(
+            'max-h-12 max-w-full object-contain transition-transform group-hover:scale-105',
+            // Favicons are square; round them slightly so they match
+            // the round fallback tile aesthetically.
+            sources[sourceIdx]?.startsWith('https://www.google.com/s2/favicons') &&
+              'rounded'
+          )}
+        />
+      )}
+    </Link>
+  );
+};
 
 const HomeBrandStrip = () => {
   const { ref: sentinelRef, isIntersecting } = useIntersectionObserver({
@@ -80,7 +186,7 @@ const HomeBrandStrip = () => {
       {showSkeleton ? (
         <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8">
           {Array.from({ length: 8 }).map((_, i) => (
-            <Skeleton key={i} className="h-20 w-full" rounded="rounded-xl" />
+            <Skeleton key={i} className="h-24 w-full" rounded="rounded-xl" />
           ))}
         </div>
       ) : showEmpty ? (
@@ -91,24 +197,7 @@ const HomeBrandStrip = () => {
         <ul className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8">
           {featured.map((brand) => (
             <li key={brand.id || brand.slug}>
-              <Link
-                to={`${paths.products()}?brand=${encodeURIComponent(brand.slug)}`}
-                className="group flex h-20 items-center justify-center rounded-xl border border-surface-300 bg-surface-50 px-3 shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:border-accent-400 hover:shadow-md"
-                title={`Browse ${brand.name} products`}
-              >
-                {brand.logo ? (
-                  <img
-                    src={mediaUrl(brand.logo)}
-                    alt={brand.name}
-                    loading="lazy"
-                    className="max-h-12 max-w-full object-contain transition-transform group-hover:scale-105"
-                  />
-                ) : (
-                  <span className="grid h-12 w-12 place-items-center rounded-full bg-surface-200 text-xs font-bold uppercase text-text-secondary">
-                    {brand.name?.slice(0, 2) ?? '??'}
-                  </span>
-                )}
-              </Link>
+              <HomeBrandTile brand={brand} />
             </li>
           ))}
         </ul>

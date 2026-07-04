@@ -1,17 +1,19 @@
 // HomePage — landing page.
 //
-// Module 7 (recommendation carousels) + UI upgrade module
-// (hero, category grid, builder promo, value strip, brand strip).
-//
-// Sections, top → bottom:
-//   1. HomeHero               — branded hero + dual CTA + quick category chips
-//   2. HomeFeatureStrip       — 4-tile trust / value props
-//   3. HomeCategoryGrid       — category tiles linking into /products
-//   4. Trending Now carousel  — public, global trending (Module 7)
-//   5. Recommended For You    — IsAuthenticated (Module 7)
-//   6. Recently Viewed        — IsAuthenticated (Module 7)
-//   7. HomePCBuilderPromo     — spotlights the compatibility feature
-//   8. HomeBrandStrip         — lazy-loaded brand logos
+// Redesign modelled on Newegg's homepage layout. Sections, top → bottom:
+//   1. HomePromoStrip            — thin utility ribbon (free delivery etc.)
+//   2. HomeHero                  — copy + dual CTA + 3-slide banner carousel
+//   3. HomeBento                 — category bento with PC Builder spotlight
+//   4. HomeFeatureStrip          — 4-tile trust / value props
+//   5. HomeDealsCarousel         — Today's Best Deals (Shell Shocker style)
+//   6. Trending Now              — Module 7 global trending
+//   7. HomeComponentsHubCarousel — PC Components Hub (multi-category rail)
+//   8. Recommended For You       — Module 7 personalized (auth)
+//   9. Recently Viewed           — Module 7 (auth)
+//  10. HomeComboBuilder          — AMD vs Intel combo pickers
+//  11. HomePCBuilderPromo        — compatibility engine spotlight
+//  12. HomeBrandStrip            — lazy-loaded brand logos
+//  13. HomeDownloadApp           — mobile-app CTA banner (footer-ish)
 //
 // Every async section uses its own skeleton/empty/error state. The
 // three recommendation carousels reuse the existing
@@ -22,11 +24,16 @@ import RecommendationCarousel from '@components/recommendation/RecommendationCar
 import { recommendationService } from '@services/recommendationService';
 import { getSessionKey } from '@utils/sessionKey';
 
+import HomePromoStrip from './HomePromoStrip';
 import HomeHero from './HomeHero';
 import HomeFeatureStrip from './HomeFeatureStrip';
-import HomeCategoryGrid from './HomeCategoryGrid';
+import HomeBento from './HomeBento';
+import HomeDealsCarousel from './HomeDealsCarousel';
+import HomeComponentsHubCarousel from './HomeComponentsHubCarousel';
+import HomeComboBuilder from './HomeComboBuilder';
 import HomePCBuilderPromo from './HomePCBuilderPromo';
 import HomeBrandStrip from './HomeBrandStrip';
+import HomeDownloadApp from './HomeDownloadApp';
 
 const HomePage = () => {
   usePageTitle('PCCraft Marketplace');
@@ -35,14 +42,20 @@ const HomePage = () => {
 
   return (
     <div className="flex flex-col">
+      <HomePromoStrip />
       <HomeHero />
+
+      <HomeBento />
       <HomeFeatureStrip />
-      <HomeCategoryGrid />
+
+      <HomeDealsCarousel />
 
       <RecommendationCarousel
         title="Trending Now"
         fetchFn={() => recommendationService.getTrending({ limit: 10 })}
       />
+
+      <HomeComponentsHubCarousel />
 
       <RecommendationCarousel
         title="Recommended For You"
@@ -58,7 +71,9 @@ const HomePage = () => {
         hidden={!isAuthenticated}
       />
 
+      <HomeComboBuilder />
       <HomePCBuilderPromo />
+      <HomeDownloadApp />
       <HomeBrandStrip />
     </div>
   );
