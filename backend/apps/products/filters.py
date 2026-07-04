@@ -6,7 +6,7 @@ a single computed column rather than wrestling with Python properties.
 """
 from __future__ import annotations
 
-from django.db.models import Case, F, IntegerField, Q, Value, When
+from django.db.models import Case, F, FloatField, IntegerField, Q, Value, When
 from django.utils import timezone
 from django_filters import (
     BaseInFilter,
@@ -37,6 +37,18 @@ def _annotate_effective_price(qs):
             default=F("base_price"),
             output_field=IntegerField(),
         ),
+        discount_percent_db=Case(
+            When(
+                Q(discounted_price__isnull=False) & Q(base_price__gt=0),
+                then=(
+                    (F("base_price") - F("discounted_price"))
+                    * 100.0
+                    / F("base_price")
+                ),
+            ),
+            default=Value(0.0),
+            output_field=FloatField(),
+        ),
     )
 
 
@@ -64,6 +76,7 @@ class ProductFilter(FilterSet):
     max_price = NumberFilter(method="filter_max_price")
     in_stock = BooleanFilter(method="filter_in_stock")
     featured = BooleanFilter(method="filter_featured")
+    on_sale = BooleanFilter(method="filter_on_sale")
     search = CharInFilter(method="filter_search")
 
     ordering = OrderingFilter(
@@ -74,6 +87,8 @@ class ProductFilter(FilterSet):
             ("-created_at", "-created_at"),
             ("average_rating", "avg_rating"),
             ("-average_rating", "-avg_rating"),
+            ("discount_percent_db", "discount_percent"),
+            ("-discount_percent_db", "-discount_percent"),
             ("name", "name"),
         ),
     )
@@ -81,7 +96,7 @@ class ProductFilter(FilterSet):
     class Meta:
         model = Product
         fields = ("category", "brand", "min_price", "max_price",
-                  "in_stock", "featured", "search", "ordering")
+                  "in_stock", "featured", "on_sale", "search", "ordering")
 
     # ------------------------------------------------------------------
     # Filter implementations
@@ -121,6 +136,26 @@ class ProductFilter(FilterSet):
         if value:
             return queryset.filter(is_featured=True)
         return queryset.filter(is_featured=False)
+
+    def filter_on_sale(self, queryset, name, value):
+        """True iff a discount window is active and the sale price is
+        strictly below the base price (so we never show items whose
+        ``discounted_price`` is null or equal to ``base_price``).
+        """
+        if not value:
+            return queryset
+        now = timezone.now()
+        active_window = (
+            Q(discount_start__isnull=True, discount_end__isnull=True)
+            | Q(discount_start__lte=now, discount_end__gte=now)
+            | Q(discount_start__lte=now, discount_end__isnull=True)
+            | Q(discount_start__isnull=True, discount_end__gte=now)
+        )
+        return queryset.filter(
+            active_window,
+            discounted_price__isnull=False,
+            base_price__gt=F("discounted_price"),
+        )
 
     def filter_search(self, queryset, name, value):
         term = (value or "").strip()
