@@ -4,12 +4,17 @@
 // then renders a dense grid of monogram tiles. Falls back to placeholder
 // letters from the brand name if no logo asset is available (CommonJS
 // case for first-load sessions).
-import { useEffect, useMemo, useState } from 'react';
+//
+// Shares the public 'brands-list' cache key with BrandsPage and the
+// home strip so admin CRUD flows through automatically.
+import { useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
 
 import { brandService } from '@services/brandService';
 import { paths } from '@routes/routePaths';
+import { mediaUrl } from '@/utils/mediaUrl';
 
 const MAX_TILES = 12;
 
@@ -23,32 +28,20 @@ const initials = (name = '') =>
     .toUpperCase();
 
 const NavBrandMenu = ({ onClose }) => {
-  const [brands, setBrands] = useState(null);
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ['brands-list'],
+    queryFn: () => brandService.list(),
+    staleTime: 30_000,
+  });
 
-  useEffect(() => {
-    let mounted = true;
-    brandService
-      .list({ page_size: MAX_TILES })
-      .then((data) => {
-        if (!mounted) return;
-        const list = Array.isArray(data?.results)
-          ? data.results
-          : Array.isArray(data)
-            ? data
-            : [];
-        setBrands(list);
-      })
-      .catch(() => {
-        if (!mounted) return;
-        setBrands([]);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, []);
+  const brands = useMemo(() => {
+    if (Array.isArray(data)) return data;
+    if (Array.isArray(data?.results)) return data.results;
+    return [];
+  }, [data]);
 
-  const tiles = useMemo(() => (brands ?? []).slice(0, MAX_TILES), [brands]);
-  const isLoading = brands === null;
+  const tiles = useMemo(() => brands.slice(0, MAX_TILES), [brands]);
+
 
   return (
     <div
@@ -98,9 +91,9 @@ const NavBrandMenu = ({ onClose }) => {
               onClick={onClose}
               className="group flex h-16 items-center justify-center gap-2 rounded-lg border border-surface-200 bg-surface-50 px-3 text-sm font-semibold text-text-primary transition hover:border-accent-400 hover:bg-surface-100"
             >
-              {b.logo_url ? (
+              {b.logo ? (
                 <img
-                  src={b.logo_url}
+                  src={mediaUrl(b.logo)}
                   alt={b.name}
                   loading="lazy"
                   className="max-h-8 w-full object-contain opacity-80 transition group-hover:opacity-100"

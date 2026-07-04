@@ -24,6 +24,7 @@ import { brandService } from '@/services/brandService';
 import Skeleton from '@/components/common/Skeleton';
 import EmptyState from '@/components/common/EmptyState';
 import { cn } from '@/utils/cn';
+import { mediaUrl } from '@/utils/mediaUrl';
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
@@ -423,8 +424,13 @@ const BrandCard = ({ brand }) => {
 
   // Build the full candidate chain so the <img onError> handler can
   // step through it. State starts at index 0; on error we advance.
+  // The uploaded ``brand.logo`` is a backend-relative ``/media/...``
+  // URL, which Vite doesn't proxy — resolve it via ``mediaUrl`` so the
+  // <img> points at the Django dev server. The CDN favicon step is
+  // already absolute (https://...); the bundled SVG lives in ``public/``
+  // and is served by Vite directly so we leave it untouched.
   const sources = [
-    brand.logo || null,
+    brand.logo ? mediaUrl(brand.logo) : null,
     cdnLogoUrl(brand.website),
     brand.slug ? `/brands/${brand.slug}.svg` : null,
   ].filter(Boolean);

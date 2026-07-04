@@ -47,6 +47,16 @@ export default defineConfig(({ mode }) => {
         changeOrigin: true,
         secure: false,
       },
+      // Forward `/media/**` to the same Django dev server. The DRF serializers
+      // return `ImageField` paths as `/media/...` relative URLs; without
+      // this proxy the browser 404s on those paths because Vite only
+      // serves `public/`. Proxying keeps `/media/...` same-origin so
+      // `mediaUrl()` doesn't need to rewrite to a different port.
+      '/media': {
+        target: djangoTarget,
+        changeOrigin: true,
+        secure: false,
+      },
     },
   },
   };

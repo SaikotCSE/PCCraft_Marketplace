@@ -54,7 +54,7 @@ class BrandCollectionView(APIView):
         return [AllowAny()]
 
     def get(self, request: Request) -> Response:
-        qs = Brand.objects.all().order_by("display_order", "name")
+        qs = Brand.objects.all().order_by("created_at")
         if request.query_params.get("featured", "").lower() in {"1", "true", "yes"}:
             qs = qs.filter(is_featured=True)
         data = BrandListSerializer(qs, many=True).data

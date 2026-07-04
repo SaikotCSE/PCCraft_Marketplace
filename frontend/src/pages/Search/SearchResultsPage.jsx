@@ -121,7 +121,10 @@ const SearchResultsPage = () => {
     queryFn: () => categoryService.tree(),
   });
   const { data: brandsData } = useQuery({
-    queryKey: ['brands-all'],
+    // Share the canonical public brand cache so admin CRUD
+    // invalidations propagate here as well as to /brands and the
+    // home strip.
+    queryKey: ['brands-list'],
     queryFn: () => brandService.list(),
   });
 

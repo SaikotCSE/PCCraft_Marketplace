@@ -64,7 +64,7 @@ class Brand(TimeStampedModel):
     class Meta:
         verbose_name = _("Brand")
         verbose_name_plural = _("Brands")
-        ordering = ("display_order", "name")
+        ordering = ("created_at",)
         constraints = [
             models.UniqueConstraint(
                 fields=("slug",),

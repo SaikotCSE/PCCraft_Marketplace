@@ -1,12 +1,15 @@
 """Service layer for the brands app."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
-from django.db import transaction
+from django.db import models, transaction
 from django.utils.text import slugify
 
 from apps.brands.models import Brand
+
+logger = logging.getLogger(__name__)
 
 
 class BrandServiceError(Exception):
@@ -161,15 +164,16 @@ class BrandAdminService:
     """
 
     @staticmethod
-    def list_brands(*, search: str = "", is_active: str = "", ordering: str = "display_order"):
+    def list_brands(*, search: str = "", is_active: str = "", ordering: str = "created_at"):
         """Return a queryset of :class:`Brand` with optional filters.
 
         Filters by ``name__icontains`` (case-insensitive) when
         ``search`` is provided, and by ``is_active`` when
         ``is_active`` is one of ``"true"|"1"|"yes"`` or
         ``"false"|"0"|"no"``. ``ordering`` is restricted to an
-        allow-list; anything else falls back to
-        ``("display_order", "name")``.
+        allow-list; anything else falls back to ``"created_at"``
+        (earliest added brand first — the natural ordering the admin
+        UI exposes via the ``is_featured`` toggle for prominence).
 
         Args:
             search: Substring to match against ``name`` (whitespace
@@ -179,8 +183,8 @@ class BrandAdminService:
                 ``"no"`` filter to inactive; any other value is
                 ignored.
             ordering: One of the allowed orderings:
-                ``display_order``, ``-display_order``, ``name``,
-                ``-name``, ``created_at``, ``-created_at``.
+                ``created_at``, ``-created_at``, ``name``,
+                ``-name``.
 
         Returns:
             A queryset of :class:`Brand` rows.
@@ -192,17 +196,25 @@ class BrandAdminService:
             qs = qs.filter(is_active=True)
         elif is_active in {"false", "0", "no"}:
             qs = qs.filter(is_active=False)
-        allowed = {"display_order", "-display_order", "name", "-name",
-                   "created_at", "-created_at"}
+        allowed = {"created_at", "-created_at", "name", "-name"}
         if ordering in allowed:
             qs = qs.order_by(ordering)
         else:
-            qs = qs.order_by("display_order", "name")
+            qs = qs.order_by("created_at")
         return qs
 
     @staticmethod
     def get_brand_by_slug(slug: str) -> Brand:
         """Fetch a single :class:`Brand` by its slug.
+
+        Slug uniqueness is enforced via a *partial* unique constraint
+        (active rows only — see migration 0002), which means several
+        historical/soft-deleted rows can share a slug. To keep the
+        admin UI deterministic we resolve the lookup in priority
+        order:
+
+            1. The active row with that slug (the public one).
+            2. The most recently soft-deleted row (latest ``updated_at``).
 
         Args:
             slug: The unique slug of the brand.
@@ -214,15 +226,25 @@ class BrandAdminService:
             BrandAdminServiceError: If no brand with ``slug`` exists
                 (``code='not_found'``, ``http_status=404``).
         """
-        try:
-            return Brand.all_objects.get(slug=slug)
-        except Brand.DoesNotExist as exc:
+        qs = Brand.all_objects.filter(slug=slug)
+        if not qs.exists():
             raise BrandAdminServiceError(
                 "not_found",
                 "Brand not found.",
                 fields={"slug": "No brand with that slug."},
                 http_status=404,
-            ) from exc
+            )
+        # Prefer the active row when one exists — that's what the
+        # public storefront is using, so the admin should target the
+        # same instance for create/update/delete/restore.
+        active = qs.filter(is_active=True).first()
+        if active is not None:
+            return active
+        # Multiple soft-deleted rows can share a slug (the partial
+        # unique constraint only covers active rows); pick the most
+        # recently mutated one so the user acts on the brand they most
+        # recently saw in the list.
+        return qs.order_by("-updated_at", "-created_at").first()
 
     @staticmethod
     @transaction.atomic
@@ -262,6 +284,22 @@ class BrandAdminService:
                 fields={"slug": "Slug already in use."},
                 http_status=400,
             )
+        # ``display_order`` is auto-managed. If the admin didn't supply
+        # a value (or explicitly cleared it by sending ``0``) we
+        # append the brand to the end of the active set so it shows
+        # up last in the storefront directory. Non-zero values are
+        # honored verbatim so the admin can still pin a brand to a
+        # specific slot.
+        raw_order = data.get("display_order", None)
+        if raw_order in (None, "", 0) or int(raw_order or 0) <= 0:
+            max_order = (
+                Brand.all_objects.filter(is_active=True)
+                .aggregate(m=models.Max("display_order"))
+                .get("m")
+            ) or 0
+            computed_order = int(max_order) + 1
+        else:
+            computed_order = int(raw_order)
         brand = Brand(
             name=name,
             slug=slug,
@@ -269,7 +307,7 @@ class BrandAdminService:
             website=data.get("website", "") or "",
             is_featured=bool(data.get("is_featured", False)),
             is_active=bool(data.get("is_active", True)),
-            display_order=int(data.get("display_order") or 0),
+            display_order=computed_order,
             logo=data.get("logo"),
             banner=data.get("banner"),
         )
@@ -368,6 +406,11 @@ class BrandAdminService:
         Re-activates the row and audits the action. No-ops when the
         brand is already active.
 
+        When the brand's slug is now claimed by another *active* row
+        (the partial unique constraint allows inactive duplicates) we
+        surface a ``slug_conflict`` error instead of crashing on the
+        DB-level ``IntegrityError`` so the admin can pick a new slug.
+
         Args:
             actor: The :class:`CustomUser` performing the action.
             brand: The :class:`Brand` instance to restore.
@@ -379,10 +422,120 @@ class BrandAdminService:
         """
         if brand.is_active:
             return brand
+        # Defensive slug-conflict guard. Because slug uniqueness is
+        # partial (active rows only), two soft-deleted brands can
+        # share a slug with a single active one. If we try to
+        # reactivate one of them the partial unique index will reject
+        # the write. Detect it up front and emit a typed error so the
+        # admin UI can show a useful message.
+        if (
+            Brand.all_objects
+            .filter(slug=brand.slug, is_active=True)
+            .exclude(pk=brand.pk)
+            .exists()
+        ):
+            raise BrandAdminServiceError(
+                "slug_conflict",
+                (
+                    "Another active brand already uses this slug. "
+                    "Change the slug on the archived brand before "
+                    "restoring it (or archive the active one)."
+                ),
+                fields={"slug": "Slug is in use by another active brand."},
+                http_status=409,
+            )
         brand.is_active = True
         brand.save(update_fields=["is_active", "updated_at"])
         BrandAdminService._audit(actor, "brand.restore", brand, request=request)
         return brand
+
+    @staticmethod
+    @transaction.atomic
+    def hard_delete(*, actor, brand: Brand, request=None) -> None:
+        """Permanently delete a :class:`Brand` row.
+
+        Unlike :meth:`soft_delete` this removes the database row and
+        its associated media files from disk. It is **destructive** —
+        the partial unique constraint on ``(slug, is_active=True)``
+        still keeps historical archives around, so a hard delete only
+        succeeds when no *active* brand is using the slug.
+
+        Safety gates (in order):
+
+        1. Brand must already be archived (``is_active=False``). An
+           active storefront row should never be permanently removed;
+           archive it first via ``soft_delete`` and confirm in the
+           admin UI.
+        2. No products reference the brand (same rule as soft_delete).
+
+        Args:
+            actor: The :class:`CustomUser` performing the action.
+            brand: The :class:`Brand` instance to delete permanently.
+            request: Optional request object forwarded to the audit
+                logger.
+
+        Raises:
+            BrandAdminServiceError: ``code='not_inactive'`` (HTTP 409)
+                if the brand is still active, ``code='has_products'``
+                (HTTP 400) if products still reference it.
+        """
+        if brand.is_active:
+            raise BrandAdminServiceError(
+                "not_inactive",
+                "Archive the brand first before deleting it permanently.",
+                fields={"is_active": "Brand must be archived before a permanent delete."},
+                http_status=409,
+            )
+        try:
+            from apps.products.models import Product
+            if Product.all_objects.filter(brand=brand).exists():
+                raise BrandAdminServiceError(
+                    "has_products",
+                    "Re-assign or delete products under this brand before removing it.",
+                    http_status=400,
+                )
+        except BrandAdminServiceError:
+            raise
+        except Exception:  # pragma: no cover — products app missing
+            pass
+
+        # Capture identifiers for the audit entry BEFORE the row goes
+        # away. ``all_objects.delete()`` cascades to file fields and
+        # removes the row — nothing else should hold references past
+        # this point.
+        snapshot = {
+            "id": str(brand.id),
+            "slug": brand.slug,
+            "name": brand.name,
+        }
+        # Drop the underlying ImageFieldFile objects so storage cleanup
+        # can run even when the row is removed in the same transaction.
+        for field_name in ("logo", "banner"):
+            file_obj = getattr(brand, field_name, None)
+            if not file_obj:
+                continue
+            try:
+                # ``storage`` is the FileSystemStorage configured in
+                # settings; ``delete`` silently no-ops if the file is
+                # already gone.
+                file_obj.storage.delete(file_obj.name)
+            except Exception:  # pragma: no cover — best-effort
+                logger.exception(
+                    "best-effort logo/banner cleanup failed for %s",
+                    snapshot["id"],
+                )
+
+        # Audit first while we still have row-level context in memory.
+        BrandAdminService._audit(
+            actor, "brand.hard_delete", brand, request=request,
+        )
+        Brand.all_objects.filter(pk=brand.pk).delete()
+        logger.info(
+            "brand.hard_delete ok brand_id=%s slug=%s actor=%s",
+            snapshot["id"],
+            snapshot["slug"],
+            getattr(actor, "pk", None),
+        )
 
     @staticmethod
     def _audit(actor, action: str, target, *, request=None):

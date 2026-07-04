@@ -180,3 +180,36 @@ class AdminBrandRestoreView(APIView):
             data=BrandAdminDetailSerializer(brand).data,
             status=status.HTTP_200_OK,
         )
+
+
+# ====================================================================
+# Hard delete (permanent)
+# ====================================================================
+class AdminBrandHardDeleteView(APIView):
+    """``DELETE /api/v1/admin/brands/{slug}/hard/``.
+
+    Permanently removes a previously archived brand. The endpoint
+    refuses to act on active rows so admins can never accidentally
+    delete a brand the storefront is currently rendering. Pair this
+    with the audit log (action ``brand.hard_delete``) to keep a
+    paper trail.
+    """
+
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def delete(self, request: Request, slug: str) -> Response:
+        try:
+            brand = BrandAdminService.get_brand_by_slug(slug)
+            BrandAdminService.hard_delete(
+                actor=request.user, brand=brand, request=request,
+            )
+        except BrandAdminServiceError as exc:
+            return _service_error(exc)
+        logger.info(
+            "admin.brands.hard_delete ok brand_id=%s slug=%s actor=%s",
+            brand.pk, brand.slug, request.user.pk,
+        )
+        return api_response(
+            data={"message": "Brand permanently deleted.", "slug": slug},
+            status=status.HTTP_200_OK,
+        )

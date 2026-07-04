@@ -34,7 +34,6 @@ const ShopPage = lazy(() => import('@pages/Products/ShopPage'));
 const ProductDetailPage = lazy(() => import('@pages/ProductDetails/ProductDetailPage'));
 const CategoriesPage = lazy(() => import('@pages/Categories/CategoriesPage'));
 const BrandsPage = lazy(() => import('@pages/Categories/BrandsPage'));
-const BrandDetailPage = lazy(() => import('@pages/Categories/BrandDetailPage'));
 const SearchPage = lazy(() => import('@pages/Search/SearchResultsPage'));
 const PCBuilderPage = lazy(() => import('@pages/PCBuilder/PCBuilderPage'));
 const MyBuildsPage = lazy(() => import('@pages/MyBuilds/MyBuildsPage'));
@@ -105,7 +104,6 @@ export const router = createBrowserRouter([
       { path: ROUTE_PATHS.PRODUCT_DETAIL, element: withSuspense(ProductDetailPage) },
       { path: ROUTE_PATHS.CATEGORIES, element: withSuspense(CategoriesPage) },
       { path: ROUTE_PATHS.BRANDS, element: withSuspense(BrandsPage) },
-      { path: ROUTE_PATHS.BRAND_DETAIL, element: withSuspense(BrandDetailPage) },
       { path: ROUTE_PATHS.SEARCH, element: withSuspense(SearchPage) },
       { path: ROUTE_PATHS.PC_BUILDER, element: withSuspense(PCBuilderPage) },
       { path: ROUTE_PATHS.SHARED_BUILD, element: withSuspense(SharedBuildPage) },

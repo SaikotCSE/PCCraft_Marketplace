@@ -63,12 +63,44 @@ export const adminService = {
   removeVendorReply: (id) => api.delete(`/admin/reviews/${id}/reply/`).then(unwrap),
 
   // ----- Brands -----
-  listBrands: (params) => api.get('/admin/brands/', { params }).then(unwrap),
+  // Backend ``AdminBrandCollectionView`` reads ``search``, ``is_active``
+  // (tri-state ``true|false``), and ``ordering`` from the query string.
+  // Front-end params MUST match those names — sending ``q`` (used by
+  // the categories list) silently no-ops on the brand endpoint and
+  // returns every brand regardless of the search box.
+  listBrands: (params) =>
+    api.get('/admin/brands/', {
+      params: {
+        search: params?.q || undefined,
+        is_active: params?.is_active,
+        ordering: params?.ordering,
+        page: params?.page,
+        page_size: params?.page_size,
+      },
+    }).then(unwrap),
+  // Paged variant: returns the full APIResponse envelope so the grid
+  // page can read ``meta.pagination`` (page / total_pages / has_next /
+  // has_previous / total_items). The plain ``listBrands`` above strips
+  // meta via ``unwrap`` and is only useful when the caller doesn't
+  // need pagination — kept for backwards compatibility with existing
+  // call sites.
+  listBrandsPage: (params) =>
+    api.get('/admin/brands/', {
+      params: {
+        search: params?.q || undefined,
+        is_active: params?.is_active,
+        ordering: params?.ordering,
+        page: params?.page,
+        page_size: params?.page_size,
+      },
+    }).then((r) => r.data),
   getBrand: (slug) => api.get(`/admin/brands/${slug}/`).then(unwrap),
   createBrand: (data) => api.post('/admin/brands/', data).then(unwrap),
   updateBrand: (slug, data) => api.patch(`/admin/brands/${slug}/`, data).then(unwrap),
   deleteBrand: (slug) => api.delete(`/admin/brands/${slug}/`).then(unwrap),
   restoreBrand: (slug) => api.patch(`/admin/brands/${slug}/restore/`).then(unwrap),
+  hardDeleteBrand: (slug) =>
+    api.delete(`/admin/brands/${slug}/hard/`).then(unwrap),
 
   // ----- Categories -----
   listCategories: (params) => api.get('/admin/categories/', { params }).then(unwrap),
