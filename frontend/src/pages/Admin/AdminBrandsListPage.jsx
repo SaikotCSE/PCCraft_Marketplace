@@ -765,7 +765,7 @@ const BrandCard = ({
         )}
 
         {/* Action row */}
-        <div className="mt-3 flex items-center justify-between gap-1 border-t border-surface-100 pt-3">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-surface-100 pt-3">
           {inactive ? (
             <button
               type="button"
@@ -784,6 +784,18 @@ const BrandCard = ({
             >
               <Edit3 className="h-3.5 w-3.5" />
               Edit
+            </button>
+          )}
+          {inactive && onHardDelete && (
+            <button
+              type="button"
+              onClick={onHardDelete}
+              disabled={hardDeleting}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+              title="Delete permanently"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              Delete
             </button>
           )}
           <Link
