@@ -101,6 +101,11 @@ def _admin_error_to_response(exc: UserAdminServiceError) -> Response:
         status_code = status.HTTP_403_FORBIDDEN
     elif exc.code == "not_found":
         status_code = status.HTTP_404_NOT_FOUND
+    elif exc.code == "user_has_references":
+        # The pre-flight blocker check raised a structured 409 so the
+        # admin panel can render per-blocker detail instead of a bare
+        # 500 traceback from Django's ProtectedError.
+        status_code = status.HTTP_409_CONFLICT
     else:
         status_code = status.HTTP_400_BAD_REQUEST
     return _bad_request(exc.code, exc.message, fields=exc.fields or None, status_code=status_code)

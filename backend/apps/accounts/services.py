@@ -19,6 +19,7 @@ from typing import Any, Mapping
 from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
@@ -905,6 +906,65 @@ class UserAdminService:
         UserAdminService._audit(actor, "user.soft_delete", user, reason)
         return user
 
+    # ------------------------------------------------------------------
+    # Hard-delete blocker detection
+    # ------------------------------------------------------------------
+    # ``CustomUser`` has several ``on_delete=PROTECT`` FKs from other
+    # apps (notably ``orders.Order.user``, ``orders.ReturnRequest.customer``
+    # and ``reviews.Review.user``) that intentionally refuse to let a
+    # user row disappear while history rows still reference it. We
+    # surface those as a structured 409 ``user_has_references`` response
+    # so the admin panel can show *what* is blocking the delete rather
+    # than a generic 500 traceback from ``ProtectedError``.
+    @staticmethod
+    def _collect_hard_delete_blockers(user: CustomUser) -> list[dict]:
+        """Return ``[{model, field, count, label}, ...]`` for every
+        foreign key that would block this user's permanent delete.
+
+        Imports are local to keep the module load graph cheap and to
+        avoid hard-coupling ``apps.accounts`` to optional apps.
+        """
+        blockers: list[dict] = []
+
+        def _add(qs, model_label: str, field_name: str, count: int) -> None:
+            if count <= 0:
+                return
+            blockers.append({
+                "model": model_label,
+                "field": field_name,
+                "count": count,
+                "label": f"{count} {model_label} row{'s' if count != 1 else ''}",
+            })
+
+        # orders.Order.user (PROTECT, related_name='orders')
+        try:
+            from apps.orders.models import Order
+        except Exception:  # pragma: no cover -- app not installed
+            Order = None  # type: ignore[assignment]
+        if Order is not None:
+            count = Order.objects.filter(user=user).count()
+            _add(Order.objects.all(), "Order", "user", count)
+
+        # orders.ReturnRequest.customer (PROTECT, related_name='return_requests')
+        try:
+            from apps.orders.models import ReturnRequest
+        except Exception:  # pragma: no cover -- app not installed
+            ReturnRequest = None  # type: ignore[assignment]
+        if ReturnRequest is not None:
+            count = ReturnRequest.objects.filter(customer=user).count()
+            _add(ReturnRequest.objects.all(), "ReturnRequest", "customer", count)
+
+        # reviews.Review.user (PROTECT, related_name='reviews')
+        try:
+            from apps.reviews.models import Review
+        except Exception:  # pragma: no cover -- app not installed
+            Review = None  # type: ignore[assignment]
+        if Review is not None:
+            count = Review.objects.filter(user=user).count()
+            _add(Review.objects.all(), "Review", "user", count)
+
+        return blockers
+
     @staticmethod
     @transaction.atomic
     def hard_delete(*, actor, user_id, reason: str | None = None) -> dict:
@@ -922,6 +982,13 @@ class UserAdminService:
         log still has something meaningful to record (the row no
         longer exists after the call).
 
+        ``on_delete=PROTECT`` FKs (notably ``Order`` and ``ReturnRequest``
+        from ``apps.orders`` and ``Review`` from ``apps.reviews``) block
+        the row from disappearing while history rows reference it --
+        those surface as a 409 ``user_has_references`` error carrying a
+        ``blockers`` list, so the admin panel can tell the operator
+        which related rows must be cleaned up first.
+
         Args:
             actor: The :class:`CustomUser` performing the action
                 (must be an admin; superuser required to act on
@@ -931,22 +998,76 @@ class UserAdminService:
                 audit log.
 
         Returns:
-            ``{"id": "...", "email": "..."}`` -- the snapshot of
-            what was deleted, for the response body.
+            ``{"id": "...", "email": "...", "role": "..."}`` -- the
+            snapshot of what was deleted, for the response body.
 
         Raises:
             UserAdminServiceError: If the user is not found, the
-                actor is the target (self-action), or the actor lacks
-                privilege to manage another admin.
+                actor is the target (self-action), the actor lacks
+                privilege to manage another admin, or the user still
+                has rows that reference it via PROTECT FKs.
         """
         user = UserAdminService.get_user(user_id)
         UserAdminService._ensure_can_manage(actor, user)
+
+        blockers = UserAdminService._collect_hard_delete_blockers(user)
+        if blockers:
+            # ``fields`` carries the structured payload so the view
+            # can serialise it under ``error.fields`` and the admin
+            # panel can render a per-blocker list.
+            summary = "; ".join(b["label"] for b in blockers)
+            raise UserAdminServiceError(
+                "user_has_references",
+                (
+                    "Cannot permanently delete this user while related "
+                    f"history rows still reference them: {summary}. "
+                    "Remove or reassign those rows first."
+                ),
+                fields={"blockers": blockers},
+                http_status=409,
+            )
+
         snapshot = {
             "id": str(user.pk),
             "email": user.email,
             "role": user.role,
         }
-        user.delete()
+        try:
+            user.delete()
+        except ProtectedError as exc:
+            # Defensive: a ``PROTECT`` FK we did not list above still
+            # blocked the delete. Translate into the same structured
+            # 409 the pre-flight check would have produced, using the
+            # model names Django actually reported. ``protected_objects``
+            # is a queryset of every offending row.
+            live_blockers: list[dict] = []
+            for obj in exc.protected_objects:
+                live_blockers.append({
+                    "model": type(obj).__name__,
+                    "field": next(
+                        (f.name for f in type(obj)._meta.fields
+                         if getattr(f, "remote_field", None)
+                         and getattr(f.remote_field, "model", None) is CustomUser),
+                        "user",
+                    ),
+                    "count": 1,
+                    "label": f"{type(obj).__name__} row",
+                })
+            logger.warning(
+                "accounts.hard_delete unexpected ProtectedError user_id=%s offenders=%s",
+                user.pk, [b["model"] for b in live_blockers],
+            )
+            raise UserAdminServiceError(
+                "user_has_references",
+                (
+                    "Cannot permanently delete this user while related "
+                    "history rows still reference them. Remove or reassign "
+                    "those rows first."
+                ),
+                fields={"blockers": live_blockers},
+                http_status=409,
+            ) from exc
+
         UserAdminService._audit(
             actor, "user.hard_delete", target=None,
             reason=reason, metadata=snapshot,

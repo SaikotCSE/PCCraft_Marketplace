@@ -195,22 +195,58 @@ const AdminUsersPage = () => {
       toast.error(err?.response?.data?.error?.message || 'Delete failed'),
   });
 
+  // Dedicated toast id so identical failure toasts *replace* the
+  // previous one rather than stacking into an unreadable column.
+  // Used by every ``hardDeleteMutation`` failure path below.
+  const HARD_DELETE_BLOCKER_TOAST_ID = 'hard-delete-blockers';
+  const HARD_DELETE_GENERIC_TOAST_ID = 'hard-delete-generic';
+
   const hardDeleteMutation = useMutation({
     mutationFn: ({ id, reason }) =>
       adminService.hardDeleteUser(id, { reason }),
     onSuccess: (snapshot) => {
+      // The success toast is also keyed so any leftover error toast
+      // disappears the moment the delete actually completes.
       toast.success(
         `User ${snapshot?.email || ''} permanently deleted. They can re-register with the same email.`,
+        { id: HARD_DELETE_GENERIC_TOAST_ID },
       );
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
       setHardDeleteTarget(null);
       setHardDeleteConfirm('');
       setHardDeleteReason('');
     },
-    onError: (err) =>
+    onError: (err) => {
+      const errorObj = err?.response?.data?.error;
+      // ``user_has_references`` is the structured 409 raised when
+      // PROTECT FKs (orders, return requests, reviews) still point
+      // at the user. Render the per-blocker list so the admin
+      // knows which related rows must be cleaned up first instead
+      // of seeing a bare "Permanent delete failed".
+      if (errorObj?.code === 'user_has_references') {
+        const blockers = errorObj?.fields?.blockers;
+        const summary = Array.isArray(blockers) && blockers.length
+          ? blockers
+              .map((b) => b.label || `${b.count} ${b.model}`)
+              .join(', ')
+          : 'related history rows';
+        toast.error(
+          `Cannot permanently delete this user while ${summary} still reference them. Remove or reassign those rows first.`,
+          { id: HARD_DELETE_BLOCKER_TOAST_ID, duration: 8000 },
+        );
+        // Close the dialog so the admin isn't staring at a stale
+        // "type DELETE to confirm" prompt while they go clean up
+        // the blocker rows. Form fields reset for the next target.
+        setHardDeleteTarget(null);
+        setHardDeleteConfirm('');
+        setHardDeleteReason('');
+        return;
+      }
       toast.error(
-        err?.response?.data?.error?.message || 'Permanent delete failed',
-      ),
+        errorObj?.message || 'Permanent delete failed',
+        { id: HARD_DELETE_GENERIC_TOAST_ID },
+      );
+    },
   });
 
   // ---------- derived -------------------------------------------------
