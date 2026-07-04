@@ -9,13 +9,22 @@
 //   - Reserved slot (PCBuilderChip) at the bottom — Tier 3 will populate it.
 import { Link } from 'react-router-dom';
 import { ShoppingCart, Heart, Star } from 'lucide-react';
+import toast from 'react-hot-toast';
 import PriceDisplay from './PriceDisplay';
 import StockBadge from './StockBadge';
+import { useWishlistStore } from '@context/useWishlistStore';
 
 const PLACEHOLDER_IMG =
   'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 3"><rect width="4" height="3" fill="%23e5e7eb"/></svg>';
 
 const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = null }) => {
+  // Subscribe to the wishlist store so the heart flips + recolors as soon as
+  // the user toggles. The store handles anonymous-vs-authenticated transparently
+  // (local add for anon, server round-trip for logged-in users).
+  const hasInWishlist = useWishlistStore((s) =>
+    product?.id ? s.has(product.id) : false,
+  );
+  const toggleWishlist = useWishlistStore((s) => s.toggle);
   if (!product) return null;
 
   const {
@@ -160,14 +169,48 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
           </button>
           <button
             type="button"
-            onClick={(e) => {
+            onClick={async (e) => {
               e.preventDefault();
-              onToggleWishlist?.(product);
+              // Honour a caller-supplied handler first so a future parent
+              // (e.g. WishlistPage) can override behaviour, but default to
+              // the store toggle which is the canonical path for Shop /
+              // Category / Search / Home grids.
+              if (onToggleWishlist) {
+                onToggleWishlist(product);
+                return;
+              }
+              if (!product?.id) return;
+              // Optimistic UI: flip the heart colour immediately so a
+              // double-click doesn't sit on the "loading" frame. The store
+              // handles network idempotency for us.
+              const willAdd = !hasInWishlist;
+              try {
+                await toggleWishlist(product.id);
+                toast.success(
+                  willAdd
+                    ? `${product.name} added to wishlist`
+                    : `${product.name} removed from wishlist`,
+                );
+              } catch (err) {
+                // axiosInstance's response interceptor already surfaces the
+                // backend envelope message; only toast a fallback if the
+                // error is network-only / non-envelope.
+                if (!err?.response?.data?.error?.message) {
+                  toast.error('Could not update your wishlist. Please try again.');
+                }
+              }
             }}
-            aria-label="Add to wishlist"
-            className="rounded-lg border border-border p-2 text-text-secondary transition-colors hover:border-danger hover:text-danger"
+            aria-label={hasInWishlist ? 'Remove from wishlist' : 'Add to wishlist'}
+            aria-pressed={hasInWishlist}
+            className={
+              hasInWishlist
+                ? 'rounded-lg border border-danger bg-danger/10 p-2 text-danger transition-colors hover:bg-danger/15'
+                : 'rounded-lg border border-border p-2 text-text-secondary transition-colors hover:border-danger hover:text-danger'
+            }
           >
-            <Heart className="h-4 w-4" />
+            <Heart
+              className={`h-4 w-4 ${hasInWishlist ? 'fill-danger' : ''}`}
+            />
           </button>
         </div>
       </div>

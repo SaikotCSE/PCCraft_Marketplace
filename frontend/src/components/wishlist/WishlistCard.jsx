@@ -66,18 +66,23 @@ const WishlistCard = ({ item }) => {
   };
 
   const onRemove = async () => {
+    if (busy) return;
     setBusy(true);
     try {
-      if (item.id && typeof item.id === 'string' && item.id.includes('-')) {
-        // Server row present → optimistic remove.
-        const snapshot = { items: [], productIds: [] };
-        // Easier path: use the store's optimistic remove via productId.
-        await remove(productId);
-      } else {
-        await remove(productId);
+      const removed = await remove(productId);
+      // `remove` returns false when the product was already gone from the
+      // local cache (e.g. previous click succeeded). No backend round-trip
+      // happened, so no toast needed — but the UI is already up to date.
+      if (removed) {
+        toast.success(`Removed "${name}" from your wishlist.`);
       }
     } catch (err) {
-      toast.error('Could not remove from wishlist.');
+      // axiosInstance's response interceptor already surfaces the backend
+      // envelope message (e.g. "Wishlist item not found") as a toast, so
+      // skip a second generic error here to avoid stacking duplicates.
+      if (!err?.response?.data?.error?.message) {
+        toast.error('Could not remove from wishlist.');
+      }
     } finally {
       setBusy(false);
     }

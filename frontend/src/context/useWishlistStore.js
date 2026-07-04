@@ -68,11 +68,31 @@ export const useWishlistStore = create(
       },
 
       remove: async (productId) => {
+        // Idempotent: if the product isn't in the local cache, there's
+        // nothing to remove server-side either (previous click already
+        // succeeded, or the user is anonymous and never had it). Skip the
+        // network call instead of 404-ing on an already-deleted row, which
+        // would surface as a "Wishlist item not found" toast.
         const item = get().items.find((i) => (i.product?.id ?? i.product_id) === productId);
-        get().removeLocal(productId);
+        if (!item?.id) {
+          // Still wipe from local productIds in case the items cache is
+          // stale and the user re-clicks.
+          get().removeLocal(productId);
+          return false;
+        }
+        const rowId = item.id;
+        // Optimistic: drop from both productIds AND items so a second click
+        // can't find the row and re-fire the DELETE.
+        set({
+          items: get().items.filter((i) => i.id !== rowId),
+          productIds: get().productIds.filter((id) => id !== productId),
+        });
         try {
-          if (item?.id) await wishlistService.remove(item.id);
+          await wishlistService.remove(rowId);
+          return true;
         } catch (err) {
+          // Rollback: re-insert the row so the UI reflects server state.
+          set({ items: [...get().items, item] });
           get().addLocal(productId);
           throw err;
         }

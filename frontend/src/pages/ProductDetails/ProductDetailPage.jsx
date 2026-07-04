@@ -31,6 +31,7 @@ import {
   isBuilderCategory,
 } from '@utils/builderSlots';
 import { usePCBuilder } from '@hooks/usePCBuilder';
+import { useWishlistStore } from '@context/useWishlistStore';
 
 const ProductDetailPage = () => {
   const { slug } = useParams();
@@ -66,6 +67,14 @@ const ProductDetailPage = () => {
   // across renders so subscribing to it directly avoids re-rendering on
   // every unrelated slot change in the build.
   const setBuilderSlot = usePCBuilder((s) => s.setSlot);
+
+  // Wishlist heart — subscribe to the store so the icon reflects the saved
+  // state immediately. The store's `toggle` handles anonymous local add and
+  // authenticated server round-trip in one call.
+  const hasInWishlist = useWishlistStore((s) =>
+    product?.id ? s.has(product.id) : false,
+  );
+  const toggleWishlist = useWishlistStore((s) => s.toggle);
 
   if (isLoading) {
     return (
@@ -115,8 +124,22 @@ const ProductDetailPage = () => {
     // Module 3 will wire this to useCartStore.addItem().
     toast.success(`${product.name} × ${clampedQty} added to cart`);
   };
-  const handleWishlist = () => {
-    toast.success(`${product.name} added to wishlist`);
+  const handleWishlist = async () => {
+    if (!product?.id) return;
+    const willAdd = !hasInWishlist;
+    try {
+      await toggleWishlist(product.id);
+      toast.success(
+        willAdd
+          ? `${product.name} added to wishlist`
+          : `${product.name} removed from wishlist`,
+      );
+    } catch (err) {
+      toast.error(
+        err?.response?.data?.error?.message ||
+          'Could not update your wishlist. Please try again.',
+      );
+    }
   };
 
   // Module 8 — PC Builder integration. When the product's category maps
@@ -257,10 +280,15 @@ const ProductDetailPage = () => {
             <button
               type="button"
               onClick={handleWishlist}
-              aria-label="Add to wishlist"
-              className="rounded-lg border border-border p-2.5 hover:border-danger hover:text-danger"
+              aria-label={hasInWishlist ? 'Remove from wishlist' : 'Add to wishlist'}
+              aria-pressed={hasInWishlist}
+              className={
+                hasInWishlist
+                  ? 'rounded-lg border border-danger bg-danger/10 p-2.5 text-danger hover:bg-danger/15'
+                  : 'rounded-lg border border-border p-2.5 hover:border-danger hover:text-danger'
+              }
             >
-              <Heart className="h-5 w-5" />
+              <Heart className={`h-5 w-5 ${hasInWishlist ? 'fill-danger' : ''}`} />
             </button>
 
             {showBuilderCta && (
