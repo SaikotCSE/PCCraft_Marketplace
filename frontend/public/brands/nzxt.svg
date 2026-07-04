@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="NZXT">
+  <title>NZXT</title>
+  <rect width="128" height="128" rx="14" fill="#0F0F0F"/>
+  <path d="M40 50 L40 78 L52 78 L52 60 L62 78 L74 78 L74 50 L62 50 L62 68 L52 50 Z" fill="#FFFFFF"/>
+  <path d="M80 50 L80 78 L94 78 L94 60 L106 78 L92 78 L92 68 L80 68 Z" fill="#7B3FE4"/>
+  <text x="64" y="106" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="14" font-weight="800" fill="#7B3FE4" letter-spacing="3">NZXT</text>
+</svg>

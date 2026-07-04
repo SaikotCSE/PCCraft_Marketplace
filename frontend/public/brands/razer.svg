@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Razer">
+  <title>Razer</title>
+  <rect width="128" height="128" rx="20" fill="#000000"/>
+  <g transform="translate(64 58)" fill="#00FF00">
+    <path d="M -28 16 L -8 -16 L -8 0 L 8 0 L 8 -16 L 28 16 L 12 16 L 4 4 L -4 4 L -12 16 Z"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="800" fill="#00FF00" letter-spacing="2">RAZER</text>
+</svg>

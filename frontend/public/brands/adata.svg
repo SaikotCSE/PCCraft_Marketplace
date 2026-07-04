@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ADATA">
+  <title>ADATA</title>
+  <rect width="128" height="128" rx="20" fill="#000000"/>
+  <g transform="translate(64 54)">
+    <polygon points="-22,-16 -6,-16 6,0 -6,16 -22,16" fill="#1A8536"/>
+    <polygon points="-6,-16 14,-16 22,0 14,16 -6,16" fill="#FFFFFF"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="900" fill="#1A8536" letter-spacing="3">ADATA</text>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Cooler Master">
+  <title>Cooler Master</title>
+  <rect width="128" height="128" rx="14" fill="#FFFFFF"/>
+  <polygon points="64,28 92,68 36,68" fill="#E30613"/>
+  <circle cx="64" cy="58" r="12" fill="#FFFFFF"/>
+  <circle cx="64" cy="58" r="6" fill="#E30613"/>
+  <text x="64" y="100" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="9" font-weight="800" fill="#1A1A1A" letter-spacing="1.5">COOLER MASTER</text>
+</svg>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Arctic">
+  <title>Arctic</title>
+  <rect width="128" height="128" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
+  <g transform="translate(64 54)">
+    <!-- snowflake -->
+    <g stroke="#00B0F0" stroke-width="3" stroke-linecap="round">
+      <line x1="0" y1="-22" x2="0" y2="22"/>
+      <line x1="-19" y1="-11" x2="19" y2="11"/>
+      <line x1="-19" y1="11" x2="19" y2="-11"/>
+      <line x1="-8" y1="-20" x2="-8" y2="-14"/>
+      <line x1="8" y1="-20" x2="8" y2="-14"/>
+      <line x1="-8" y1="14" x2="-8" y2="20"/>
+      <line x1="8" y1="14" x2="8" y2="20"/>
+      <line x1="-21" y1="-2" x2="-15" y2="-2"/>
+      <line x1="-21" y1="2" x2="-15" y2="2"/>
+      <line x1="21" y1="-2" x2="15" y2="-2"/>
+      <line x1="21" y1="2" x2="15" y2="2"/>
+    </g>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="800" fill="#00B0F0" letter-spacing="2">ARCTIC</text>
+</svg>

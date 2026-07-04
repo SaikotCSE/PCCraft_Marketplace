@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="EVGA">
+  <title>EVGA</title>
+  <rect width="128" height="128" rx="20" fill="#111111"/>
+  <g transform="translate(64 54)">
+    <!-- angular EV mark -->
+    <path d="M -30 16 L -30 -16 L -10 -16 L -10 -4 L -18 -4 L -18 4 L -10 4 L -10 16 Z" fill="#76B900"/>
+    <path d="M 4 16 L 4 -16 L 24 -16 L 24 -4 L 16 -4 L 16 4 L 24 4 L 24 16 Z" fill="#76B900"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="900" fill="#FFFFFF" letter-spacing="3">EVGA</text>
+</svg>

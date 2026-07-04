@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Logitech">
+  <title>Logitech</title>
+  <rect width="128" height="128" rx="20" fill="#0F172A"/>
+  <g transform="translate(64 64)">
+    <circle r="38" fill="none" stroke="#FFFFFF" stroke-width="4"/>
+    <circle r="22" fill="none" stroke="#FFFFFF" stroke-width="4"/>
+    <circle r="6" fill="#00B8FC"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF" letter-spacing="1">logitech</text>
+</svg>

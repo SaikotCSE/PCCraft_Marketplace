@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ASRock">
+  <title>ASRock</title>
+  <rect width="128" height="128" rx="20" fill="#0F172A"/>
+  <g transform="translate(64 54)" fill="#E10600">
+    <path d="M -20 -10 L -10 -10 L -10 -20 L 0 -20 L 0 -10 L 10 -10 L 10 0 L 20 0 L 20 10 L 10 10 L 10 20 L 0 20 L 0 10 L -10 10 L -10 0 L -20 0 Z"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="800" fill="#E10600" letter-spacing="1.5">ASRock</text>
+</svg>

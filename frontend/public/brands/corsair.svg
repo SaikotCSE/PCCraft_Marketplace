@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Corsair">
+  <title>Corsair</title>
+  <rect width="128" height="128" rx="14" fill="#FFFFFF"/>
+  <path d="M40 70 L52 56 L60 64 L72 50 L80 58 L92 44 L100 52 L80 76 L72 68 L60 82 L48 96 Z" fill="#F2A900"/>
+  <path d="M44 78 L52 70 L60 78 L72 64 L80 72 L92 58 L100 66 L84 86 L72 74 L60 88 L52 96 Z" fill="#1A1A1A" opacity="0.25"/>
+  <text x="64" y="116" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="800" fill="#1A1A1A" letter-spacing="2">CORSAIR</text>
+</svg>

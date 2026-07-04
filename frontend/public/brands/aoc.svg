@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="AOC">
+  <title>AOC</title>
+  <rect width="128" height="128" rx="20" fill="#D7142F"/>
+  <g transform="translate(64 54)" fill="#FFFFFF">
+    <rect x="-22" y="-14" width="6" height="28" rx="2"/>
+    <circle cx="-5" cy="0" r="14" fill="none" stroke="#FFFFFF" stroke-width="5"/>
+    <path d="M 14 -14 L 22 -14 L 22 14 L 14 14 L 14 4 Q 6 4 6 -4 Q 6 -14 14 -14 Z"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="900" fill="#FFFFFF" letter-spacing="3">AOC</text>
+</svg>

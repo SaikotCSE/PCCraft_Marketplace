@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ASUS">
+  <title>ASUS</title>
+  <rect width="128" height="128" rx="14" fill="#FFFFFF"/>
+  <circle cx="64" cy="56" r="28" fill="none" stroke="#0033A0" stroke-width="6"/>
+  <path d="M50 56 L78 56 M64 42 L64 70" stroke="#0033A0" stroke-width="6" stroke-linecap="round"/>
+  <text x="64" y="106" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" font-weight="800" fill="#0033A0" letter-spacing="4">ASUS</text>
+</svg>

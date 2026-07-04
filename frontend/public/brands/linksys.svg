@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Linksys">
+  <title>Linksys</title>
+  <rect width="128" height="128" rx="20" fill="#0F172A"/>
+  <g transform="translate(64 54)" fill="#FFFFFF">
+    <rect x="-22" y="-3" width="44" height="6" rx="3"/>
+    <rect x="-22" y="-10" width="20" height="20" rx="10"/>
+    <rect x="2" y="-10" width="20" height="20" rx="10"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="800" fill="#FFFFFF" letter-spacing="2">LINKSYS</text>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Biostar">
+  <title>Biostar</title>
+  <rect width="128" height="128" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
+  <g transform="translate(64 54)" fill="#0F172A">
+    <path d="M 0 -22 L 6 -8 L 20 -8 L 9 0 L 13 14 L 0 6 L -13 14 L -9 0 L -20 -8 L -6 -8 Z"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="800" fill="#0F172A" letter-spacing="1.5">BIOSTAR</text>
+</svg>

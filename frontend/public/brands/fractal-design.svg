@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Fractal Design">
+  <title>Fractal Design</title>
+  <rect width="128" height="128" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
+  <g transform="translate(64 54)" fill="none" stroke="#0F172A" stroke-width="3" stroke-linejoin="miter">
+    <polygon points="0,-26 22,0 -22,0"/>
+    <polygon points="0,26 -22,0 22,0"/>
+  </g>
+  <text x="64" y="118" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="10" font-weight="800" fill="#0F172A" letter-spacing="1.5">FRACTAL</text>
+</svg>
