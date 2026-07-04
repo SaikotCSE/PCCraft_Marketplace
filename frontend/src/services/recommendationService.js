@@ -49,7 +49,7 @@ export const recommendationService = {
    * Public. Content-based similarity (same category+brand + spec score).
    */
   getSimilar: (slug, { limit = 10 } = {}) =>
-    api.get(`/recommendations/similar/${slug}/`, { params: { limit } }).then(unwrap),
+    api.get(`/recommendations/${slug}/similar/`, { params: { limit } }).then(unwrap),
 
   /**
    * GET /api/v1/recommendations/<slug>/frequently-bought-together/?limit=<n>
@@ -57,7 +57,7 @@ export const recommendationService = {
    */
   getFrequentlyBoughtTogether: (slug, { limit = 10 } = {}) =>
     api
-      .get(`/recommendations/frequently-bought-together/${slug}/`, {
+      .get(`/recommendations/${slug}/frequently-bought-together/`, {
         params: { limit },
       })
       .then(unwrap),

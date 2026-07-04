@@ -183,8 +183,14 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.UserRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
-        "anon": "100/hour",
-        "user": "1000/hour",
+        # 600/hour (~10 req/min) is comfortably above the product detail page's
+        # normal fan-out (product + similar + frequently-bought-together +
+        # trackView + reviews list, ~5 calls per visit) and accounts for the
+        # double-mount effect under React StrictMode in development.
+        # The tighter auth/registration throttles below still gate brute-force
+        # attempts on sensitive endpoints.
+        "anon": "600/hour",
+        "user": "5000/hour",
         # Spec Module 12 overrides: auth endpoints get tighter limits
         # via ``LoginRateThrottle`` and ``RegisterRateThrottle``.
         "login": "30/hour",

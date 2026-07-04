@@ -172,7 +172,7 @@ const ShopPage = () => {
               title={`Trending in ${activeCategoryLabel || 'this category'}`}
               fetchFn={() =>
                 recommendationService.getTrending({
-                  category_id: filters.category,
+                  category: filters.category,
                   limit: 10,
                 })
               }

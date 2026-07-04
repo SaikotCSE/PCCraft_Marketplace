@@ -36,7 +36,13 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
     review_count = 0,
   } = product;
 
-  const img = primary_image_url || primary_image?.url || PLACEHOLDER_IMG;
+  // ProductListSerializer/ProductInlineSerializer return `primary_image` as
+  // a plain absolute URL string. Other call sites (cart, wishlist, orders)
+  // use the same shape. Fall back to `primary_image_url` (cart/order items)
+  // and finally to the inline grey placeholder so missing images don't break
+  // the grid layout.
+  const img = primary_image_url || primary_image || PLACEHOLDER_IMG;
+  const imgAlt = (typeof primary_image === 'object' && primary_image?.alt_text) || name;
   // Savings = (list/struck price) − effective price. Use base_price as the
   // reference so it always reads non-negative when a discount is active.
   const savings =
@@ -51,7 +57,7 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
       <Link to={`/products/${slug}`} className="block aspect-square overflow-hidden bg-bg-muted">
         <img
           src={img}
-          alt={primary_image?.alt_text || name}
+          alt={imgAlt}
           loading="lazy"
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
         />

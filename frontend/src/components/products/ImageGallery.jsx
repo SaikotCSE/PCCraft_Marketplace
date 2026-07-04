@@ -1,17 +1,29 @@
 // ImageGallery — main image + thumbnail strip. Used on ProductDetailPage.
 //
-// Spec §2.7. Receives `images = [{id, url, alt_text, is_primary, position}]`.
-// Clicking a thumbnail swaps the main image; keyboard arrow keys supported.
+// Spec §2.7. Receives `images = [{id, image, alt_text, is_primary, display_order}]`.
+// ProductImageSerializer exposes `image` as the absolute URL string (DRF's
+// ImageField resolves to a URL when `request` is in context). Tolerate the
+// alternative `{ url }` shape too so any future serializer tweak stays
+// backwards-compatible. Clicking a thumbnail swaps the main image; keyboard
+// arrow keys supported.
 import { useEffect, useState, useCallback } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 const PLACEHOLDER =
   'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 3"><rect width="4" height="3" fill="%23e5e7eb"/></svg>';
 
+const normalize = (img, i) => ({
+  id: img.id ?? `placeholder-${i}`,
+  url: img.url || img.image || PLACEHOLDER,
+  alt_text: img.alt_text,
+  is_primary: img.is_primary,
+  position: img.position ?? img.display_order ?? i,
+});
+
 const ImageGallery = ({ images = [], alt = '' }) => {
   const safe = images.length
-    ? images
-    : [{ id: 'placeholder', url: PLACEHOLDER, alt_text: alt, is_primary: true, position: 0 }];
+    ? images.map(normalize)
+    : [normalize({ id: 'placeholder', image: PLACEHOLDER, alt_text: alt, is_primary: true, position: 0 }, 0)];
   const sorted = [...safe].sort(
     (a, b) => (b.is_primary ? 1 : 0) - (a.is_primary ? 1 : 0) || (a.position ?? 0) - (b.position ?? 0),
   );
