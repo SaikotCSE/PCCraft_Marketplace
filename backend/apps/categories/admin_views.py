@@ -13,6 +13,7 @@ Endpoints:
 * ``PATCH  /{slug}/``                — update category.
 * ``DELETE /{slug}/``                — soft delete (refuses if has children).
 * ``PATCH  /{slug}/restore/``        — restore a soft-deleted category.
+* ``DELETE /{slug}/hard/``           — permanently remove an archived category.
 """
 from __future__ import annotations
 
@@ -211,5 +212,38 @@ class AdminCategoryRestoreView(APIView):
         )
         return api_response(
             data=CategoryAdminDetailSerializer(category).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+# ====================================================================
+# Hard delete (permanent)
+# ====================================================================
+class AdminCategoryHardDeleteView(APIView):
+    """``DELETE /api/v1/admin/categories/{slug}/hard/``.
+
+    Permanently removes a previously archived category. The endpoint
+    refuses to act on active rows so admins can never accidentally
+    delete a category the storefront is currently rendering. Pair this
+    with the audit log (action ``category.hard_delete``) to keep a
+    paper trail.
+    """
+
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def delete(self, request: Request, slug: str) -> Response:
+        try:
+            category = CategoryAdminService.get_category_by_slug(slug)
+            CategoryAdminService.hard_delete(
+                actor=request.user, category=category, request=request,
+            )
+        except CategoryAdminServiceError as exc:
+            return _service_error(exc)
+        logger.info(
+            "admin.categories.hard_delete ok category_id=%s actor=%s",
+            category.pk, request.user.pk,
+        )
+        return api_response(
+            data={"message": "Category permanently deleted.", "slug": slug},
             status=status.HTTP_200_OK,
         )

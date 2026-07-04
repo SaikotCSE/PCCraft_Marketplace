@@ -111,6 +111,8 @@ export const adminService = {
     api.patch(`/admin/categories/${slug}/`, data).then(unwrap),
   deleteCategory: (slug) => api.delete(`/admin/categories/${slug}/`).then(unwrap),
   restoreCategory: (slug) => api.patch(`/admin/categories/${slug}/restore/`).then(unwrap),
+  hardDeleteCategory: (slug) =>
+    api.delete(`/admin/categories/${slug}/hard/`).then(unwrap),
 
   // ----- Products (moderation) -----
   // Spec §3163-3175: id-based detail / soft-delete + slug-based

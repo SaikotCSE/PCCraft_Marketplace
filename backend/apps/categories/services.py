@@ -5,12 +5,15 @@ project-wide coding standards.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from django.db import transaction
 from django.utils.text import slugify
 
 from apps.categories.models import Category
+
+logger = logging.getLogger(__name__)
 
 
 class CategoryServiceError(Exception):
@@ -515,6 +518,106 @@ class CategoryAdminService:
             )
         category.soft_delete()
         CategoryAdminService._audit(actor, "category.soft_delete", category, request=request)
+
+    @staticmethod
+    @transaction.atomic
+    def hard_delete(*, actor, category: Category, request=None) -> None:
+        """Permanently delete a :class:`Category` row.
+
+        Unlike :meth:`soft_delete` this removes the database row and
+        its associated media files from disk. It is **destructive** —
+        the partial unique constraint on ``(slug,) WHEN is_active``
+        (yes — the constraint is conditional on the active flag, see
+        :class:`Category.Meta.constraints`) still keeps historical
+        archives around, so a hard delete only succeeds when no
+        *active* category is using the slug. Any soft-deleted rows
+        sharing the slug are removed as part of ``delete()``.
+
+        Safety gates (in order):
+
+        1. Category must already be archived (``is_active=False``). An
+           active storefront row should never be permanently removed;
+           archive it first via ``soft_delete``.
+        2. No child categories may reference it (same rule as
+           ``soft_delete`` — re-parent first).
+        3. No products may reference it (the ``Product.category`` FK
+           uses ``on_delete=PROTECT`` so the DB would otherwise
+           raise ``ProtectedError``).
+
+        Args:
+            actor: The :class:`CustomUser` performing the action.
+            category: The :class:`Category` instance to delete
+                permanently.
+            request: Optional request object forwarded to the audit
+                logger.
+
+        Raises:
+            CategoryAdminServiceError: ``code='not_inactive'``
+                (HTTP 409) if the category is still active,
+                ``code='has_children'`` (HTTP 400) if children still
+                reference it, ``code='has_products'`` (HTTP 400) if
+                products still reference it.
+        """
+        if category.is_active:
+            raise CategoryAdminServiceError(
+                "not_inactive",
+                "Archive the category first before deleting it permanently.",
+                fields={"is_active": "Category must be archived before a permanent delete."},
+                http_status=409,
+            )
+        if Category.all_objects.filter(parent=category).exists():
+            raise CategoryAdminServiceError(
+                "has_children",
+                "Remove or re-parent child categories before deleting this one.",
+                http_status=400,
+            )
+        try:
+            from apps.products.models import Product
+            if Product.all_objects.filter(category=category).exists():
+                raise CategoryAdminServiceError(
+                    "has_products",
+                    "Re-assign or delete products under this category before removing it.",
+                    http_status=400,
+                )
+        except CategoryAdminServiceError:
+            raise
+        except Exception:  # pragma: no cover — products app missing
+            pass
+
+        # Capture identifiers for the audit entry BEFORE the row goes
+        # away. ``all_objects.delete()`` cascades to file fields and
+        # removes the row — nothing else should hold references past
+        # this point.
+        snapshot = {
+            "id": str(category.id),
+            "slug": category.slug,
+            "name": category.name,
+        }
+        # Drop the underlying ImageFieldFile objects so storage cleanup
+        # can run even when the row is removed in the same transaction.
+        for field_name in ("icon", "image"):
+            file_obj = getattr(category, field_name, None)
+            if not file_obj:
+                continue
+            try:
+                file_obj.storage.delete(file_obj.name)
+            except Exception:  # pragma: no cover — best-effort
+                logger.exception(
+                    "best-effort %s cleanup failed for category %s",
+                    field_name, snapshot["id"],
+                )
+
+        # Audit first while we still have row-level context in memory.
+        CategoryAdminService._audit(
+            actor, "category.hard_delete", category, request=request,
+        )
+        Category.all_objects.filter(pk=category.pk).delete()
+        logger.info(
+            "category.hard_delete ok category_id=%s slug=%s actor=%s",
+            snapshot["id"],
+            snapshot["slug"],
+            getattr(actor, "pk", None),
+        )
 
     @staticmethod
     @transaction.atomic

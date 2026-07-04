@@ -5,7 +5,7 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, Plus, Search, RotateCcw, Trash2, FolderTree } from 'lucide-react';
+import { Loader2, Plus, Search, RotateCcw, Trash2, FolderTree, XCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
@@ -25,6 +25,10 @@ const AdminCategoriesListPage = () => {
   const [q, setQ] = useState(params.get('q') || '');
   const [view, setView] = useState('flat'); // 'flat' | 'tree'
   const [confirmDelete, setConfirmDelete] = useState(null);
+  // Permanent-delete confirmation. Category can only be hard-deleted
+  // when it's already archived (`is_active === false`) — mirrors the
+  // brands flow and protects the storefront from accidental wipe.
+  const [confirmHardDelete, setConfirmHardDelete] = useState(null);
   const queryClient = useQueryClient();
 
   const filters = useMemo(
@@ -68,6 +72,22 @@ const AdminCategoriesListPage = () => {
     },
     onError: (err) =>
       toast.error(err?.response?.data?.error?.message || 'Delete failed'),
+  });
+
+  // Permanent delete — service layer enforces the "must be archived"
+  // gate; we just surface a friendly error if the user somehow opens
+  // the dialog on a still-active row (e.g. via stale state).
+  const hardDeleteMutation = useMutation({
+    mutationFn: (slug) => adminService.hardDeleteCategory(slug),
+    onSuccess: () => {
+      toast.success('Category permanently deleted');
+      queryClient.invalidateQueries({ queryKey: ['admin', 'categories'] });
+      setConfirmHardDelete(null);
+    },
+    onError: (err) =>
+      toast.error(
+        err?.response?.data?.error?.message || 'Permanent delete failed',
+      ),
   });
 
   const onSearch = useCallback(
@@ -153,6 +173,7 @@ const AdminCategoriesListPage = () => {
           loading={treeQuery.isLoading}
           onRestore={(slug) => restoreMutation.mutate(slug)}
           onDelete={setConfirmDelete}
+          onHardDelete={(slug) => setConfirmHardDelete({ slug })}
           restoring={restoreMutation.isPending}
         />
       ) : (
@@ -162,6 +183,7 @@ const AdminCategoriesListPage = () => {
             loading={flatQuery.isLoading}
             onRestore={(slug) => restoreMutation.mutate(slug)}
             onDelete={setConfirmDelete}
+            onHardDelete={(slug) => setConfirmHardDelete({ slug })}
             restoring={restoreMutation.isPending}
           />
 
@@ -223,6 +245,23 @@ const AdminCategoriesListPage = () => {
         loading={deleteMutation.isPending}
       />
 
+      <ConfirmDialog
+        open={Boolean(confirmHardDelete)}
+        onClose={() => setConfirmHardDelete(null)}
+        onConfirm={() =>
+          hardDeleteMutation.mutate(confirmHardDelete?.slug)
+        }
+        title="Delete category permanently?"
+        description={
+          confirmHardDelete
+            ? `“${confirmHardDelete.slug}” will be removed from the database along with its icon and banner files. This cannot be undone. Archive the category first if you only want to hide it from the storefront.`
+            : ''
+        }
+        confirmLabel="Delete permanently"
+        tone="danger"
+        loading={hardDeleteMutation.isPending}
+      />
+
       {deleteMutation.isPending && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/30">
           <Loader2 className="h-6 w-6 animate-spin text-white" />
@@ -232,7 +271,7 @@ const AdminCategoriesListPage = () => {
   );
 };
 
-const CategoryTable = ({ items, loading, onRestore, onDelete, restoring }) => (
+const CategoryTable = ({ items, loading, onRestore, onDelete, onHardDelete, restoring }) => (
   <div className="overflow-hidden rounded-xl border border-surface-200 bg-surface shadow-sm">
     <table className="min-w-full divide-y divide-surface-200 text-sm">
       <thead className="bg-surface-50">
@@ -301,14 +340,24 @@ const CategoryTable = ({ items, loading, onRestore, onDelete, restoring }) => (
                   Edit
                 </Link>
                 {cat.is_active === false ? (
-                  <button
-                    type="button"
-                    onClick={() => onRestore(cat.slug)}
-                    disabled={restoring}
-                    className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" /> Restore
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onRestore(cat.slug)}
+                      disabled={restoring}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> Restore
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onHardDelete(cat.slug)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                      title="Delete permanently"
+                    >
+                      <XCircle className="h-3.5 w-3.5" /> Delete
+                    </button>
+                  </>
                 ) : (
                   <button
                     type="button"
@@ -327,7 +376,7 @@ const CategoryTable = ({ items, loading, onRestore, onDelete, restoring }) => (
   </div>
 );
 
-const CategoryTreeView = ({ tree, loading, onRestore, onDelete, restoring }) => {
+const CategoryTreeView = ({ tree, loading, onRestore, onDelete, onHardDelete, restoring }) => {
   if (loading) {
     return (
       <div className="rounded-xl border border-surface-200 bg-surface p-4">
@@ -352,13 +401,13 @@ const CategoryTreeView = ({ tree, loading, onRestore, onDelete, restoring }) => 
   return (
     <div className="rounded-xl border border-surface-200 bg-surface p-3">
       {tree.map((root) => (
-        <TreeNode key={root.id || root.slug} node={root} depth={0} onRestore={onRestore} onDelete={onDelete} restoring={restoring} />
+        <TreeNode key={root.id || root.slug} node={root} depth={0} onRestore={onRestore} onDelete={onDelete} onHardDelete={onHardDelete} restoring={restoring} />
       ))}
     </div>
   );
 };
 
-const TreeNode = ({ node, depth, onRestore, onDelete, restoring }) => (
+const TreeNode = ({ node, depth, onRestore, onDelete, onHardDelete, restoring }) => (
   <div>
     <div
       className="group flex items-center justify-between rounded-md py-1.5 pr-2 text-sm hover:bg-surface-50"
@@ -375,16 +424,26 @@ const TreeNode = ({ node, depth, onRestore, onDelete, restoring }) => (
         <span className="text-xs text-text-secondary">/{node.slug}</span>
         {node.is_active === false && <StatusBadge status="INACTIVE" size="sm" />}
       </div>
-      <div className="opacity-0 transition-opacity group-hover:opacity-100">
+      <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
         {node.is_active === false ? (
-          <button
-            type="button"
-            onClick={() => onRestore(node.slug)}
-            disabled={restoring}
-            className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
-          >
-            Restore
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => onRestore(node.slug)}
+              disabled={restoring}
+              className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700"
+            >
+              Restore
+            </button>
+            <button
+              type="button"
+              onClick={() => onHardDelete(node.slug)}
+              className="rounded border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
+              title="Delete permanently"
+            >
+              Delete
+            </button>
+          </>
         ) : (
           <button
             type="button"
@@ -403,6 +462,7 @@ const TreeNode = ({ node, depth, onRestore, onDelete, restoring }) => (
         depth={depth + 1}
         onRestore={onRestore}
         onDelete={onDelete}
+        onHardDelete={onHardDelete}
         restoring={restoring}
       />
     ))}

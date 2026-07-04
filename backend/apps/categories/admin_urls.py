@@ -9,6 +9,7 @@ from django.urls import path
 from apps.categories.admin_views import (
     AdminCategoryCollectionView,
     AdminCategoryDetailView,
+    AdminCategoryHardDeleteView,
     AdminCategoryRestoreView,
     AdminCategoryTreeView,
 )
@@ -20,4 +21,5 @@ urlpatterns = [
     path("tree/", AdminCategoryTreeView.as_view(), name="tree"),
     path("<slug:slug>/", AdminCategoryDetailView.as_view(), name="detail"),
     path("<slug:slug>/restore/", AdminCategoryRestoreView.as_view(), name="restore"),
+    path("<slug:slug>/hard/", AdminCategoryHardDeleteView.as_view(), name="hard_delete"),
 ]
