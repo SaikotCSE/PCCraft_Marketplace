@@ -1,7 +1,8 @@
 // StockBadge — green "In Stock", yellow "Low Stock (N left)", red "Out of Stock".
 //
 // Per spec §2.7 / §1.2. Accepts either the API enum (`stock_status`) or
-// just a numeric stock_quantity.
+// just a numeric stock_quantity. Also accepts a `product` shorthand so
+// callers can pass the full API row.
 import { STOCK_STATUS } from '@/utils/constants';
 
 const styles = {
@@ -10,11 +11,22 @@ const styles = {
   OUT_OF_STOCK: 'bg-danger/15 text-danger',
 };
 
-const StockBadge = ({ stock_status, stock_quantity = 0, className = '' }) => {
+const StockBadge = (props) => {
+  const {
+    product,
+    stock_status: statusFromProps,
+    stock_quantity: quantityFromProps,
+    low_stock_threshold = 5,
+    className = '',
+  } = props;
+  const stock_status = statusFromProps ?? product?.stock_status;
+  const stock_quantity = quantityFromProps ?? product?.stock_quantity ?? 0;
+  const threshold =
+    product?.low_stock_threshold ?? low_stock_threshold ?? 5;
   let status = stock_status;
   if (!status) {
     if (stock_quantity <= 0) status = STOCK_STATUS.OUT_OF_STOCK;
-    else if (stock_quantity <= 5) status = STOCK_STATUS.LOW_STOCK;
+    else if (stock_quantity <= threshold) status = STOCK_STATUS.LOW_STOCK;
     else status = STOCK_STATUS.IN_STOCK;
   }
   const cls = styles[status] || styles.IN_STOCK;

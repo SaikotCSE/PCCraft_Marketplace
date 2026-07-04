@@ -13,8 +13,9 @@ const BD_CURRENCY = 'BDT';
  * @returns {string}              e.g. "৳ 1,25,000.00"
  */
 export function formatPrice(amount, opts = {}) {
+  if (amount === null || amount === undefined || amount === '') return '৳ 0.00';
   const value = typeof amount === 'string' ? parseFloat(amount) : amount;
-  if (Number.isNaN(value)) return '৳ 0.00';
+  if (!Number.isFinite(value)) return '৳ 0.00';
 
   const formatter = new Intl.NumberFormat(BD_LOCALE, {
     style: 'currency',

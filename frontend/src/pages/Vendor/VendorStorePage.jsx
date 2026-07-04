@@ -660,7 +660,7 @@ function computeStats(products) {
   let out = 0;
   for (const p of products) {
     const status = (p.status || '').toUpperCase();
-    const stock = Number(p.stock ?? p.inventory ?? 0);
+    const stock = readStock(p);
     if (status === 'ACTIVE') active += 1;
     else draft += 1;
     if (status === 'ACTIVE' && stock === 0) out += 1;
@@ -674,11 +674,21 @@ function computeStats(products) {
   return { active, draft, low, out };
 }
 
+// Backend serializes the on-hand count as ``stock_quantity`` (DecimalField
+// serialized to a string by DRF). Older payloads may still use
+// ``stock``/``inventory``; accept either so we don't render every row as
+// "Out of stock" just because of a field-name mismatch.
+function readStock(p) {
+  const raw = p?.stock_quantity ?? p?.stock ?? p?.inventory ?? 0;
+  const n = typeof raw === 'string' ? parseFloat(raw) : Number(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
 function filterProducts(products, search, statusFilter) {
   const q = (search || '').trim().toLowerCase();
   return (products || []).filter((p) => {
     const status = (p.status || '').toUpperCase();
-    const stock = Number(p.stock ?? p.inventory ?? 0);
+    const stock = readStock(p);
     if (statusFilter !== 'all') {
       if (statusFilter === 'low') {
         if (!(status === 'ACTIVE' && stock > 0 && stock <= LOW_STOCK_THRESHOLD))

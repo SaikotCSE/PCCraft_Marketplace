@@ -2,17 +2,25 @@
 //
 // Used inside ProductCard and ProductDetailPage (spec §2.7).
 // Accepts either pre-computed values from the API list/detail serializers
-// (preferred) or raw base/discounted/effective/discount_percent.
+// (preferred) or raw base/discounted/effective/discount_percent. Also
+// accepts a `product` shorthand so callers can pass the full API row
+// (the rest of the storefront uses that shape).
 import { formatPrice } from '@/utils/formatters';
 
-const PriceDisplay = ({
-  base_price,
-  discounted_price,
-  effective_price,
-  discount_percent = 0,
-  size = 'md',
-  className = '',
-}) => {
+const PriceDisplay = (props) => {
+  const {
+    product,
+    base_price: baseFromProps,
+    discounted_price: discountedFromProps,
+    effective_price: effectiveFromProps,
+    discount_percent = 0,
+    size = 'md',
+    className = '',
+  } = props;
+  const base_price = baseFromProps ?? product?.base_price;
+  const discounted_price = discountedFromProps ?? product?.discounted_price;
+  const effective_price =
+    effectiveFromProps ?? product?.effective_price;
   const effective = effective_price ?? discounted_price ?? base_price;
   const hasDiscount = Number(discount_percent) > 0 && discounted_price != null;
 

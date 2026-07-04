@@ -942,8 +942,18 @@ const VendorProductFormPage = () => {
   // Create / update mutation (logic unchanged).
   const saveMutation = useMutation({
     mutationFn: async (values) => {
+      // SKU is required server-side (unique per vendor). When the user
+      // leaves the field blank — the placeholder promises "Auto-generated
+      // from product name" — derive one from the product name so publish
+      // doesn't 400 on `sku: blank`.
+      const nameSlug = slugify(values.name).slice(0, 60);
+      const sku =
+        (values.sku && values.sku.trim()) ||
+        nameSlug ||
+        `pccraft-${Date.now().toString(36)}`;
       const payload = {
         ...values,
+        sku,
         discounted_price:
           values.discounted_price === '' || values.discounted_price == null
             ? null
@@ -977,10 +987,21 @@ const VendorProductFormPage = () => {
       navigate(paths.vendorStore());
     },
     onError: (err) => {
-      const msg =
-        err?.response?.data?.error?.message ||
-        err?.response?.data?.detail ||
-        'Save failed.';
+      const errBody = err?.response?.data?.error;
+      const msg = errBody?.message || err?.response?.data?.detail || 'Save failed.';
+      // Surface the per-field map the server attaches so we get a
+      // useful "field X: reason" toast instead of the generic banner.
+      const fields = errBody?.fields;
+      if (fields && typeof fields === 'object') {
+        const detail = Object.entries(fields)
+          .map(([k, v]) => {
+            const txt = Array.isArray(v) ? v.join(', ') : String(v);
+            return `${k}: ${txt}`;
+          })
+          .join(' · ');
+        toast.error(detail ? `${msg} (${detail})` : msg);
+        return;
+      }
       toast.error(msg);
     },
   });
