@@ -51,19 +51,41 @@ import Modal from '@components/common/Modal';
 import Skeleton from '@components/common/Skeleton';
 import Stepper from '@components/common/Stepper';
 import { cn } from '@/utils/cn';
-import { formatPrice } from '@utils/formatters';
+import { formatPrice, cartSubtotal, cartLineTotal } from '@utils/formatters';
 import { paths } from '@routes/routePaths';
 
-// 4 canonical steps — labels per spec.
+// 3 canonical steps — labels per the redesigned ordering workflow.
+//
+// Per the redesigned ordering workflow the customer journey is:
+//
+//   1. Shipping + Review   — pick delivery address AND confirm items
+//                            on the same page, then tap "Pay now" to
+//                            continue. The "Pay now" CTA only advances
+//                            to step 2; the actual charge happens once
+//                            the customer picks a method.
+//   2. Payment method      — pick Cash on Delivery, bKash, Nagad, or
+//                            Credit / Debit Card and tap "Place order".
+//                            Online methods redirect straight to the
+//                            matching gateway via `?pay=`; COD shows
+//                            the in-page confirmation.
+//   3. Order placed        — order number + "View order" / "Continue
+//                            shopping". Vendor fulfilment
+//                            (Confirm → Process → Ship → Deliver)
+//                            never lives on the checkout flow itself;
+//                            it shows up on the OrderDetailPage
+//                            timeline once the vendor moves the
+//                            order forward.
 const STEPS = [
-  { title: 'Shipping', subtitle: 'Where to deliver' },
-  { title: 'Review', subtitle: 'Confirm items' },
+  { title: 'Shipping & Review', subtitle: 'Where + what' },
   { title: 'Payment', subtitle: 'How to pay' },
-  { title: 'Confirmation', subtitle: 'All set' },
+  { title: 'Order placed', subtitle: 'Vendor takes over' },
 ];
 
-const SHIPPING_FEE = 0; // spec placeholder: Free / ৳0
-const TAX_FEE = 0; // spec placeholder: ৳0
+// Shipping, tax, and the running total are owned by the cart store
+// (useCartStore.computeTotals) so the Cart page and Checkout agree on
+// the same number — checkout used to hard-code 0/0/Free here, which
+// drifted from what the store actually charges. Read them from the
+// store below instead.
 
 // Empty form factory — keeps the modal pristine on each open.
 const emptyAddressForm = () => ({
@@ -85,6 +107,7 @@ const CheckoutPage = () => {
 
   // ---- stores ----
   const cartItems = useCartStore((s) => s.items);
+  const cartTotals = useCartStore((s) => s.totals);
   const fetchCart = useCartStore((s) => s.fetch);
   const clearCart = useCartStore((s) => s.clear);
   const cartLoading = useCartStore((s) => s.isLoading);
@@ -98,10 +121,12 @@ const CheckoutPage = () => {
   const deleteAddress = useOrderStore((s) => s.deleteAddress);
   const setDefaultAddress = useOrderStore((s) => s.setDefaultAddress);
   const placeOrder = useOrderStore((s) => s.placeOrder);
+  const ordersError = useOrderStore((s) => s.ordersError);
 
   // ---- local UI state ----
   const [step, setStep] = useState(0);
   const [selectedAddressId, setSelectedAddressId] = useState(null);
+  const [paymentMethod, setPaymentMethod] = useState('COD');
   const [modal, setModal] = useState(null); // null | { mode: 'add' | 'edit', address? }
   const [placing, setPlacing] = useState(false);
   const [placedOrder, setPlacedOrder] = useState(null);
@@ -120,15 +145,12 @@ const CheckoutPage = () => {
   }, [addresses, defaultAddressId, selectedAddressId]);
 
   // ---- derived ----
-  const subtotal = useMemo(
-    () =>
-      cartItems.reduce(
-        (sum, i) => sum + Number(i.line_total ?? (Number(i.unit_price ?? 0) * Number(i.quantity ?? 0))),
-        0,
-      ),
-    [cartItems],
-  );
-  const total = subtotal + SHIPPING_FEE + TAX_FEE;
+  const subtotal = useMemo(() => cartSubtotal(cartItems), [cartItems]);
+  // shipping / tax / total come from the cart store so the cart page and
+  // checkout stay in lockstep (cart store charges ৳60 shipping + 5% VAT).
+  const shipping = Number(cartTotals?.shipping ?? 0);
+  const tax = Number(cartTotals?.tax ?? 0);
+  const total = Number(cartTotals?.total ?? subtotal + shipping + tax);
   const selectedAddress = useMemo(
     () => addresses.find((a) => a.id === selectedAddressId) || null,
     [addresses, selectedAddressId],
@@ -154,8 +176,9 @@ const CheckoutPage = () => {
       const order = await placeOrder({
         address_id: selectedAddressId,
         notes: '',
+        payment_method: paymentMethod,
       });
-      // Eagerly clear the local cart so step 4 looks correct even
+      // Eagerly clear the local cart so step 3 looks correct even
       // before the next fetch resolves.
       try {
         await clearCart();
@@ -163,10 +186,31 @@ const CheckoutPage = () => {
         /* server already cleared it; safe to ignore */
       }
       setPlacedOrder(order);
-      setStep(3);
+
+      // For online methods, skip the in-page "Order placed" card and
+      // bounce straight to the order detail page with `?pay=` so the
+      // PaymentMethodModal auto-opens and the buyer pays immediately.
+      if (paymentMethod !== 'COD' && order?.order_number) {
+        const url = `${paths.orderDetail(order.order_number)}?pay=${encodeURIComponent(paymentMethod)}`;
+        navigate(url, { replace: true });
+        return;
+      }
+
+      setStep(2);
       toast.success('Order placed successfully!');
     } catch (err) {
-      // axios interceptor surfaces a toast already.
+      // The store now stores a friendly, field-level message on
+      // `ordersError`; mirror it into a toast and rely on the inline
+      // banner above the button for the long-form copy. We still log
+      // the raw error so devs can inspect the Axios envelope.
+      const msg =
+        useOrderStore.getState().ordersError ||
+        err?.response?.data?.detail ||
+        err?.message ||
+        'Failed to place order';
+      toast.error(msg);
+      // eslint-disable-next-line no-console
+      console.error('Place order failed', err);
     } finally {
       setPlacing(false);
     }
@@ -204,7 +248,7 @@ const CheckoutPage = () => {
           Checkout
         </h1>
         <p className="mt-1 text-sm text-text-secondary">
-          Complete your order in four quick steps.
+          Complete your order in three quick steps.
         </p>
       </header>
 
@@ -216,36 +260,55 @@ const CheckoutPage = () => {
       {/* Step body */}
       <div className="grid gap-6 lg:grid-cols-[1fr_320px]">
         <div>
+          {/* Step 1 — Shipping + Review combined on a single screen. */}
           {step === 0 && (
-            <StepAddress
-              addresses={addresses}
-              loading={addressesLoading}
-              selectedAddressId={selectedAddressId}
-              onSelect={setSelectedAddressId}
-              onAdd={() => setModal({ mode: 'add' })}
-              onEdit={(a) => setModal({ mode: 'edit', address: a })}
-              onDelete={(a) => {
-                if (a.is_default) {
-                  toast.error('Cannot delete the default address.');
-                  return;
-                }
-                if (window.confirm(`Delete address "${a.label || a.full_name}"?`)) {
-                  deleteAddress(a.id).catch(() => {});
-                }
-              }}
-              onSetDefault={(a) => setDefaultAddress(a.id).catch(() => {})}
+            <div className="space-y-6">
+              <header>
+                <h2 className="font-heading text-lg font-semibold text-text-primary">
+                  Shipping address &amp; review
+                </h2>
+                <p className="mt-1 text-sm text-text-secondary">
+                  Pick where to deliver and confirm what's in the box. Then tap{' '}
+                  <span className="font-semibold text-text-primary">Pay now</span> to choose
+                  your payment method.
+                </p>
+              </header>
+
+              <StepAddress
+                addresses={addresses}
+                loading={addressesLoading}
+                selectedAddressId={selectedAddressId}
+                onSelect={setSelectedAddressId}
+                onAdd={() => setModal({ mode: 'add' })}
+                onEdit={(a) => setModal({ mode: 'edit', address: a })}
+                onDelete={(a) => {
+                  if (a.is_default) {
+                    toast.error('Cannot delete the default address.');
+                    return;
+                  }
+                  if (window.confirm(`Delete address "${a.label || a.full_name}"?`)) {
+                    deleteAddress(a.id).catch(() => {});
+                  }
+                }}
+                onSetDefault={(a) => setDefaultAddress(a.id).catch(() => {})}
+              />
+              {/* Line-item review intentionally lives in the right-side
+                  Order summary sidebar only — duplicating it under the
+                  shipping address used to make the page feel twice as long. */}
+            </div>
+          )}
+
+          {/* Step 2 — Payment method picker. */}
+          {step === 1 && (
+            <StepPayment
+              selected={paymentMethod}
+              onSelect={setPaymentMethod}
+              total={total}
             />
           )}
 
-          {step === 1 && (
-            <StepReview cartItems={cartItems} />
-          )}
-
+          {/* Step 3 — Order placed confirmation. */}
           {step === 2 && (
-            <StepPayment />
-          )}
-
-          {step === 3 && (
             <StepConfirmation order={placedOrder} />
           )}
 
@@ -254,35 +317,52 @@ const CheckoutPage = () => {
             <button
               type="button"
               onClick={goBack}
-              disabled={step === 0 || step === 3 || placing}
+              disabled={step === 0 || step === 2 || placing}
               className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-4 py-2 text-sm font-medium text-text-primary shadow-sm hover:border-accent-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <ArrowLeft className="h-4 w-4" />
               Back
             </button>
 
-            {step < 2 && (
+            {/* Step 1 → "Pay now" advances to the payment-method step. */}
+            {step === 0 && (
               <button
                 type="button"
                 onClick={goNext}
-                disabled={step === 0 && !selectedAddressId}
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!selectedAddressId || cartItems.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Continue
+                Pay now
                 <ArrowRight className="h-4 w-4" />
               </button>
             )}
 
-            {step === 2 && (
-              <button
-                type="button"
-                onClick={onPlaceOrder}
-                disabled={placing || !selectedAddressId}
-                className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {placing ? 'Placing order…' : 'Place order'}
-                {!placing && <Check className="h-4 w-4" />}
-              </button>
+            {/* Step 2 → "Place order" submits the order. */}
+            {step === 1 && (
+              <div className="flex flex-col items-end gap-2">
+                {ordersError && (
+                  <div
+                    role="alert"
+                    className="w-full max-w-md rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700"
+                  >
+                    <p className="font-semibold">Could not place order</p>
+                    <p className="mt-0.5 break-words">{ordersError}</p>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={onPlaceOrder}
+                  disabled={placing || !selectedAddressId}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-5 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {placing
+                    ? 'Placing order…'
+                    : `Place order · ${
+                        PAYMENT_METHODS.find((m) => m.id === paymentMethod)?.label || 'Cash on Delivery'
+                      }`}
+                  {!placing && <Check className="h-4 w-4" />}
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -294,30 +374,56 @@ const CheckoutPage = () => {
               Order summary
             </h3>
             <ul className="mt-3 space-y-2 text-sm">
-              {cartItems.slice(0, 4).map((it) => (
-                <li key={it.id ?? it.product_id} className="flex items-center gap-2">
-                  <div className="h-10 w-10 flex-shrink-0 overflow-hidden rounded-md border border-border bg-surface-50">
-                    {it.primary_image_url || it.image_url ? (
-                      <img
-                        src={it.primary_image_url || it.image_url}
-                        alt={it.product_name || it.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : null}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-medium text-text-primary">
-                      {it.product_name || it.name || 'Item'}
-                    </p>
-                    <p className="text-[11px] text-text-secondary">
-                      {it.quantity} × {formatPrice(it.unit_price ?? it.price ?? 0)}
-                    </p>
-                  </div>
-                  <span className="text-xs font-semibold text-text-primary">
-                    {formatPrice(it.line_total ?? Number(it.unit_price ?? 0) * Number(it.quantity ?? 0))}
-                  </span>
-                </li>
-              ))}
+              {cartItems.slice(0, 4).map((it) => {
+                const product = it.product || {};
+                const productName =
+                  it.product_name || product.name || it.name || 'Item';
+                const productImage =
+                  it.primary_image_url ||
+                  product.primary_image ||
+                  product.primary_image_url ||
+                  product.images?.[0]?.image ||
+                  '';
+                const qty = Number(it.quantity ?? 1);
+                const unitPrice =
+                  it.unit_price != null
+                    ? Number(it.unit_price)
+                    : Number(
+                        it.price ??
+                          product.effective_price ??
+                          product.discounted_price ??
+                          product.base_price ??
+                          0,
+                      );
+                const line = cartLineTotal(it);
+                return (
+                  <li
+                    key={it.id ?? it.product_id}
+                    className="flex items-center gap-2"
+                  >
+                    <div className="h-10 w-10 flex-shrink-0 overflow-hidden rounded-md border border-border bg-surface-50">
+                      {productImage ? (
+                        <img
+                          src={productImage}
+                          alt={productName}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : null}
+                    </div>
+                    <div className="min-w-0 flex-1 text-xs">
+                      <p className="truncate font-medium text-text-primary">
+                        {productName}
+                      </p>
+                      <p className="text-text-secondary">
+                        {qty} × {formatPrice(unitPrice)}
+                      </p>
+                    </div>
+                    <span className="text-xs font-semibold text-text-primary">
+                      {formatPrice(line)}
+                    </span>
+                  </li>
+                );
+              })}
               {cartItems.length > 4 && (
                 <li className="text-[11px] text-text-secondary">
                   +{cartItems.length - 4} more item(s)
@@ -329,9 +435,9 @@ const CheckoutPage = () => {
               <SummaryRow label="Subtotal" value={formatPrice(subtotal)} />
               <SummaryRow
                 label="Shipping"
-                value={SHIPPING_FEE === 0 ? 'Free' : formatPrice(SHIPPING_FEE)}
+                value={shipping === 0 ? 'Free' : formatPrice(shipping)}
               />
-              <SummaryRow label="VAT" value={formatPrice(TAX_FEE)} />
+              <SummaryRow label="VAT" value={formatPrice(tax)} />
               <div className="mt-2 flex justify-between border-t border-border pt-2 text-base">
                 <dt className="font-semibold text-text-primary">Total</dt>
                 <dd className="font-bold text-text-primary">{formatPrice(total)}</dd>
@@ -528,20 +634,36 @@ const StepAddress = ({
 // ─────────────────────────────────────────────────────────────────────
 // Step 2 — Review items
 // ─────────────────────────────────────────────────────────────────────
-const StepReview = ({ cartItems }) => (
+// `hideHeading` lets the parent render a unified outer heading when
+// review sits alongside another card on the same step (avoids two
+// competing h2s on screen).
+const StepReview = ({ cartItems, hideHeading = false }) => (
   <div>
-    <h2 className="font-heading text-lg font-semibold text-text-primary">
-      Review your order
-    </h2>
-    <p className="mt-1 text-sm text-text-secondary">
-      Confirm the items and quantities before payment.
-    </p>
+    {!hideHeading && (
+      <>
+        <h2 className="font-heading text-lg font-semibold text-text-primary">
+          Review your order
+        </h2>
+        <p className="mt-1 text-sm text-text-secondary">
+          Confirm the items and quantities before payment.
+        </p>
+      </>
+    )}
 
-    <ul className="mt-4 divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface shadow-sm">
+    <ul className={`divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface shadow-sm ${hideHeading ? '' : 'mt-4'}`}>
       {cartItems.map((it) => {
-        const unitPrice = Number(it.unit_price ?? it.price ?? 0);
         const qty = Number(it.quantity ?? 0);
-        const line = Number(it.line_total ?? unitPrice * qty);
+        const unitPrice =
+          it.unit_price != null
+            ? Number(it.unit_price)
+            : Number(
+                it.price ??
+                  it.product?.effective_price ??
+                  it.product?.discounted_price ??
+                  it.product?.base_price ??
+                  0,
+              );
+        const line = cartLineTotal(it);
         const name = it.product_name || it.name || 'Product';
         const image = it.primary_image_url || it.image_url;
         const vendor =
@@ -579,20 +701,23 @@ const StepReview = ({ cartItems }) => (
 
 const PriceBlock = () => {
   const cartItems = useCartStore((s) => s.items);
-  const subtotal = cartItems.reduce(
-    (sum, i) =>
-      sum + Number(i.line_total ?? Number(i.unit_price ?? 0) * Number(i.quantity ?? 0)),
-    0,
-  );
+  const cartTotals = useCartStore((s) => s.totals);
+  const subtotal = cartSubtotal(cartItems);
+  const shipping = Number(cartTotals?.shipping ?? 0);
+  const tax = Number(cartTotals?.tax ?? 0);
+  const total = Number(cartTotals?.total ?? subtotal + shipping + tax);
   return (
     <dl className="space-y-1.5">
       <SummaryRow label="Subtotal" value={formatPrice(subtotal)} />
-      <SummaryRow label="Shipping" value="Free" />
-      <SummaryRow label="VAT" value={formatPrice(TAX_FEE)} />
+      <SummaryRow
+        label="Shipping"
+        value={shipping === 0 ? 'Free' : formatPrice(shipping)}
+      />
+      <SummaryRow label="VAT" value={formatPrice(tax)} />
       <div className="mt-2 flex justify-between border-t border-border pt-2 text-base">
         <dt className="font-semibold text-text-primary">Total</dt>
         <dd className="font-bold text-text-primary">
-          {formatPrice(subtotal + TAX_FEE)}
+          {formatPrice(total)}
         </dd>
       </div>
     </dl>
@@ -607,41 +732,53 @@ const PAYMENT_METHODS = [
     id: 'COD',
     label: 'Cash on Delivery',
     description: 'Pay in cash when your order arrives at your door.',
+    helper: 'Pay on delivery',
     icon: Wallet,
-    enabled: true,
+    accent: '#0EA5E9',
+    accentClass: 'bg-sky-50 text-sky-700',
   },
   {
     id: 'BKASH',
     label: 'bKash',
     description: 'Pay securely with your bKash mobile wallet.',
+    helper: 'Pay now',
     icon: Smartphone,
-    enabled: false,
+    accent: '#E2136E',
+    accentClass: 'bg-pink-50 text-pink-700',
   },
   {
     id: 'NAGAD',
     label: 'Nagad',
     description: 'Pay with your Nagad mobile wallet.',
+    helper: 'Pay now',
     icon: Smartphone,
-    enabled: false,
+    accent: '#EE2A24',
+    accentClass: 'bg-red-50 text-red-700',
   },
   {
     id: 'CARD',
     label: 'Credit / Debit Card',
     description: 'Visa, Mastercard and other major cards.',
+    helper: 'Pay now',
     icon: CreditCard,
-    enabled: false,
+    accent: '#2563EB',
+    accentClass: 'bg-blue-50 text-blue-700',
   },
 ];
 
-const StepPayment = () => {
-  const [selected, setSelected] = useState('COD');
+const StepPayment = ({ selected, onSelect, total }) => {
   return (
     <div>
       <h2 className="font-heading text-lg font-semibold text-text-primary">
-        Payment method
+        Choose a payment method
       </h2>
       <p className="mt-1 text-sm text-text-secondary">
-        Choose how you'd like to pay. Only Cash on Delivery is active today.
+        Pick <span className="font-medium text-text-primary">Cash on Delivery</span>, a mobile
+        banking option (<span className="font-medium text-text-primary">bKash</span> /{' '}
+        <span className="font-medium text-text-primary">Nagad</span>), or a credit / debit card.{' '}
+        {selected === 'COD'
+          ? 'You will hand over the cash to the delivery agent once your order arrives.'
+          : `You'll be redirected to the secure ${PAYMENT_METHODS.find((m) => m.id === selected)?.label || ''} page after placing the order.`}
       </p>
 
       <ul className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -652,25 +789,23 @@ const StepPayment = () => {
             <li key={m.id}>
               <button
                 type="button"
-                disabled={!m.enabled}
-                onClick={() => setSelected(m.id)}
+                onClick={() => onSelect(m.id)}
+                style={
+                  isSelected
+                    ? { borderColor: m.accent, boxShadow: `0 0 0 2px ${m.accent}33` }
+                    : undefined
+                }
                 className={cn(
                   'relative flex w-full items-start gap-3 rounded-xl border bg-surface p-4 text-left shadow-sm transition',
-                  isSelected && m.enabled
-                    ? 'border-accent-500 ring-2 ring-accent-500/30'
-                    : 'border-border',
-                  m.enabled
-                    ? 'hover:border-accent-300'
-                    : 'cursor-not-allowed opacity-70',
+                  isSelected ? '' : 'border-border hover:opacity-90',
                 )}
               >
                 <span
-                  className={cn(
-                    'grid h-9 w-9 flex-shrink-0 place-items-center rounded-full',
-                    m.enabled
-                      ? 'bg-accent-100 text-accent-700'
-                      : 'bg-surface-100 text-text-secondary',
-                  )}
+                  className="grid h-9 w-9 flex-shrink-0 place-items-center rounded-full"
+                  style={{
+                    backgroundColor: `${m.accent}1A`,
+                    color: m.accent,
+                  }}
                 >
                   <Icon className="h-4 w-4" />
                 </span>
@@ -679,18 +814,25 @@ const StepPayment = () => {
                     <span className="text-sm font-semibold text-text-primary">
                       {m.label}
                     </span>
-                    {!m.enabled && (
-                      <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
-                        Coming Soon
-                      </span>
-                    )}
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                      style={{
+                        backgroundColor: `${m.accent}1A`,
+                        color: m.accent,
+                      }}
+                    >
+                      {m.helper}
+                    </span>
                   </span>
                   <span className="mt-0.5 block text-xs text-text-secondary">
                     {m.description}
                   </span>
                 </span>
-                {isSelected && m.enabled && (
-                  <span className="absolute right-3 top-3 inline-flex h-5 w-5 items-center justify-center rounded-full bg-accent-500 text-white">
+                {isSelected && (
+                  <span
+                    className="absolute right-3 top-3 inline-flex h-5 w-5 items-center justify-center rounded-full text-white"
+                    style={{ backgroundColor: m.accent }}
+                  >
                     <Check className="h-3 w-3" />
                   </span>
                 )}
@@ -699,6 +841,27 @@ const StepPayment = () => {
           );
         })}
       </ul>
+
+      {/* Selected-method summary strip */}
+      <div className="mt-4 rounded-lg border border-border bg-surface-50 p-3 text-xs text-text-secondary">
+        {selected === 'COD' ? (
+          <>
+            You'll pay <span className="font-semibold text-text-primary">{formatPrice(total || 0)}</span> in cash when the
+            delivery agent hands over your order. The vendor will mark the order as paid after
+            collecting the cash.
+          </>
+        ) : (
+          <>
+            You'll be redirected to the{' '}
+            <span className="font-semibold text-text-primary">
+              {PAYMENT_METHODS.find((m) => m.id === selected)?.label || ''}
+            </span>{' '}
+            secure checkout for{' '}
+            <span className="font-semibold text-text-primary">{formatPrice(total || 0)}</span>{' '}
+            after placing the order.
+          </>
+        )}
+      </div>
     </div>
   );
 };
@@ -733,7 +896,8 @@ const StepConfirmation = ({ order }) => {
         transition={{ delay: 0.25 }}
         className="mt-2 text-sm text-text-secondary"
       >
-        Thanks for shopping with PCCraft. We'll start processing your order right away.
+        Thanks for shopping with PCCraft. The vendor has been notified and will now confirm,
+        pack, and ship your order.
       </motion.p>
 
       <motion.div

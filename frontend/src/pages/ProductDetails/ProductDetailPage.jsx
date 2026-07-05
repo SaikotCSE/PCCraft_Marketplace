@@ -55,6 +55,7 @@ import {
 import { usePCBuilder } from '@hooks/usePCBuilder';
 import { useWishlistStore } from '@context/useWishlistStore';
 import { useBuyNow } from '@hooks/useBuyNow';
+import { useCartStore } from '@context/useCartStore';
 
 const ProductDetailPage = () => {
   const { slug } = useParams();
@@ -103,6 +104,23 @@ const ProductDetailPage = () => {
   // "Buy now" is a one-click path that bypasses the cart + checkout review
   // step. The full flow lives in `useBuyNow` so the same handler can be
   // reused on listing cards (`ProductCard`) without copy-paste.
+  //
+  // qty math is lifted above the hook call so `quantity` is always
+  // initialized — early-return branches below (isLoading / isError /
+  // !product) still get a stable value, and `useBuyNow` tolerates a
+  // nullish `product` via its internal `product?.id` guard.
+  const effectiveStock = product?.stock_quantity ?? qty;
+  const maxQty = Math.max(1, effectiveStock || 1);
+  const clampedQty = Math.min(Math.max(1, qty), maxQty);
+  const inStock = (product?.stock_quantity ?? 0) > 0;
+
+  // Cart-store hook — wired into handleAddToCart below so the
+  // optimistic local insert + server POST + rollback on failure
+  // all live in one place. The store handles fetching the
+  // authoritative totals after the server confirms.
+  const addItem = useCartStore((s) => s.addItem);
+  const [adding, setAdding] = useState(false);
+
   const { buyNow: handleBuyNow, buying } = useBuyNow({
     product,
     quantity: clampedQty,
@@ -149,13 +167,26 @@ const ProductDetailPage = () => {
     return null;
   }
 
-  const maxQty = Math.max(1, product.stock_quantity || 1);
-  const clampedQty = Math.min(qty, maxQty);
-  const inStock = product.stock_quantity > 0;
-
-  const handleAddToCart = () => {
-    // Module 3 will wire this to useCartStore.addItem().
-    toast.success(`${product.name} × ${clampedQty} added to cart`);
+  const handleAddToCart = async () => {
+    if (!product?.id || adding || !inStock) return;
+    setAdding(true);
+    try {
+      // The store handles optimistic local insert + server POST +
+      // fetch() of authoritative totals + rollback on failure.
+      await addItem({ product_id: product.id, quantity: clampedQty });
+      toast.success(`${product.name} × ${clampedQty} added to cart`);
+    } catch (err) {
+      const detail = err?.response?.data;
+      const friendly =
+        (typeof detail?.error?.message === 'string' && detail.error.message) ||
+        (typeof detail?.message === 'string' && detail.message) ||
+        (typeof detail?.detail === 'string' && detail.detail) ||
+        (typeof err?.message === 'string' && err.message) ||
+        'Could not add to cart. Please try again.';
+      toast.error(friendly);
+    } finally {
+      setAdding(false);
+    }
   };
   const handleWishlist = async () => {
     if (!product?.id) return;
@@ -342,11 +373,15 @@ const ProductDetailPage = () => {
             <button
               type="button"
               onClick={handleAddToCart}
-              disabled={!inStock}
+              disabled={!inStock || adding}
               className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md bg-accent-500 px-3 text-xs font-semibold text-white hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <ShoppingCart className="h-3.5 w-3.5" />
-              {inStock ? 'Add to cart' : 'Out of stock'}
+              {adding ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShoppingCart className="h-3.5 w-3.5" />
+              )}
+              {inStock ? (adding ? 'Adding…' : 'Add to cart') : 'Out of stock'}
             </button>
 
             {/* Buy-now: one-click path that seeds the cart, picks the

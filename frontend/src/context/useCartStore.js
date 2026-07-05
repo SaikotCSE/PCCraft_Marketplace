@@ -14,13 +14,14 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 
 import { cartService } from '@services/cartService';
+import { cartSubtotal } from '@utils/formatters';
 import { STORAGE_KEYS } from '@utils/constants';
 
 const emptyTotals = () => ({ subtotal: 0, item_count: 0, tax: 0, shipping: 0, total: 0 });
 
 const computeTotals = (items) => {
   if (!Array.isArray(items) || items.length === 0) return emptyTotals();
-  const subtotal = items.reduce((sum, i) => sum + Number(i.line_total ?? i.subtotal ?? 0), 0);
+  const subtotal = cartSubtotal(items);
   const item_count = items.reduce((sum, i) => sum + Number(i.quantity ?? 0), 0);
   const tax = +(subtotal * 0.05).toFixed(2); // 5% VAT — placeholder until backend returns tax
   const shipping = items.length > 0 ? 60 : 0;
@@ -74,9 +75,24 @@ export const useCartStore = create(
           const data = await cartService.fetch();
           const payload = data?.data || data;
           const items = payload?.items || payload?.results || [];
+          // Backend returns authoritative subtotal + item_count at the
+          // envelope level (per CartSerializer.to_representation). Use
+          // those whenever present and only fall back to the local
+          // compute when the API omits them.
+          const computed = computeTotals(items);
+          const totals = {
+            subtotal: Number(payload?.subtotal ?? computed.subtotal),
+            item_count: Number(payload?.item_count ?? computed.item_count),
+            tax: computed.tax,
+            shipping: computed.shipping,
+            total:
+              Number(payload?.total ?? 0) > 0
+                ? Number(payload.total)
+                : computed.total,
+          };
           set({
             items,
-            totals: payload?.totals || computeTotals(items),
+            totals,
             lastSyncedAt: new Date().toISOString(),
           });
           return items;
@@ -142,7 +158,13 @@ export const useCartStore = create(
         if (!local.length) return;
         for (const item of local) {
           try {
-            await cartService.addItem({ product_id: item.product_id, quantity: item.quantity });
+            // `suppressToast: true` keeps stale local items that 400 on
+            // the server (e.g. archived products, invalid quantities)
+            // from spamming the user with toasts during background sync.
+            await cartService.addItem(
+              { product_id: item.product_id, quantity: item.quantity },
+              { suppressToast: true },
+            );
           } catch {
             // ignore individual failures; user can resolve in UI
           }
