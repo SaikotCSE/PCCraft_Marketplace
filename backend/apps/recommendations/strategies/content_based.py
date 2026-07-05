@@ -23,12 +23,21 @@ from apps.recommendations.engine import RecommendationStrategy
 logger = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours per spec §7.1
-PRICE_LOW_MULT = Decimal("0.5")
-PRICE_HIGH_MULT = Decimal("2.0")
+# Price band kept narrow-ish so we compare products at similar price
+# points, but wide enough that a real catalog (where each product has
+# only a handful of in-category peers) doesn't return an empty list.
+PRICE_LOW_MULT = Decimal("0.35")
+PRICE_HIGH_MULT = Decimal("3.0")
 
 
 class ContentBasedStrategy(RecommendationStrategy):
-    """Similar-products-by-category-brand-and-spec recommendation."""
+    """Similar-products-by-category-and-spec recommendation.
+
+    Same-category peers ranked by spec overlap (and tie-broken by rating
+    then freshness). Brand is intentionally NOT constrained — Newegg-style
+    "compare similar products" works across brands (Corsair vs Samsung vs
+    Crucial SSD), so this strategy does too.
+    """
 
     def get_recommendations(self, context: dict, limit: int) -> list[int]:
         if limit <= 0:
@@ -59,13 +68,15 @@ class ContentBasedStrategy(RecommendationStrategy):
                 low = target_price * PRICE_LOW_MULT
                 high = target_price * PRICE_HIGH_MULT
 
+                # Same category, cross-brand. Cross-brand comparison is
+                # the whole point of Newegg's "compare similar" widgets
+                # and matches the frontend's Newegg-style inline table.
                 qs = (
                     Product.objects
                     .filter(
                         is_active=True,
                         status=ProductStatus.ACTIVE,
                         category_id=target.category_id,
-                        brand_id=target.brand_id,
                     )
                     .exclude(pk=target.pk)
                     .only(

@@ -8,7 +8,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Cpu, Heart, ShoppingCart, Minus, Plus, Store, Shield, Wrench } from 'lucide-react';
+import { Cpu, Heart, ShoppingCart, Minus, Plus, Store, Shield, Wrench, FileText } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
@@ -20,6 +20,7 @@ import StockBadge from '@/components/products/StockBadge';
 import ProductSpecsTable from '@/components/products/ProductSpecsTable';
 import ReviewsList from '@/components/products/ReviewsList';
 import RecommendationCarousel from '@components/recommendation/RecommendationCarousel';
+import CompareSimilarTable from '@/components/products/CompareSimilarTable';
 import { productService } from '@/services/productService';
 import { recommendationService } from '@services/recommendationService';
 import { formatPrice } from '@/utils/formatters';
@@ -310,6 +311,10 @@ const ProductDetailPage = () => {
               {product.stock_quantity} in stock · subtotal {formatPrice(product.effective_price * clampedQty)}
             </p>
           )}
+
+          {/* Vendor-entered long description, styled as a hero card that
+              fills the empty space below the add-to-cart block. */}
+          <ProductDescriptionCard description={product.description} />
         </div>
       </div>
 
@@ -361,6 +366,15 @@ const ProductDetailPage = () => {
           />
         )}
       </div>
+
+      {/* Inline side-by-side comparison: the current product vs the
+          next four similar products in the same category. Rendered
+          above the recommendation carousels so it sits in the same
+          vertical scanline as the rest of the detail surface. */}
+      <CompareSimilarTable
+        currentProduct={product}
+        fetchSimilar={() => recommendationService.getSimilar(slug, { limit: 10 })}
+      />
 
       {/* Module 7 — recommendation carousels. Both are scoped to the
           current product's slug; they hydrate independently so a failure
@@ -501,5 +515,53 @@ const CompatibilityTab = ({
         populated.
       </p>
     </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+// ProductDescriptionCard — renders the long `description` text that vendors
+// enter when publishing a product, styled as a hero card that fills the
+// empty space in the right column below the add-to-cart block.
+//
+// Backend exposes `description` on the ProductDetailSerializer (a `TextField`).
+// This view splits on blank lines into paragraphs, falls back to a
+// graceful empty state when the vendor has not filled it in yet, and
+// hides itself entirely on a fresh product with no long description so
+// the right column never looks broken.
+// ---------------------------------------------------------------------------
+const ProductDescriptionCard = ({ description }) => {
+  const text = (description || '').trim();
+  if (!text) return null;
+
+  // Split on one-or-more blank lines into paragraphs; preserve any
+  // single newlines as soft line breaks via `whitespace-pre-line`.
+  const paragraphs = text.split(/\n\s*\n+/);
+
+  return (
+    <section
+      aria-label="About this product"
+      className="mt-6 overflow-hidden rounded-2xl border border-border bg-surface shadow-sm"
+    >
+      <header className="flex items-center gap-3 border-b border-border bg-gradient-to-r from-accent-50 via-surface to-surface px-5 py-3">
+        <span className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-accent-500/10 text-accent-600">
+          <FileText className="h-4 w-4" />
+        </span>
+        <div className="leading-tight">
+          <p className="text-xs font-semibold uppercase tracking-wider text-accent-600">
+            About this product
+          </p>
+          <p className="text-[11px] text-text-secondary">
+            From the vendor's product page
+          </p>
+        </div>
+      </header>
+      <div className="space-y-3 px-5 py-4 text-sm leading-relaxed text-text-primary sm:text-[15px]">
+        {paragraphs.map((para, i) => (
+          <p key={i} className="whitespace-pre-line">
+            {para.trim()}
+          </p>
+        ))}
+      </div>
+    </section>
   );
 };

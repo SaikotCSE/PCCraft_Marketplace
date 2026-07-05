@@ -316,3 +316,158 @@ class AdminProductModerateSerializer(serializers.Serializer):
     reason = serializers.CharField(
         required=False, allow_blank=True, max_length=2000
     )
+
+
+# ====================================================================
+# Module 12 — product comparison
+# ====================================================================
+class ProductComparisonSerializer(serializers.Serializer):
+    """Side-by-side product compare payload.
+
+    Returned by ``GET /api/v1/products/compare/?ids=<slug>,<slug>...``.
+
+    Shape::
+
+        {
+          "products": [<ProductDetailSerializer>, ...],
+          "spec_rows": [
+            {"key": "socket", "label": "Socket",
+             "values": {"<slug>": "AM5", "<slug>": "LGA1700"},
+             "group": "CPU"}, ...
+          ],
+          "field_groups": [
+            {"key": "common",   "label": "Overview",  "fields": [...]},
+            {"key": "specs",    "label": "Specs",     "fields": [...]},
+            ...
+          ],
+          "common_rows": [
+            {"label": "Price",    "values": {"<slug>": "৳15000", ...}},
+            ...
+          ],
+        }
+
+    Spec rows are derived from the **union of every product's
+    ``specs`` JSON**, ordered first by the category's
+    ``spec_template`` (so a category's canonical fields appear first)
+    and then alphabetically by key for ad-hoc fields the vendor added.
+    Values missing on a given product surface as ``null`` so the table
+    still aligns visually.
+    """
+
+    products = serializers.SerializerMethodField()
+    spec_rows = serializers.ListField(child=serializers.DictField())
+    common_rows = serializers.ListField(child=serializers.DictField())
+    field_groups = serializers.ListField(child=serializers.DictField())
+
+    def get_products(self, obj):
+        # ``obj["products"]`` carries the list of Product instances in
+        # the user-requested order. We serialize each through the full
+        # ProductDetailSerializer so the compare table can render images,
+        # vendor info, and specs without a second round-trip.
+        products = obj.get("products", [])
+        return ProductDetailSerializer(
+            products, many=True, context=self.context,
+        ).data
+
+    @classmethod
+    def build(cls, products):
+        """Build the comparison payload from an ordered list of products.
+
+        ``products`` must already be in the user-requested order (the
+        compare page preserves the order of the URL's ``ids`` query
+        param so columns line up with how the user added them).
+        """
+        slugs = [p.slug for p in products]
+        slug_set = set(slugs)
+
+        # ---- spec rows ------------------------------------------------
+        # Combine the category spec_template (canonical order) with
+        # any ad-hoc fields a vendor entered on each product.
+        template_order: list[str] = []
+        template_groups: dict[str, str | None] = {}
+        for product in products:
+            tmpl = (product.category.spec_template if product.category_id else None) or []
+            for entry in tmpl:
+                key = entry.get("key")
+                if not key:
+                    continue
+                if key not in template_order:
+                    template_order.append(key)
+                # First-write-wins on group so the same key across
+                # categories keeps a stable label.
+                if entry.get("group") and key not in template_groups:
+                    template_groups[key] = entry.get("group")
+
+        # Collect every key that actually appears on at least one row.
+        observed_keys: set[str] = set()
+        for product in products:
+            observed_keys.update((product.specs or {}).keys())
+
+        ad_hoc_keys = sorted(
+            observed_keys - set(template_order),
+            key=lambda k: (template_groups.get(k) or "", k),
+        )
+
+        spec_rows: list[dict] = []
+        for key in template_order + ad_hoc_keys:
+            label = _humanize_spec_key(key)
+            values: dict[str, object] = {}
+            for product in products:
+                value = (product.specs or {}).get(key)
+                values[product.slug] = value
+            spec_rows.append({
+                "key": key,
+                "label": label,
+                "values": values,
+                "group": template_groups.get(key),
+            })
+
+        # ---- common (non-spec) rows ----------------------------------
+        # These are the per-row summary fields the compare page shows
+        # above the specs table (price, rating, stock, vendor, ...).
+        common_defs = [
+            ("price", "Price", lambda p: str(p.effective_price)),
+            ("base_price", "List price", lambda p: str(p.base_price)),
+            ("discount", "Discount", lambda p: "%s%%" % (p.discount_percent or 0)),
+            ("brand", "Brand", lambda p: p.brand.name if p.brand_id else None),
+            ("category", "Category", lambda p: p.category.name if p.category_id else None),
+            ("vendor", "Sold by", lambda p: p.vendor.store_name if getattr(p, "vendor", None) else None),
+            ("rating", "Rating", lambda p: (
+                "%.1f / 5 (%s)" % (p.average_rating or 0, p.review_count or 0)
+                if (p.review_count or 0) > 0 else None
+            )),
+            ("stock", "Availability", lambda p: p.stock_status),
+            ("warranty", "Warranty", lambda p: (
+                "%d months" % p.warranty_months if p.warranty_months else None
+            )),
+            ("sku", "SKU", lambda p: p.sku or None),
+        ]
+        common_rows: list[dict] = []
+        for key, label, getter in common_defs:
+            values = {p.slug: getter(p) for p in products}
+            common_rows.append({"key": key, "label": label, "values": values})
+
+        # ---- field-group descriptors for the UI tabs ---------------
+        field_groups = [
+            {"key": "common", "label": "Overview", "fields": [k for k, *_ in common_defs]},
+            {"key": "specs", "label": "Specifications", "fields": [r["key"] for r in spec_rows]},
+        ]
+
+        return {
+            "products": products,
+            "spec_rows": spec_rows,
+            "common_rows": common_rows,
+            "field_groups": field_groups,
+            "slugs": slugs,
+            "_slug_set": slug_set,  # internal — stripped before serialization
+        }
+
+
+def _humanize_spec_key(key: str) -> str:
+    """``"max_ram_speed_mhz"`` → ``"Max Ram Speed Mhz"``.
+
+    Light humaniser so the compare table never shows raw snake_case
+    when the category's ``spec_template`` doesn't carry a custom
+    ``label``. The CategoryListSerializer uses a similar helper.
+    """
+    return key.replace("_", " ").strip().title()

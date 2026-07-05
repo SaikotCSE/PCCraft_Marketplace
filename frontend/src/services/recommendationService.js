@@ -7,7 +7,11 @@
 // -----------------------------------------------------------------------------
 import api from '@services/axiosInstance';
 
-const unwrap = (response) => response?.data ?? null;
+// All endpoints are wrapped in the project's `{success, data, meta, error}`
+// envelope (see `apps.common.response.api_response`). The recommendation
+// payload (the `data` object) carries the canonical `{count, source,
+// results}` shape, so we strip one more layer than `axios`'s default.
+const unwrap = (response) => response?.data?.data ?? response?.data ?? null;
 
 export const recommendationService = {
   /**
