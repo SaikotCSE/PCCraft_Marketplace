@@ -8,11 +8,12 @@
 //   - "Save ৳X" savings line below the price.
 //   - Reserved slot (PCBuilderChip) at the bottom — Tier 3 will populate it.
 import { Link } from 'react-router-dom';
-import { ShoppingCart, Heart, Star } from 'lucide-react';
+import { ShoppingCart, Heart, Star, Zap, Loader2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import PriceDisplay from './PriceDisplay';
 import StockBadge from './StockBadge';
 import { useWishlistStore } from '@context/useWishlistStore';
+import { useBuyNow } from '@hooks/useBuyNow';
 
 const PLACEHOLDER_IMG =
   'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 3"><rect width="4" height="3" fill="%23e5e7eb"/></svg>';
@@ -25,6 +26,11 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
     product?.id ? s.has(product.id) : false,
   );
   const toggleWishlist = useWishlistStore((s) => s.toggle);
+
+  // Reuses the same one-click buy-now flow as the PDP — see
+  // `frontend/src/hooks/useBuyNow.js`. Cards default to qty=1.
+  const { buyNow: handleBuyNow, buying } = useBuyNow({ product, quantity: 1 });
+
   if (!product) return null;
 
   const {
@@ -167,6 +173,29 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
             <ShoppingCart className="h-4 w-4" />
             Add to cart
           </button>
+          {/* Buy-now shortcut: lands on the same one-click order flow the
+              PDP exposes. Hidden when out of stock so the disabled Add to
+              cart is the only CTA. */}
+          {(stock_status !== 'OUT_OF_STOCK' && stock_quantity > 0) && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                handleBuyNow();
+              }}
+              disabled={buying}
+              aria-label="Buy now with cash on delivery"
+              title="Buy now"
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-accent-500 bg-surface px-2.5 py-2 text-xs font-semibold text-accent-600 transition-colors hover:bg-accent-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {buying ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Zap className="h-4 w-4" />
+              )}
+              <span>{buying ? 'Placing…' : 'Buy now'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={async (e) => {

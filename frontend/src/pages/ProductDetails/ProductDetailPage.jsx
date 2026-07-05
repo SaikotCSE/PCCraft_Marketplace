@@ -27,6 +27,8 @@ import {
   Minus,
   Store,
   FileText,
+  Zap,
+  Loader2,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
@@ -52,6 +54,7 @@ import {
 } from '@utils/builderSlots';
 import { usePCBuilder } from '@hooks/usePCBuilder';
 import { useWishlistStore } from '@context/useWishlistStore';
+import { useBuyNow } from '@hooks/useBuyNow';
 
 const ProductDetailPage = () => {
   const { slug } = useParams();
@@ -95,6 +98,15 @@ const ProductDetailPage = () => {
     product?.id ? s.has(product.id) : false,
   );
   const toggleWishlist = useWishlistStore((s) => s.toggle);
+
+  // ----- Buy-now wiring ---------------------------------------------------
+  // "Buy now" is a one-click path that bypasses the cart + checkout review
+  // step. The full flow lives in `useBuyNow` so the same handler can be
+  // reused on listing cards (`ProductCard`) without copy-paste.
+  const { buyNow: handleBuyNow, buying } = useBuyNow({
+    product,
+    quantity: clampedQty,
+  });
 
   if (isLoading) {
     return (
@@ -162,6 +174,8 @@ const ProductDetailPage = () => {
       );
     }
   };
+
+  // ----- Buy-now handler comes from useBuyNow() (see above).
 
   // Module 8 — PC Builder integration. When the product's category maps
   // to one of the 11 builder slots we expose a secondary CTA that fills
@@ -333,6 +347,25 @@ const ProductDetailPage = () => {
             >
               <ShoppingCart className="h-3.5 w-3.5" />
               {inStock ? 'Add to cart' : 'Out of stock'}
+            </button>
+
+            {/* Buy-now: one-click path that seeds the cart, picks the
+                default address, places a COD order, and bounces to the
+                order-detail page. Disabled when out of stock or while
+                the network round-trip is in flight. */}
+            <button
+              type="button"
+              onClick={handleBuyNow}
+              disabled={!inStock || buying}
+              aria-label="Buy now with cash on delivery"
+              className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md border border-accent-500 bg-surface px-3 text-xs font-semibold text-accent-600 transition-colors hover:bg-accent-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {buying ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Zap className="h-3.5 w-3.5" />
+              )}
+              {buying ? 'Placing…' : 'Buy now'}
             </button>
 
             <button
