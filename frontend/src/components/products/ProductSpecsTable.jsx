@@ -216,10 +216,10 @@ const GROUP_ORDER = Object.freeze([
 
 const Row = ({ label, value, schema }) => (
   <tr>
-    <th className="w-1/3 bg-bg-muted px-4 py-3 text-left font-medium text-text-secondary">
+    <th className="w-1/3 bg-bg-muted px-3 py-2 text-left text-xs font-medium text-text-secondary">
       {label}
     </th>
-    <td className="px-4 py-3 text-text-primary">
+    <td className="px-3 py-2 text-xs text-text-primary">
       {renderValue(value, schema)}
       {schema?.unit && typeof value !== 'boolean' && (
         <span className="ml-1 text-text-secondary">{schema.unit}</span>
@@ -233,7 +233,7 @@ const ProductSpecsTable = ({ specs = {}, specTemplate = null, className = '', gr
 
   if (!keys.length) {
     return (
-      <p className="text-sm text-text-secondary">No specifications provided for this product.</p>
+      <p className="text-xs text-text-secondary">No specifications provided for this product.</p>
     );
   }
 
@@ -250,7 +250,7 @@ const ProductSpecsTable = ({ specs = {}, specTemplate = null, className = '', gr
   if (!groupBy) {
     return (
       <div className={wrapperCls}>
-        <table className="w-full text-sm">
+        <table className="w-full text-xs">
           <tbody className="divide-y divide-border">
             {rows.map(({ key, label, value, schema }) => (
               <Row key={key} label={label} value={value} schema={schema} />
@@ -282,17 +282,17 @@ const ProductSpecsTable = ({ specs = {}, specTemplate = null, className = '', gr
   });
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3">
       {orderedGroups.map((group) => (
         <section key={group} aria-labelledby={`specs-group-${group.replace(/\s+/g, '-')}`}>
           <h4
             id={`specs-group-${group.replace(/\s+/g, '-')}`}
-            className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-secondary"
+            className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-text-secondary"
           >
             {group}
           </h4>
           <div className={wrapperCls}>
-            <table className="w-full text-sm">
+            <table className="w-full text-xs">
               <tbody className="divide-y divide-border">
                 {buckets.get(group).map(({ key, label, value, schema }) => (
                   <Row key={key} label={label} value={value} schema={schema} />

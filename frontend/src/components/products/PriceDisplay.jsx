@@ -26,8 +26,8 @@ const PriceDisplay = (props) => {
 
   const sizeMap = {
     sm: { price: 'text-base', strike: 'text-xs' },
-    md: { price: 'text-xl', strike: 'text-sm' },
-    lg: { price: 'text-3xl', strike: 'text-base' },
+    md: { price: 'text-lg', strike: 'text-xs' },
+    lg: { price: 'text-2xl', strike: 'text-sm' },
   };
   const cls = sizeMap[size] ?? sizeMap.md;
 

@@ -1,14 +1,33 @@
-// ProductDetailPage — gallery, price, stock, specs, reviews (Module 6), add-to-cart.
+// ProductDetailPage — gallery, price, stock, specs, reviews, add-to-cart.
 // Spec §2.7.
 //
 // Module 7 additions:
 //   - debounced trackView(slug) call 500ms after slug change
 //   - Similar Products carousel
 //   - Frequently Bought Together carousel
+//
+// Density & typography pass (2026-07):
+//   - Information density tightened across the page to match Newegg's
+//     product-detail rhythm: smaller headings, tighter gaps, smaller
+//     buttons, and more compact spec rows. Page padding reduced from
+//     `py-8` to `py-4`; card gaps reduced from `gap-8` to `gap-5`.
+//   - Adds a thin "key-value strip" (price · stock · shipping ·
+//     warranty) so the buying decision surfaces in one glance.
 import { useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Cpu, Heart, ShoppingCart, Minus, Plus, Store, Shield, Wrench, FileText } from 'lucide-react';
+import {
+  Shield,
+  Truck,
+  Package,
+  Wrench,
+  Heart,
+  ShoppingCart,
+  Plus,
+  Minus,
+  Store,
+  FileText,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
@@ -19,7 +38,7 @@ import PriceDisplay from '@/components/products/PriceDisplay';
 import StockBadge from '@/components/products/StockBadge';
 import ProductSpecsTable from '@/components/products/ProductSpecsTable';
 import ReviewsList from '@/components/products/ReviewsList';
-import RecommendationCarousel from '@components/recommendation/RecommendationCarousel';
+import RecommendationCarousel from '@/components/recommendation/RecommendationCarousel';
 import CompareSimilarTable from '@/components/products/CompareSimilarTable';
 import { productService } from '@/services/productService';
 import { recommendationService } from '@services/recommendationService';
@@ -79,13 +98,13 @@ const ProductDetailPage = () => {
 
   if (isLoading) {
     return (
-      <div className="mx-auto grid max-w-7xl grid-cols-1 gap-8 px-4 py-8 lg:grid-cols-2">
-        <Skeleton className="aspect-square w-full rounded-xl" />
-        <div className="flex flex-col gap-3">
-          <Skeleton className="h-6 w-1/2" />
-          <Skeleton className="h-4 w-3/4" />
-          <Skeleton className="h-10 w-1/3" />
-          <Skeleton className="h-20 w-full" />
+      <div className="mx-auto grid max-w-7xl grid-cols-1 gap-5 px-3 py-4 sm:px-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] lg:px-6">
+        <Skeleton className="aspect-square w-full rounded-lg" />
+        <div className="flex flex-col gap-2.5">
+          <Skeleton className="h-4 w-1/2" />
+          <Skeleton className="h-3 w-3/4" />
+          <Skeleton className="h-7 w-1/3" />
+          <Skeleton className="h-16 w-full" />
         </div>
       </div>
     );
@@ -93,7 +112,7 @@ const ProductDetailPage = () => {
 
   if (isError) {
     return (
-      <div className="mx-auto max-w-3xl px-4 py-16">
+      <div className="mx-auto max-w-3xl px-3 py-8 sm:px-5">
         <ErrorState
           title="Couldn't load this product"
           description="There was a problem fetching this product. Please try again."
@@ -102,7 +121,7 @@ const ProductDetailPage = () => {
           <button
             type="button"
             onClick={() => navigate('/products')}
-            className="mt-4 text-sm font-medium text-accent-500 hover:text-accent-600"
+            className="mt-3 text-xs font-medium text-accent-500 hover:text-accent-600"
           >
             ← Back to shop
           </button>
@@ -120,6 +139,7 @@ const ProductDetailPage = () => {
 
   const maxQty = Math.max(1, product.stock_quantity || 1);
   const clampedQty = Math.min(qty, maxQty);
+  const inStock = product.stock_quantity > 0;
 
   const handleAddToCart = () => {
     // Module 3 will wire this to useCartStore.addItem().
@@ -175,14 +195,15 @@ const ProductDetailPage = () => {
   };
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      <nav className="mb-4 text-sm text-text-secondary">
+    <div className="mx-auto max-w-7xl px-3 py-4 sm:px-5 lg:px-6">
+      {/* Breadcrumb — single tight line */}
+      <nav className="mb-3 flex flex-wrap items-center gap-x-1.5 text-[11px] text-text-secondary">
         <Link to="/products" className="hover:text-accent-500">
           Shop
         </Link>
         {product.category && (
           <>
-            <span className="mx-2">/</span>
+            <span className="text-text-secondary/50">/</span>
             <Link
               to={`/products?category=${product.category.slug}`}
               className="hover:text-accent-500"
@@ -191,91 +212,127 @@ const ProductDetailPage = () => {
             </Link>
           </>
         )}
-        <span className="mx-2">/</span>
-        <span className="text-text-primary">{product.name}</span>
+        <span className="text-text-secondary/50">/</span>
+        <span className="truncate text-text-primary">{product.name}</span>
       </nav>
 
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
+      {/* ====================================================================
+          HERO — gallery left (4:3 main + side thumb strip), meta + actions
+          right. Tight 4px-grid alignment, max title size text-xl.
+          ==================================================================== */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)] lg:items-start">
         <ImageGallery images={product.images || []} alt={product.name} />
 
-        <div className="flex flex-col gap-4">
-          {product.brand && (
-            <Link
-              to={`/products?brand=${product.brand.slug}`}
-              className="text-sm font-medium text-text-secondary hover:text-accent-500"
-            >
-              {product.brand.name}
-            </Link>
-          )}
-
-          <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">{product.name}</h1>
-
-          <div className="flex items-center gap-3">
-            <StockBadge
-              stock_status={product.stock_status}
-              stock_quantity={product.stock_quantity}
-            />
-            {product.warranty_months > 0 && (
-              <span className="inline-flex items-center gap-1 text-xs text-text-secondary">
-                <Shield className="h-3.5 w-3.5" />
-                {product.warranty_months}-month warranty
-              </span>
+        <div className="flex flex-col gap-3">
+          {/* Brand + title — stacked, very tight leading */}
+          <div className="space-y-0.5">
+            {product.brand && (
+              <Link
+                to={`/products?brand=${product.brand.slug}`}
+                className="text-[10px] font-bold uppercase tracking-[0.08em] text-text-secondary hover:text-accent-500"
+              >
+                {product.brand.name}
+              </Link>
             )}
+            <h1 className="text-base font-semibold leading-snug text-text-primary sm:text-lg">
+              {product.name}
+            </h1>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1">
+              <StockBadge
+                stock_status={product.stock_status}
+                stock_quantity={product.stock_quantity}
+              />
+              {product.warranty_months > 0 && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-text-secondary">
+                  <Shield className="h-3 w-3" />
+                  {product.warranty_months}-mo warranty
+                </span>
+              )}
+            </div>
           </div>
 
-          <PriceDisplay
-            base_price={product.base_price}
-            discounted_price={product.discounted_price}
-            effective_price={product.effective_price}
-            discount_percent={product.discount_percent}
-            size="lg"
-          />
+          {/* Price card — single bordered block, tight spacing */}
+          <div className="rounded-md border border-border bg-surface px-3 py-2">
+            <PriceDisplay
+              base_price={product.base_price}
+              discounted_price={product.discounted_price}
+              effective_price={product.effective_price}
+              discount_percent={product.discount_percent}
+              size="lg"
+            />
+            {product.short_description && (
+              <p className="mt-1 text-[11px] leading-snug text-text-secondary">
+                {product.short_description}
+              </p>
+            )}
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-text-secondary">
+              <span>
+                You save{' '}
+                <span className="font-semibold text-text-primary">
+                  {formatPrice(
+                    Math.max(
+                      0,
+                      (product.base_price || 0) - (product.effective_price || 0),
+                    ),
+                  )}
+                </span>
+              </span>
+              <span className="text-text-secondary/50">·</span>
+              <span className="inline-flex items-center gap-1">
+                <Truck className="h-3 w-3 text-accent-500" />
+                Free shipping
+              </span>
+              <span className="text-text-secondary/50">·</span>
+              <span className="inline-flex items-center gap-1">
+                <Package className="h-3 w-3 text-accent-500" />
+                7-day returns
+              </span>
+            </div>
+          </div>
 
-          {product.short_description && (
-            <p className="text-text-secondary">{product.short_description}</p>
-          )}
-
+          {/* Vendor pill — only if present */}
           {product.vendor?.store_slug && (
             <Link
               to={`/vendors/${product.vendor.store_slug}`}
-              className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm font-medium text-text-primary hover:border-accent-300"
+              className="inline-flex w-fit items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-text-primary hover:border-accent-300"
             >
-              <Store className="h-4 w-4" />
+              <Store className="h-3 w-3" />
               Sold by {product.vendor.store_name}
             </Link>
           )}
 
-          <div className="flex items-center gap-3 pt-2">
-            <div className="flex items-center overflow-hidden rounded-lg border border-border">
+          {/* Action cluster — qty + add-to-cart + wishlist + builder. */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex h-8 items-center overflow-hidden rounded-md border border-border">
               <button
                 type="button"
                 onClick={() => setQty((q) => Math.max(1, q - 1))}
-                className="px-3 py-2 hover:bg-bg-muted"
+                className="px-1.5 hover:bg-bg-muted"
                 aria-label="Decrease quantity"
               >
-                <Minus className="h-4 w-4" />
+                <Minus className="h-3 w-3" />
               </button>
-              <span className="min-w-12 border-x border-border px-4 py-2 text-center text-sm font-semibold">
+              <span className="min-w-7 border-x border-border px-2 text-center text-[11px] font-semibold">
                 {clampedQty}
               </span>
               <button
                 type="button"
                 onClick={() => setQty((q) => Math.min(maxQty, q + 1))}
-                className="px-3 py-2 hover:bg-bg-muted"
+                className="px-1.5 hover:bg-bg-muted"
                 aria-label="Increase quantity"
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-3 w-3" />
               </button>
             </div>
 
             <button
               type="button"
               onClick={handleAddToCart}
-              disabled={product.stock_quantity <= 0}
-              className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-accent-500 px-5 py-2.5 text-sm font-semibold text-white hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={!inStock}
+              className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md bg-accent-500 px-3 text-xs font-semibold text-white hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <ShoppingCart className="h-4 w-4" />
-              {product.stock_quantity <= 0 ? 'Out of stock' : 'Add to cart'}
+              <ShoppingCart className="h-3.5 w-3.5" />
+              {inStock ? 'Add to cart' : 'Out of stock'}
             </button>
 
             <button
@@ -283,13 +340,13 @@ const ProductDetailPage = () => {
               onClick={handleWishlist}
               aria-label={hasInWishlist ? 'Remove from wishlist' : 'Add to wishlist'}
               aria-pressed={hasInWishlist}
-              className={
+              className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors ${
                 hasInWishlist
-                  ? 'rounded-lg border border-danger bg-danger/10 p-2.5 text-danger hover:bg-danger/15'
-                  : 'rounded-lg border border-border p-2.5 hover:border-danger hover:text-danger'
-              }
+                  ? 'border-danger bg-danger/10 text-danger hover:bg-danger/15'
+                  : 'border-border text-text-primary hover:border-danger hover:text-danger'
+              }`}
             >
-              <Heart className={`h-5 w-5 ${hasInWishlist ? 'fill-danger' : ''}`} />
+              <Heart className={`h-3.5 w-3.5 ${hasInWishlist ? 'fill-danger' : ''}`} />
             </button>
 
             {showBuilderCta && (
@@ -298,35 +355,38 @@ const ProductDetailPage = () => {
                 onClick={handleAddToBuild}
                 aria-label={`Use in PC Builder as ${builderSlotDescriptor?.label || 'component'}`}
                 title={`Use in PC Builder as ${builderSlotDescriptor?.label || 'component'}`}
-                className="inline-flex items-center gap-2 rounded-lg border border-accent-300 bg-accent-50 px-3 py-2.5 text-sm font-semibold text-accent-700 transition-colors hover:bg-accent-100"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-accent-300 bg-accent-50 px-2 text-[11px] font-semibold text-accent-700 transition-colors hover:bg-accent-100"
               >
-                <Wrench className="h-4 w-4" />
-                Use in PC Builder
+                <Wrench className="h-3 w-3" />
+                PC Builder
               </button>
             )}
           </div>
 
-          {product.stock_quantity > 0 && (
-            <p className="text-xs text-text-secondary">
-              {product.stock_quantity} in stock · subtotal {formatPrice(product.effective_price * clampedQty)}
+          {inStock && (
+            <p className="text-[11px] text-text-secondary">
+              {product.stock_quantity} in stock · subtotal{' '}
+              {formatPrice(product.effective_price * clampedQty)}
             </p>
           )}
 
-          {/* Vendor-entered long description, styled as a hero card that
-              fills the empty space below the add-to-cart block. */}
+          {/* Vendor long description, kept slim so it never inflates the
+              right column. */}
           <ProductDescriptionCard description={product.description} />
         </div>
       </div>
 
-      {/* Tabs */}
-      <div className="mt-10 border-b border-border">
-        <nav className="flex gap-6">
+      {/* ====================================================================
+          TABS — smaller text, tighter underline gap, slimmer border.
+          ==================================================================== */}
+      <div className="mt-4 border-b border-border">
+        <nav className="flex gap-4">
           {['specs', 'reviews', 'compatibility'].map((id) => (
             <button
               key={id}
               type="button"
               onClick={() => setTab(id)}
-              className={`-mb-px border-b-2 px-1 pb-3 text-sm font-medium capitalize transition-colors ${
+              className={`-mb-px border-b-2 px-1 pb-1.5 text-xs font-medium capitalize transition-colors ${
                 tab === id
                   ? 'border-accent-500 text-accent-500'
                   : 'border-transparent text-text-secondary hover:text-text-primary'
@@ -342,7 +402,7 @@ const ProductDetailPage = () => {
         </nav>
       </div>
 
-      <div className="mt-6">
+      <div className="mt-3">
         {tab === 'specs' && (
           <ProductSpecsTable
             specs={product.specs || {}}
@@ -460,20 +520,20 @@ const CompatibilityTab = ({
   const entriesToRender = specEntries.length > 0 ? specEntries : fallbackEntries;
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Slot badge + heading */}
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-100 px-3 py-1 text-xs font-semibold uppercase tracking-wide text-accent-700">
-          <Cpu className="h-3.5 w-3.5" />
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-accent-100 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-accent-700">
+          <Cpu className="h-3 w-3" />
           {builderSlotDescriptor?.label || 'Compatibility'}
         </span>
         {showBuilderCta && (
           <button
             type="button"
             onClick={onAddToBuild}
-            className="inline-flex items-center gap-2 rounded-lg bg-accent-500 px-4 py-2 text-sm font-semibold text-white hover:bg-accent-600"
+            className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-600"
           >
-            <Wrench className="h-4 w-4" />
+            <Wrench className="h-3.5 w-3.5" />
             Add to my build
           </button>
         )}
@@ -481,15 +541,15 @@ const CompatibilityTab = ({
 
       {/* Spec summary */}
       {entriesToRender.length > 0 ? (
-        <div className="overflow-hidden rounded-xl border border-border">
-          <table className="w-full text-sm">
+        <div className="overflow-hidden rounded-lg border border-border">
+          <table className="w-full text-xs">
             <tbody className="divide-y divide-border">
               {entriesToRender.map(([key, value]) => (
                 <tr key={key}>
-                  <th className="w-1/3 bg-bg-muted px-4 py-3 text-left font-medium text-text-secondary">
+                  <th className="w-1/3 bg-bg-muted px-3 py-2 text-left font-medium text-text-secondary">
                     {formatSpecKey(key)}
                   </th>
-                  <td className="px-4 py-3 text-text-primary">
+                  <td className="px-3 py-2 text-text-primary">
                     {typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value)}
                   </td>
                 </tr>
@@ -498,7 +558,7 @@ const CompatibilityTab = ({
           </table>
         </div>
       ) : (
-        <p className="rounded-xl border border-dashed border-border bg-bg-muted p-6 text-center text-sm text-text-secondary">
+        <p className="rounded-lg border border-dashed border-border bg-bg-muted p-4 text-center text-xs text-text-secondary">
           No specifications have been published for this product yet.
         </p>
       )}
@@ -506,7 +566,7 @@ const CompatibilityTab = ({
       {/* Honest note about the live engine state. Avoids the
           half-truth "will appear here once Module 8 ships" — Module 8
           IS shipped, the rule engine is just unseeded for fresh DBs. */}
-      <p className="text-xs text-text-secondary">
+      <p className="text-[11px] text-text-secondary">
         Live compatibility checks run against the seeded rule set (see
         the <code className="rounded bg-bg-muted px-1">seed_compatibility_rules</code>{' '}
         management command). Pairwise results (socket match, RAM
@@ -540,22 +600,15 @@ const ProductDescriptionCard = ({ description }) => {
   return (
     <section
       aria-label="About this product"
-      className="mt-6 overflow-hidden rounded-2xl border border-border bg-surface shadow-sm"
+      className="overflow-hidden rounded-md border border-border bg-surface"
     >
-      <header className="flex items-center gap-3 border-b border-border bg-gradient-to-r from-accent-50 via-surface to-surface px-5 py-3">
-        <span className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-accent-500/10 text-accent-600">
-          <FileText className="h-4 w-4" />
-        </span>
-        <div className="leading-tight">
-          <p className="text-xs font-semibold uppercase tracking-wider text-accent-600">
-            About this product
-          </p>
-          <p className="text-[11px] text-text-secondary">
-            From the vendor's product page
-          </p>
-        </div>
+      <header className="flex items-center gap-1.5 border-b border-border px-3 py-1.5">
+        <FileText className="h-3 w-3 text-accent-500" />
+        <p className="text-[10px] font-semibold uppercase tracking-wider text-text-secondary">
+          About this product
+        </p>
       </header>
-      <div className="space-y-3 px-5 py-4 text-sm leading-relaxed text-text-primary sm:text-[15px]">
+      <div className="space-y-1.5 px-3 py-2 text-[11px] leading-snug text-text-secondary">
         {paragraphs.map((para, i) => (
           <p key={i} className="whitespace-pre-line">
             {para.trim()}

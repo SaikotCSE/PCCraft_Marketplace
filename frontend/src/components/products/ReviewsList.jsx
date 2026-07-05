@@ -124,12 +124,12 @@ const ReviewsList = ({ productSlug, productName }) => {
         }
       />
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="font-heading text-lg font-semibold text-text-primary">
+          <h3 className="font-heading text-sm font-semibold text-text-primary">
             Customer reviews
           </h3>
-          <p className="text-xs text-text-secondary">
+          <p className="text-[11px] text-text-secondary">
             {listQuery.isLoading
               ? 'Loading reviews…'
               : total > 0
@@ -144,7 +144,7 @@ const ReviewsList = ({ productSlug, productName }) => {
               setOrdering(e.target.value);
               setPage(1);
             }}
-            className="rounded-lg border border-border bg-surface px-3 py-2 text-xs font-medium text-text-primary shadow-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
+            className="rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-text-primary shadow-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
             aria-label="Sort reviews"
           >
             {ORDERING_OPTIONS.map((o) => (
@@ -158,7 +158,7 @@ const ReviewsList = ({ productSlug, productName }) => {
             type="button"
             onClick={handleWriteClick}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-semibold shadow-sm transition',
+              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold shadow-sm transition',
               canWrite
                 ? 'bg-accent-500 text-white hover:bg-accent-600'
                 : 'border border-border bg-surface text-text-secondary hover:border-accent-400 hover:text-accent-500',

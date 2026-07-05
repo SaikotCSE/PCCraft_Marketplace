@@ -157,20 +157,26 @@ const CompareSimilarTable = ({ currentProduct, fetchSimilar }) => {
   if (!backendProducts.length) return null;
 
   return (
-    <section className="mx-auto mt-10 max-w-7xl px-4 sm:px-6 lg:px-8">
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
-        {/* Header bar — title + "Compare similar products" CTA */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-bg-muted px-4 py-3">
-          <h2 className="text-sm font-semibold text-text-primary">
+    <section className="mx-auto mt-6 max-w-7xl px-3 sm:px-5 lg:px-6">
+      <div className="overflow-hidden rounded-lg border border-border bg-surface">
+        {/* Header bar — title + "Compare similar products" CTA.
+            Kept slim so it reads as a section label, not a feature. */}
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-muted px-3 py-2">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-text-primary">
             Compare With Similar Products
           </h2>
-          <span className="inline-flex items-center gap-1 rounded-full bg-accent-500 px-3 py-1 text-xs font-semibold text-white">
-            Compare similar products
-          </span>
+          <Link
+            to="/compare"
+            className="text-[11px] font-semibold text-accent-600 hover:text-accent-500 hover:underline"
+          >
+            Compare similar products →
+          </Link>
         </header>
 
         {/* Product card row — one column per compared product.
-            First column has the "CURRENTLY VIEWING" pill like Newegg. */}
+            All cards share the same image box (aspect-square) and reserve
+            space for the "Currently Viewing" pill so columns line up
+            regardless of which one is the current product. */}
         <div
           className="grid border-b border-border"
           style={{ gridTemplateColumns: `repeat(${backendProducts.length}, minmax(0, 1fr))` }}
@@ -181,13 +187,20 @@ const CompareSimilarTable = ({ currentProduct, fetchSimilar }) => {
             return (
               <div
                 key={p.slug}
-                className="flex flex-col items-center gap-3 border-r border-border p-4 text-center last:border-r-0"
+                className="flex flex-col items-center gap-1.5 border-r border-border p-3 text-center last:border-r-0"
               >
-                {col.is_current && (
+                {/* Reserved slot for the "Currently Viewing" pill so
+                    every card starts at the same vertical offset. */}
+                {col.is_current ? (
                   <span className="rounded-full bg-accent-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-accent-700">
                     Currently Viewing
                   </span>
+                ) : (
+                  <span className="py-0.5 text-[10px]">&nbsp;</span>
                 )}
+
+                {/* Image box: fixed square with object-contain so wide
+                    product shots don't push the rest of the card down. */}
                 <Link
                   to={`/products/${col.slug}`}
                   className="block aspect-square w-full overflow-hidden rounded-lg bg-bg-muted"
@@ -195,10 +208,11 @@ const CompareSimilarTable = ({ currentProduct, fetchSimilar }) => {
                   <img
                     src={col.primary_image || PLACEHOLDER_IMG}
                     alt={col.name}
-                    className="h-full w-full object-cover"
+                    className="h-full w-full object-contain p-2"
                     loading="lazy"
                   />
                 </Link>
+
                 {col.brand && (
                   <span className="text-[10px] font-bold uppercase tracking-wide text-text-secondary">
                     {col.brand}
@@ -206,7 +220,7 @@ const CompareSimilarTable = ({ currentProduct, fetchSimilar }) => {
                 )}
                 <Link
                   to={`/products/${col.slug}`}
-                  className="line-clamp-2 text-xs font-semibold text-text-primary hover:text-accent-500"
+                  className="line-clamp-2 h-8 text-xs font-semibold leading-tight text-text-primary hover:text-accent-500"
                   title={col.name}
                 >
                   {col.name}
@@ -256,18 +270,18 @@ const SpecSection = ({ title, rows, columns, backendProducts, cheapestSlug }) =>
   if (!rows.length) return null;
   return (
     <div>
-      <div className="border-t border-border bg-bg-muted px-4 py-2">
-        <h3 className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+      <div className="border-t border-border bg-bg-muted px-3 py-1.5">
+        <h3 className="text-[10px] font-semibold uppercase tracking-wider text-text-secondary">
           {title}
         </h3>
       </div>
       <div className="overflow-x-auto">
         <table
-          className="w-full border-collapse text-sm"
+          className="w-full border-collapse text-xs"
           style={{ tableLayout: 'fixed' }}
         >
           <colgroup>
-            <col style={{ width: '8rem' }} />
+            <col style={{ width: '7rem' }} />
             {backendProducts.map((p) => (
               <col key={p.slug} />
             ))}
@@ -275,7 +289,7 @@ const SpecSection = ({ title, rows, columns, backendProducts, cheapestSlug }) =>
           <tbody className="divide-y divide-border">
             {rows.map((row) => (
               <tr key={row.key} className="align-top">
-                <th className="bg-bg-muted px-3 py-2 text-left text-[11px] font-medium uppercase tracking-wide text-text-secondary">
+                <th className="bg-bg-muted px-2 py-1.5 text-left text-[10px] font-medium uppercase tracking-wider text-text-secondary">
                   {row.label}
                 </th>
                 {backendProducts.map((p) => {
@@ -286,7 +300,7 @@ const SpecSection = ({ title, rows, columns, backendProducts, cheapestSlug }) =>
                     <td
                       key={p.slug}
                       className={cn(
-                        'px-3 py-2 text-xs text-text-primary',
+                        'px-2 py-1.5 text-[11px] text-text-primary',
                         isBest && 'font-semibold text-emerald-700',
                       )}
                     >

@@ -199,7 +199,17 @@ def similar_products(request: Request, slug: str):
 @api_view(["GET"])
 @permission_classes([permissions.AllowAny])
 def frequently_bought_together(request: Request, slug: str):
-    """Co-occurrence recommendations for the given product slug."""
+    """Frequently-Bought-Together for the given product slug.
+
+    The :class:`CoOccurrenceStrategy` itself implements the 3-tier
+    fallback (manual rules → order co-occurrence → category top
+    sellers) so this endpoint just relays the ranked product IDs.
+
+    ``source`` is reported as ``"frequently-bought-together"`` for
+    backward compatibility with the React client; the breakdown of
+    which tier contributed which IDs is intentionally not surfaced
+    to the API -- it's an internal optimisation detail.
+    """
     limit = _limit_from_request(request)
     product = get_object_or_404(
         Product, slug=slug, is_active=True, status=ProductStatus.ACTIVE,

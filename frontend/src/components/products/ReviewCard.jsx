@@ -133,23 +133,23 @@ const ReviewCard = ({
   return (
     <article
       className={cn(
-        'rounded-2xl border border-border bg-surface p-4 shadow-sm sm:p-5',
+        'rounded-lg border border-border bg-surface p-3 shadow-sm sm:p-4',
         review?.is_hidden && 'bg-surface-100 text-text-secondary line-through',
         className,
       )}
     >
-      <header className="flex items-start gap-3">
+      <header className="flex items-start gap-2.5">
         <img
           src={review?.user?.avatar_url || PLACEHOLDER_AVATAR}
           alt={review?.user?.full_name || 'Customer avatar'}
-          className="h-10 w-10 shrink-0 rounded-full bg-surface-200 object-cover"
+          className="h-8 w-8 shrink-0 rounded-full bg-surface-200 object-cover"
           onError={(e) => {
             e.currentTarget.src = PLACEHOLDER_AVATAR;
           }}
         />
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate text-sm font-semibold text-text-primary">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-xs font-semibold text-text-primary">
               {review?.user?.full_name || 'Customer'}
             </span>
             {review?.is_verified_purchase && (
@@ -164,10 +164,10 @@ const ReviewCard = ({
               </span>
             )}
           </div>
-          <div className="mt-1 flex items-center gap-2">
+          <div className="mt-0.5 flex items-center gap-2">
             <StarRating value={Number(review?.rating || 0)} size="sm" readOnly />
             <span
-              className="text-xs text-text-secondary"
+              className="text-[11px] text-text-secondary"
               title={formatDate(review?.created_at)}
             >
               {relativeTime(review?.created_at)}
@@ -214,12 +214,12 @@ const ReviewCard = ({
       </header>
 
       {review?.title && (
-        <h4 className="mt-3 text-sm font-semibold text-text-primary">{review.title}</h4>
+        <h4 className="mt-2 text-xs font-semibold text-text-primary">{review.title}</h4>
       )}
 
       <p
         className={cn(
-          'mt-2 text-sm leading-relaxed text-text-primary',
+          'mt-1.5 text-xs leading-relaxed text-text-primary',
           !expanded && 'line-clamp-3',
         )}
       >
@@ -229,7 +229,7 @@ const ReviewCard = ({
         <button
           type="button"
           onClick={() => setExpanded((e) => !e)}
-          className="mt-1 text-xs font-medium text-accent-500 hover:underline"
+          className="mt-0.5 text-[11px] font-medium text-accent-500 hover:underline"
         >
           {expanded ? 'Read less' : 'Read more'}
         </button>
@@ -237,13 +237,13 @@ const ReviewCard = ({
 
       {/* Images */}
       {Array.isArray(review?.images) && review.images.length > 0 && (
-        <ul className="mt-3 flex flex-wrap gap-2">
+        <ul className="mt-2 flex flex-wrap gap-1.5">
           {review.images.slice(0, 4).map((img) => (
             <li key={img.id || img.image}>
               <button
                 type="button"
                 onClick={() => setZoomedImage(img)}
-                className="block h-16 w-16 overflow-hidden rounded-md border border-border bg-surface-200 transition hover:opacity-80"
+                className="block h-14 w-14 overflow-hidden rounded-md border border-border bg-surface-200 transition hover:opacity-80"
                 aria-label="View larger image"
               >
                 <img

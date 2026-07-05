@@ -4,6 +4,14 @@ The only persisted model is ``ProductView`` (one row per (user-or-session,
 product) view), with a 30-minute dedup window enforced in the service
 layer rather than via a DB unique constraint -- that lets the same row
 get its ``viewed_at`` bumped in place instead of inserting duplicates.
+
+A second table, ``FrequentlyBoughtTogetherRule``, lets admins or
+vendors curate pairings that surface as Frequently-Bought-Together
+suggestions even when the order-history signal is too sparse to
+generate them organically (cold start). The FBT view layer checks
+manual rules first, then falls back to order co-occurrence, then to
+a category-top-sellers strategy so the carousel is never empty on a
+populated catalog.
 """
 from __future__ import annotations
 
@@ -128,3 +136,70 @@ class SearchLog(models.Model):
     def __str__(self) -> str:  # pragma: no cover -- debug aid
         who = f"user={self.user_id}" if self.user_id else "anon"
         return f"SearchLog<{self.query!r} {self.results_count}h {who} @ {self.timestamp.isoformat()}>"
+
+
+class FrequentlyBoughtTogetherRule(TimeStampedModel):
+    """Manual 'FBT' pairing.
+
+    Lets admins (or, in the future, vendors) override the
+    order-history-driven FBT signal with curated pairings. The view
+    layer reads from this table first; if no rules match, it falls
+    back to the co-occurrence strategy and finally to
+    category-top-sellers.
+
+    * ``primary`` is the seed product (the page the user is on).
+    * ``related`` is the suggested companion.
+    * ``weight`` orders suggestions on the same primary product
+      (higher weight first); ties are broken by creation order.
+    * Both products are constrained to ACTIVE rows on save in the
+      admin save_model hook.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+
+    primary = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="fbt_primary_rules",
+        help_text="The product on the page the user is viewing.",
+    )
+    related = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="fbt_related_rules",
+        help_text="The product we want to recommend alongside it.",
+    )
+    weight = models.PositiveIntegerField(
+        default=100,
+        help_text="Higher = shown first when multiple rules target the same primary.",
+    )
+    label = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        help_text="Optional human-readable note shown in admin lists.",
+    )
+
+    class Meta:
+        verbose_name = "FBT rule"
+        verbose_name_plural = "FBT rules"
+        ordering = ("primary", "-weight", "related")
+        constraints = [
+            # A given (primary, related) pair only exists once.
+            models.UniqueConstraint(
+                fields=("primary", "related"),
+                name="rec_fbt_unique_pair",
+            ),
+        ]
+        indexes = [
+            # Hot path: "give me all rules for this primary, ordered".
+            models.Index(fields=("primary", "-weight")),
+        ]
+
+    def clean(self):  # noqa: D401
+        from django.core.exceptions import ValidationError
+        if self.primary_id and self.related_id and self.primary_id == self.related_id:
+            raise ValidationError("A product cannot be its own FBT pairing.")
+
+    def __str__(self) -> str:  # pragma: no cover -- admin list display
+        return f"FBT<{self.primary_id} → {self.related_id} w={self.weight}>"

@@ -44,6 +44,7 @@ from apps.products.models import Product, ProductStatus
 from apps.products.serializers import (
     AdminProductListSerializer,
     AdminProductModerateSerializer,
+    ProductComparisonSerializer,
     ProductDetailSerializer,
     ProductListSerializer,
     ProductUpdateSerializer,
@@ -156,6 +157,90 @@ class PublicProductListView(viewsets.ReadOnlyModelViewSet):
             session_key=request.headers.get("X-Session-Key", ""),
             ip_address=request.META.get("REMOTE_ADDR", "") or "",
         )
+
+    # ------------------------------------------------------------------
+    # Module 12 — product comparison
+    # ------------------------------------------------------------------
+    # Cap the compare list at 4 items. The frontend enforces the same
+    # limit, but the server side guards against a request that bypasses
+    # the UI (e.g. someone hand-crafting a URL with 50 ids).
+    COMPARE_MAX = 4
+
+    @action(detail=False, methods=("get",), url_path="compare")
+    def compare(self, request: Request) -> Response:
+        """``GET /api/v1/products/compare/?ids=<slug>,<slug>,...``.
+
+        Returns an aligned comparison payload (common rows + union of
+        spec keys). Order is preserved from the ``ids`` query so the
+        table columns match the order the user added them.
+
+        Limits: 2 ≤ len(ids) ≤ 4. We return a 400 instead of silently
+        dropping items so the frontend can surface a meaningful error
+        toast instead of a "mysteriously missing column".
+        """
+        raw = (request.query_params.get("ids") or "").strip()
+        if not raw:
+            return api_response(
+                status=status.HTTP_400_BAD_REQUEST,
+                error={
+                    "code": "validation_error",
+                    "message": "Query param 'ids' is required (comma-separated slugs).",
+                },
+            )
+        slugs = [s.strip() for s in raw.split(",") if s.strip()]
+        # Dedupe while preserving order — comparing the same product
+        # twice in the same table has no meaning.
+        seen: set[str] = set()
+        ordered_unique: list[str] = []
+        for s in slugs:
+            if s not in seen:
+                seen.add(s)
+                ordered_unique.append(s)
+        slugs = ordered_unique
+
+        if len(slugs) < 2:
+            return api_response(
+                status=status.HTTP_400_BAD_REQUEST,
+                error={
+                    "code": "validation_error",
+                    "message": "Compare needs at least 2 products.",
+                },
+            )
+        if len(slugs) > self.COMPARE_MAX:
+            return api_response(
+                status=status.HTTP_400_BAD_REQUEST,
+                error={
+                    "code": "validation_error",
+                    "message": "Compare supports at most %d products." % self.COMPARE_MAX,
+                },
+            )
+
+        qs = self.get_queryset().filter(slug__in=slugs)
+        # Build a {slug: product} map then re-order so the response
+        # matches the URL order (QuerySet has no insertion order
+        # guarantee once we hit the DB).
+        rows: dict[str, Product] = {p.slug: p for p in qs}
+        missing = [s for s in slugs if s not in rows]
+        if missing:
+            return api_response(
+                status=status.HTTP_404_NOT_FOUND,
+                error={
+                    "code": "not_found",
+                    "message": "One or more products could not be found.",
+                    "fields": {"missing_slugs": missing},
+                },
+            )
+
+        products_in_order = [rows[s] for s in slugs]
+        payload = ProductComparisonSerializer.build(products_in_order)
+        # The serializer exposes internal helpers via ``_slug_set`` /
+        # ``slugs`` for ordering checks; drop them before serialization
+        # so the public schema stays clean.
+        slugs = payload.pop("slugs")
+        payload.pop("_slug_set", None)
+
+        data = ProductComparisonSerializer(payload).data
+        return api_response(data=data, status=status.HTTP_200_OK)
 
 
 # ====================================================================
