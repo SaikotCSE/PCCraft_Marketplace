@@ -162,10 +162,17 @@ api.interceptors.response.use(
     if (envelope?.error?.fields && typeof envelope.error.fields === 'object') {
       error.fields = envelope.error.fields;
     }
-    if (envelope?.error?.message) {
-      toast.error(envelope.error.message);
-    } else if (typeof envelope === 'string') {
-      toast.error(envelope);
+    // Background/foreground sync calls (e.g. anonymous cart → server
+    // merge on sign-in) set `config.suppressToast = true` so their
+    // expected-validation failures don't spam the user with toasts.
+    // The promise still rejects so call-site catch blocks can react.
+    const suppress = original?.suppressToast === true;
+    if (!suppress) {
+      if (envelope?.error?.message) {
+        toast.error(envelope.error.message);
+      } else if (typeof envelope === 'string') {
+        toast.error(envelope);
+      }
     }
 
     return Promise.reject(error);

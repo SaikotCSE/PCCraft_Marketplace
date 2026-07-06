@@ -25,13 +25,23 @@ export const VENDOR_APPROVAL_STATUSES = Object.freeze({
   SUSPENDED: 'SUSPENDED',
 });
 
+// Mirrors the backend ``OrderStatus`` enum in apps/orders/models.py.
+// Phase 1 of the redesigned checkout/payment flow introduced
+// PENDING_PAYMENT (the moment between Place Order and money moving)
+// and OUT_FOR_DELIVERY (courier handoff before DELIVERED). The
+// PENDING key is kept as an alias of PENDING_PAYMENT for legacy UI
+// code that still references it.
 export const ORDER_STATUSES = Object.freeze({
-  PENDING: 'PENDING',
+  PENDING: 'PENDING_PAYMENT',
+  PENDING_PAYMENT: 'PENDING_PAYMENT',
   CONFIRMED: 'CONFIRMED',
   PROCESSING: 'PROCESSING',
   SHIPPED: 'SHIPPED',
+  OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
   DELIVERED: 'DELIVERED',
   CANCELLED: 'CANCELLED',
+  RETURN_REQUESTED: 'RETURN_REQUESTED',
+  RETURNED: 'RETURNED',
   REFUNDED: 'REFUNDED',
 });
 

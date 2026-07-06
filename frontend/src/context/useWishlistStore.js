@@ -130,7 +130,9 @@ export const useWishlistStore = create(
         if (!local.length) return;
         for (const id of local) {
           try {
-            await wishlistService.add(id);
+            // `suppressToast: true` keeps archived / invalid product ids
+            // from spamming the user with toasts during background sync.
+            await wishlistService.add(id, { suppressToast: true });
           } catch {
             // ignore duplicates / stock errors
           }
