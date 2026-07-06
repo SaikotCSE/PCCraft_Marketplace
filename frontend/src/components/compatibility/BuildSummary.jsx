@@ -30,14 +30,19 @@ import { usePCBuilder } from '@hooks/usePCBuilder';
 import { useAuthStore } from '@context/useAuthStore';
 import { cn } from '@utils/cn';
 import { formatPrice } from '@utils/formatters';
-import { REQUIRED_SLOT_KEYS, SLOTS, getSlot } from '@utils/pcSlots';
+import { REQUIRED_SLOT_KEYS, SLOTS, SLOT_KEYS, getSlot } from '@utils/pcSlots';
 
-const SlotChecklist = ({ slots }) => {
+const SlotChecklist = ({ slots, slotProducts }) => {
   const required = SLOTS.filter((s) => s.required);
   return (
     <ul className="space-y-1.5" aria-label="Slot completion">
       {required.map((slot) => {
-        const filled = Boolean(slots?.[slot.key]);
+        // Same "really filled" rule as BuildSummary: id + populated cache.
+        const hasId =
+          slots?.[slot.key] !== null &&
+          slots?.[slot.key] !== undefined &&
+          slots?.[slot.key] !== '';
+        const filled = hasId && Boolean(slotProducts?.[slot.key]?.id);
         return (
           <li key={slot.key} className="flex items-center gap-2 text-sm">
             {filled ? (
@@ -73,6 +78,7 @@ const SlotChecklist = ({ slots }) => {
  */
 const BuildSummary = ({ onShare, compact = false, className = '' }) => {
   const slots = usePCBuilder((s) => s.slots);
+  const slotProducts = usePCBuilder((s) => s.slotProducts) || {};
   const totalPrice = usePCBuilder((s) => s.totalPrice);
   const isChecking = usePCBuilder((s) => s.isChecking);
   const buildId = usePCBuilder((s) => s.buildId);
@@ -89,11 +95,21 @@ const BuildSummary = ({ onShare, compact = false, className = '' }) => {
   const [confirmClear, setConfirmClear] = useState(false);
   const [addingToCart, setAddingToCart] = useState(false);
 
-  const filledCount = Object.values(slots || {}).filter(
-    (v) => v !== null && v !== undefined && v !== '',
-  ).length;
+  // A slot is only "really filled" when we have BOTH the persisted id
+  // AND a populated `slotProducts` cache entry. Otherwise we're
+  // looking at stale localStorage state from a prior session and
+  // shouldn't surface it as a fill to the user.
+  const isFilled = (key) => {
+    const hasId = slots?.[key] !== null && slots?.[key] !== undefined && slots?.[key] !== '';
+    const hasProduct = Boolean(slotProducts?.[key]?.id);
+    return hasId && hasProduct;
+  };
+  const filledCount = SLOT_KEYS.reduce(
+    (n, k) => n + (isFilled(k) ? 1 : 0),
+    0,
+  );
   const requiredCount = REQUIRED_SLOT_KEYS.length;
-  const completedRequired = REQUIRED_SLOT_KEYS.filter((k) => slots?.[k]).length;
+  const completedRequired = REQUIRED_SLOT_KEYS.filter((k) => isFilled(k)).length;
   const allRequiredDone = completedRequired === requiredCount;
 
   const handleAddAll = async () => {
@@ -166,24 +182,60 @@ const BuildSummary = ({ onShare, compact = false, className = '' }) => {
       </div>
 
       {/* Checklist */}
-      <SlotChecklist slots={slots} />
+      <SlotChecklist slots={slots} slotProducts={slotProducts} />
 
-      {/* Totals */}
-      <div className="mt-5 grid grid-cols-2 gap-3 border-t border-border pt-4">
+      {/* Totals — richer 3-up stats grid */}
+      <div className="mt-5 space-y-3 border-t border-border pt-4">
+        {/* Progress strip */}
         <div>
-          <div className="text-[11px] uppercase tracking-wide text-text-secondary">
-            Slots filled
+          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-text-secondary">
+            <span>Build progress</span>
+            <span>
+              <span className="text-text-primary">{filledCount}</span>
+              <span className="text-text-secondary">/{SLOTS.length} slots</span>
+            </span>
           </div>
-          <div className="font-heading text-xl font-semibold text-text-primary">
-            {filledCount} <span className="text-sm font-normal text-text-secondary">/ {SLOTS.length}</span>
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full bg-surface-200"
+            role="progressbar"
+            aria-valuenow={filledCount}
+            aria-valuemin={0}
+            aria-valuemax={SLOTS.length}
+          >
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-accent-500 to-emerald-500 transition-all duration-500"
+              style={{ width: `${(filledCount / SLOTS.length) * 100}%` }}
+            />
           </div>
         </div>
-        <div className="text-right">
-          <div className="text-[11px] uppercase tracking-wide text-text-secondary">
-            Estimated total
+
+        {/* 3-stat row */}
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-lg bg-surface-100/70 px-2.5 py-2 text-center">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-text-secondary">
+              Required
+            </div>
+            <div className="mt-0.5 font-heading text-base font-bold text-text-primary">
+              {completedRequired}
+              <span className="text-xs font-normal text-text-secondary">/{requiredCount}</span>
+            </div>
           </div>
-          <div className="font-heading text-xl font-semibold text-accent-500">
-            {formatPrice(totalPrice || '0')}
+          <div className="rounded-lg bg-surface-100/70 px-2.5 py-2 text-center">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-text-secondary">
+              Filled
+            </div>
+            <div className="mt-0.5 font-heading text-base font-bold text-text-primary">
+              {filledCount}
+              <span className="text-xs font-normal text-text-secondary">/{SLOTS.length}</span>
+            </div>
+          </div>
+          <div className="rounded-lg bg-accent-500/10 px-2.5 py-2 text-center">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-accent-500">
+              Total
+            </div>
+            <div className="mt-0.5 font-heading text-sm font-bold text-accent-600">
+              {formatPrice(totalPrice || '0')}
+            </div>
           </div>
         </div>
       </div>

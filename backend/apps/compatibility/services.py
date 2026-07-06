@@ -64,15 +64,18 @@ STATUS_INFO = "INFO"
 # slot ``CPU`` maps to category ``cpus``). This map is the single
 # source of truth for that translation; any new slot must add an entry
 # here as well.
+# Category slugs mirror the live `Category.slug` rows (singular, kebab-case).
+# The earlier map used `cpus`/`motherboards`/`gpus`/... which never matched
+# any seeded Category row, so `/products/<slot>/` always returned 0 results.
 SLOT_CATEGORY_SLUGS: dict[str, str] = {
-    PCBuildSlot.CPU: "cpus",
-    PCBuildSlot.MOBO: "motherboards",
+    PCBuildSlot.CPU: "cpu",
+    PCBuildSlot.MOBO: "motherboard",
     PCBuildSlot.RAM_1: "ram",
     PCBuildSlot.RAM_2: "ram",
-    PCBuildSlot.GPU: "gpus",
-    PCBuildSlot.PSU: "power-supplies",
-    PCBuildSlot.CASE: "pc-cases",
-    PCBuildSlot.COOLER: "cpu-coolers",
+    PCBuildSlot.GPU: "gpu",
+    PCBuildSlot.PSU: "power-supply",
+    PCBuildSlot.CASE: "pc-case",
+    PCBuildSlot.COOLER: "cpu-cooler",
     PCBuildSlot.SSD_1: "ssd",
     PCBuildSlot.SSD_2: "ssd",
     PCBuildSlot.HDD: "hdd",
@@ -112,6 +115,8 @@ class CompatibilityResult:
     # Internal helpers used by the engine -- not serialised.
     rule_type: str = ""
     severity: str = ""
+    category_a_slug: str = ""
+    category_b_slug: str = ""
 
     def as_dict(self) -> dict:
         """Return the exact wire shape defined in spec §2.10."""
@@ -423,6 +428,8 @@ class CompatibilityService:
                 message="Rule type %s not implemented." % rule.rule_type,
                 category_a=rule.category_a.name,
                 category_b=rule.category_b.name,
+                category_a_slug=rule.category_a.slug,
+                category_b_slug=rule.category_b.slug,
                 rule_type=rule.rule_type,
                 severity=rule.severity,
             )
@@ -476,6 +483,8 @@ class CompatibilityService:
             message=message,
             category_a=rule.category_a.name,
             category_b=rule.category_b.name,
+            category_a_slug=rule.category_a.slug,
+            category_b_slug=rule.category_b.slug,
             rule_type=rule.rule_type,
             severity=rule.severity,
         )
@@ -529,6 +538,8 @@ class CompatibilityService:
                         % rule.description,
                 category_a=rule.category_a.name,
                 category_b=rule.category_b.name,
+                category_a_slug=rule.category_a.slug,
+                category_b_slug=rule.category_b.slug,
                 rule_type=rule.rule_type,
                 severity=rule.severity,
             )
@@ -549,6 +560,8 @@ class CompatibilityService:
             message=message,
             category_a=rule.category_a.name,
             category_b=rule.category_b.name,
+            category_a_slug=rule.category_a.slug,
+            category_b_slug=rule.category_b.slug,
             rule_type=rule.rule_type,
             severity=rule.severity,
         )
@@ -580,6 +593,8 @@ class CompatibilityService:
                 message="%s: missing spec value; skipped." % rule.description,
                 category_a=rule.category_a.name,
                 category_b=rule.category_b.name,
+                category_a_slug=rule.category_a.slug,
+                category_b_slug=rule.category_b.slug,
                 rule_type=rule.rule_type,
                 severity=rule.severity,
             )
@@ -597,6 +612,8 @@ class CompatibilityService:
             message=message,
             category_a=rule.category_a.name,
             category_b=rule.category_b.name,
+            category_a_slug=rule.category_a.slug,
+            category_b_slug=rule.category_b.slug,
             rule_type=rule.rule_type,
             severity=rule.severity,
         )
@@ -639,6 +656,8 @@ class CompatibilityService:
                         % rule.description,
                 category_a=rule.category_a.name,
                 category_b=rule.category_b.name,
+                category_a_slug=rule.category_a.slug,
+                category_b_slug=rule.category_b.slug,
                 rule_type=rule.rule_type,
                 severity=rule.severity,
             )
@@ -667,6 +686,8 @@ class CompatibilityService:
             message=message,
             category_a=rule.category_a.name,
             category_b=rule.category_b.name,
+            category_a_slug=rule.category_a.slug,
+            category_b_slug=rule.category_b.slug,
             rule_type=rule.rule_type,
             severity=rule.severity,
         )
@@ -810,11 +831,21 @@ def _category_matches_slot(
     product_category_slug: str,
     slot_key: str,
 ) -> bool:
-    """Return True if a result row is one of the rules that constrain ``slot_key``."""
-    # Re-derive the category slugs from the rule's category_a/category_b names
-    # via the slot→category-slug map (the inverse of SLOT_CATEGORY_SLUGS).
-    expected_slug = SLOT_CATEGORY_SLUGS.get(slot_key, "").lower()
-    return product_category_slug == expected_slug
+    """Return True if a result row is one of the rules that constrain ``slot_key``.
+
+    A row constrains ``slot_key`` iff one of the rule's two
+    categories is the category of the slot being filled. We use the
+    rule's stored category slugs (set in ``_evaluate_rule`` /
+    ``_info_for_missing``) instead of the user-facing names so this
+    helper doesn't have to do a fuzzy match.
+    """
+    expected_slug = (SLOT_CATEGORY_SLUGS.get(slot_key) or "").lower()
+    if not expected_slug:
+        return False
+    return (
+        result.category_a_slug == expected_slug
+        or result.category_b_slug == expected_slug
+    )
 
 
 # ====================================================================

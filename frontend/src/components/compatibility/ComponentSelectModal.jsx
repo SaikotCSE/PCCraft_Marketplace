@@ -3,18 +3,21 @@
 // Spec §2.10 frontend sub-spec lines 3031-3040:
 //   * Header: "Select [category]" + close button
 //   * Search bar (300ms debounce) — calls
-//     `GET /api/v1/compatibility/products/{slot}/?search=...&{build_params}`
-//     so only compatible products are shown
+//     `GET /api/v1/compatibility/products/{slot}/?search=...`
+//     (no build params by default; the compat filter is opt-in)
 //   * Product list: image 48×48, name, brand, key spec preview, price, stock
-//   * Compatibility indicator: green "✓ Compatible" when all checks pass
+//   * Compatibility verdict is shown only in the CompatibilityReport
+//     panel beneath the builder — never inline in this list, so users
+//     can review every candidate before committing to a pick.
 //   * Paginated scroll (20 per page, load-more button)
 //   * Click product → fill slot → close modal → trigger re-check
-//   * "Browse All [category]" link (ignores compatibility filter) —
-//     for advanced users who want to pick an incompatible part anyway
+//   * Footer toggle: "Filter to compatible [category]" — opt in to the
+//     server-side compatibility filter; off by default so the user can
+//     pick any candidate first and review the full report afterwards.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Search, X, Check, AlertCircle, ShoppingBag } from 'lucide-react';
+import { Search, X, ShoppingBag } from 'lucide-react';
 
 import Modal from '@components/common/Modal';
 import EmptyState from '@components/common/EmptyState';
@@ -70,7 +73,6 @@ const ProductRow = ({ product, slot, onPick, isSelected }) => {
   const spec = pickSpecPreview(slot, product);
   const price = product.effective_price ?? product.price;
   const brandName = product.brand?.name || product.brand_name || '';
-  const compatible = product.is_compatible !== false; // default to true
   const inStock = product.stock_status !== 'OUT_OF_STOCK';
 
   return (
@@ -102,15 +104,6 @@ const ProductRow = ({ product, slot, onPick, isSelected }) => {
           {brandName && (
             <span className="truncate text-xs font-medium uppercase tracking-wide text-text-secondary">
               {brandName}
-            </span>
-          )}
-          {compatible ? (
-            <span className="inline-flex items-center gap-0.5 rounded-full bg-success/15 px-1.5 py-0.5 text-[10px] font-semibold text-success">
-              <Check className="h-2.5 w-2.5" /> Compatible
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-0.5 rounded-full bg-warning/15 px-1.5 py-0.5 text-[10px] font-semibold text-warning">
-              <AlertCircle className="h-2.5 w-2.5" /> Check needed
             </span>
           )}
         </div>
@@ -154,7 +147,10 @@ const ComponentSelectModal = ({
   const [totalCount, setTotalCount] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
-  const [browseAll, setBrowseAll] = useState(false);
+  // Default OFF — show every candidate regardless of fit with the
+  // existing build. The compatibility report below the modal is the
+  // single source of truth once the user adds a part.
+  const [filterByCompatibility, setFilterByCompatibility] = useState(false);
 
   const debouncedSearch = useDebounce(search, 300);
 
@@ -163,7 +159,7 @@ const ComponentSelectModal = ({
     if (!open) return;
     setSearch('');
     setPage(1);
-    setBrowseAll(false);
+    setFilterByCompatibility(false);
     setError(null);
   }, [open, slot?.key]);
 
@@ -179,7 +175,12 @@ const ComponentSelectModal = ({
         // so the backend's get_compatible_products doesn't apply any
         // constraints. (Pure search-by-category still uses the
         // compatibleFor endpoint because it shares the URL.)
-        const slotsForQuery = browseAll ? {} : currentSlots;
+        // Always start unfiltered — the user wants to see every
+        // candidate so they can pick first and inspect the
+        // compatibility report afterwards. The toggle now opts INTO
+        // the server-side compatibility filter (inverted from the
+        // previous behaviour).
+        const slotsForQuery = filterByCompatibility ? currentSlots : {};
         const data = await compatibilityService.compatibleFor(slot.key, {
           slots: slotsForQuery,
           search: debouncedSearch || undefined,
@@ -214,15 +215,15 @@ const ComponentSelectModal = ({
         setIsLoading(false);
       }
     },
-    [slot?.key, browseAll, currentSlots, debouncedSearch],
+    [slot?.key, filterByCompatibility, currentSlots, debouncedSearch],
   );
 
-  // Refetch when search/slot/browseAll changes.
+  // Refetch when search/slot/filter changes.
   useEffect(() => {
     if (!open) return;
     fetchPage(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, slot?.key, debouncedSearch, browseAll]);
+  }, [open, slot?.key, debouncedSearch, filterByCompatibility]);
 
   const handlePick = (product) => {
     onPick?.(slot, product);
@@ -325,17 +326,18 @@ const ComponentSelectModal = ({
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => setBrowseAll((b) => !b)}
+              onClick={() => setFilterByCompatibility((b) => !b)}
               className={cn(
                 'text-xs font-semibold transition',
-                browseAll
+                filterByCompatibility
                   ? 'text-accent-600 underline'
                   : 'text-text-secondary hover:text-accent-500',
               )}
+              title="Turn this on to hide products that don't fit your current build"
             >
-              {browseAll
-                ? `Showing all ${slot?.label || ''} (compatibility filter off)`
-                : `Browse All ${slot?.label || ''}`}
+              {filterByCompatibility
+                ? `Showing only ${slot?.label || ''} compatible with current build`
+                : `Filter to compatible ${slot?.label || ''}`}
             </button>
             {hasMore && !error && (
               <button

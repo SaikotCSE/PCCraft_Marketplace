@@ -398,6 +398,65 @@ export const usePCBuilder = create(
       },
 
       /**
+       * Drop any persisted slot IDs we can't reconcile with a real
+       * product on the server. Called from `onRehydrateStorage` so a
+       * page refresh never shows phantom "filled" slots or fires
+       * `/compatibility/check/` with junk IDs.
+       */
+      pruneOrphanSlots: async () => {
+        const state = get();
+        const entries = Object.entries(state.slots || {}).filter(
+          ([, id]) => id !== null && id !== undefined && id !== '',
+        );
+        if (entries.length === 0) return;
+
+        const probes = await Promise.allSettled(
+          entries.map(async ([key, id]) => {
+            // The compatibility list endpoint returns the products
+            // that fit the current build for one slot — we ask it
+            // with no other selections (so nothing is filtered out)
+            // and scan the page for our stored ID. The result pages
+            // are small and bounded by `page_size` (default ~20), so
+            // the worst case for a stale ID is a single round-trip.
+            const data = await compatibilityService.compatibleFor(key, {
+              pageSize: 50,
+            });
+            const payload = data?.data || data;
+            const list = Array.isArray(payload?.results)
+              ? payload.results
+              : Array.isArray(payload)
+              ? payload
+              : [];
+            const hit = list.find((p) => String(p?.id) === String(id));
+            return hit ? [key, hit] : null;
+          }),
+        );
+
+        const nextSlots = { ...state.slots };
+        const nextProducts = { ...(state.slotProducts || {}) };
+        let mutated = false;
+
+        probes.forEach((res, idx) => {
+          const [key] = entries[idx];
+          if (res.status === 'fulfilled' && res.value) {
+            nextProducts[key] = res.value[1];
+          } else {
+            delete nextSlots[key];
+            mutated = true;
+          }
+        });
+
+        set({ slots: nextSlots, slotProducts: nextProducts });
+        if (mutated) {
+          try {
+            usePCBuilder.persist?.flush?.();
+          } catch {
+            /* persist middleware may be absent in tests */
+          }
+        }
+      },
+
+      /**
        * Wipe server-side state but keep localStorage intact. Used by
        * the login-migration so we don't double-POST after a successful
        * migration.
@@ -420,6 +479,15 @@ export const usePCBuilder = create(
       version: 1,
       // Forward-compatibility: when we add a new optional slot, drop
       // any keys the store doesn't know about rather than crashing.
+      //
+      // Stale-prune note: `slotProducts` is intentionally NOT persisted
+      // (see `partialize` above) — it only exists alongside the `slots`
+      // ID for the lifetime of one session. After a refresh any
+      // surviving `slots[key]` is an orphan with no backing product
+      // record, so it must NOT count as "filled" and must NOT be sent
+      // to `/compatibility/check/`. We could fetch each one back, but
+      // the simplest correct behaviour on cold start is to drop them
+      // and let the user re-select if they want them back.
       merge: (persisted, current) => {
         const safeSlots = {};
         if (persisted?.slots && typeof persisted.slots === 'object') {
@@ -436,6 +504,28 @@ export const usePCBuilder = create(
           slots: safeSlots,
           name: persisted?.name || current.name || EMPTY_BUILD.name,
         };
+      },
+      // After `merge` runs we know which persisted slot IDs survived,
+      // but `slotProducts` is still empty. Schedule a single hydration
+      // pass: resolve each persisted ID via `compatibilityService` so
+      // (a) the UI can show the right thumbnail/price and (b)
+      // `BuildSummary.isFilled` only counts slots we actually managed
+      // to re-resolve. Slots that 404 (or are otherwise unreadable)
+      // are dropped from `slots` so the counter never lies.
+      onRehydrateStorage: () => (state) => {
+        if (!state) return;
+        // Defer one tick so consumers that subscribe inside the same
+        // tick see a fully-hydrated `slotProducts`.
+        queueMicrotask(() => {
+          try {
+            const builder = usePCBuilder.getState();
+            builder.pruneOrphanSlots?.();
+          } catch {
+            // Best-effort — if the helper isn't wired yet we just
+            // leave `slotProducts` empty; the prune still prevents
+            // phantom fills via `isFilled`'s dual-source rule.
+          }
+        });
       },
     },
   ),
