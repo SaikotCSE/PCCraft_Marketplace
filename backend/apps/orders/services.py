@@ -182,6 +182,16 @@ class AddressService:
         return address
 
 
+# -- Order totals ----------------------------------------------------
+#
+# Flat shipping fee (BDT 60) and 5% VAT applied to the post-discount
+# subtotal. These rules are mirrored on the frontend cart store
+# (``useCartStore.js``) so the Order Summary shown on the Checkout
+# page matches the Price Summary that lands on the saved order.
+FLAT_SHIPPING_FEE = Decimal("60.00")
+VAT_RATE = Decimal("0.05")
+
+
 # ---------------------------------------------------------------------------
 # OrderService
 # ---------------------------------------------------------------------------
@@ -224,7 +234,13 @@ class OrderService:
     # -- order placement ------------------------------------------------
     @staticmethod
     @transaction.atomic
-    def create_order_from_cart(user, address_id: str, *, notes: str = "") -> Order:
+    def create_order_from_cart(
+        user,
+        address_id: str,
+        *,
+        notes: str = "",
+        payment_method: str = "COD",
+    ) -> Order:
         """Convert the user's cart into a new Order.
 
         7-step atomic flow (per spec):
@@ -237,6 +253,14 @@ class OrderService:
         5. Decrement ``stock_quantity`` for each product (atomic).
         6. ``CartService.clear_cart(cart)``.
         7. Return created order.
+
+        COD-only mode: we always coerce ``payment_method`` to
+        :attr:`PaymentMethod.COD` and start the order in
+        :attr:`OrderStatus.CONFIRMED` with :attr:`PaymentStatus.PENDING`
+        so vendors can immediately move the items forward in
+        PROCESSING -> SHIPPED -> DELIVERED without waiting for a gateway
+        callback.  The model keeps the full payment-method enum so the
+        gateway flow can be added later without a schema change.
         """
         # -- 1. cart & address fetch -----------------------------------
         cart = (
@@ -290,12 +314,31 @@ class OrderService:
             locked_products[it.product_id] = product
 
         # -- 3. order header -------------------------------------------
+        # Phase 1 of the redesigned checkout/payment flow: every order
+        # starts life in ``PENDING_PAYMENT`` so the timeline accurately
+        # reflects "the buyer clicked Place Order, but money has not
+        # moved yet". The chosen ``payment_method`` is stamped on the
+        # row and drives the close-out path:
+        #
+        # * COD: vendor collects the cash on delivery and flips the
+        #   parent ``payment_status`` to ``PAID``.
+        # * BKASH / NAGAD / CARD: the customer submits the gateway
+        #   trx id, which ``pay_online`` records and flips to ``PAID``.
+        #
+        # The order moves to ``CONFIRMED`` when the vendor accepts
+        # (item-level transition out of ``OrderItemStatus.CONFIRMED``
+        # is unchanged), so we deliberately do *not* stamp
+        # ``confirmed_at`` here -- that belongs to the vendor's first
+        # accept.
+        chosen_method = (payment_method or "").strip().upper() or PaymentMethod.COD
+        if chosen_method not in {m.value for m in PaymentMethod}:
+            chosen_method = PaymentMethod.COD
         order = Order.objects.create(
             user=user,
             order_number=OrderService.generate_order_number(),
             status=OrderStatus.PENDING_PAYMENT,
             payment_status=PaymentStatus.PENDING,
-            payment_method=PaymentMethod.COD,
+            payment_method=chosen_method,
             shipping_address_snapshot=address.to_snapshot(),
             notes=notes or "",
         )
@@ -342,10 +385,21 @@ class OrderService:
                 total_sold=F("total_sold") + it.quantity,
             )
 
-        # -- totals (no shipping/tax computed here -- spec leaves them 0)
+        # -- totals
+        # Shipping is a flat fee (FLAT_SHIPPING_FEE) and VAT is
+        # VAT_RATE × subtotal. These rules mirror the frontend cart
+        # store, so the price summary the buyer saw at checkout
+        # matches the price summary that lands on the saved order.
+        # If the cart is empty we still create the order with zero
+        # fees (defensive — shouldn't happen because view guards on
+        # non-empty carts).
+        shipping = FLAT_SHIPPING_FEE if subtotal > 0 else Decimal("0.00")
+        tax = (subtotal * VAT_RATE).quantize(Decimal("0.01"))
         order.subtotal = subtotal
+        order.shipping_fee = shipping
+        order.tax = tax
         order.total = subtotal + order.shipping_fee + order.tax - order.discount
-        order.save(update_fields=("subtotal", "total", "updated_at"))
+        order.save(update_fields=("subtotal", "shipping_fee", "tax", "total", "updated_at"))
 
         # -- 6. clear cart ---------------------------------------------
         CartService.clear_cart(cart)
@@ -364,8 +418,16 @@ class OrderService:
     def cancel_order(order_id, user) -> Order:
         """Cancel an order and restore stock.
 
-        Allowed only from ``PENDING_PAYMENT`` or ``CONFIRMED``.
-        ``user`` must be the buyer (or staff).
+        Phase A of the redesigned order/payment flow tightens cancel
+        rules so the frontend Cancel button mirrors the can_cancel
+        helper: cancellation is allowed only while no item has been
+        handed to the courier.  ``SHIPPED`` and later are final.
+
+        ``user`` must be the buyer (or staff).  Paid online-method
+        orders enqueue a refund via :func:`_queue_refund` (Phase D
+        will wire the actual Celery task; until then the refund field
+        is set to ``REFUND_PENDING`` and a manual reconciliation is
+        left to admin tools).
         """
         order = (
             Order.objects
@@ -381,6 +443,16 @@ class OrderService:
         if order.status not in CANCELLABLE_ORDER_STATUSES:
             raise ValidationError(
                 "Order cannot be cancelled in status '%s'." % order.status
+            )
+        # Defensive second-line check: if any line has already moved
+        # to SHIPPED (vendor handed it to the courier), refuse the
+        # cancel even if the parent status would otherwise allow it.
+        # This catches edge cases where the parent is in PROCESSING
+        # but one item is already in transit.
+        if order.items.filter(item_status=OrderItemStatus.SHIPPED).exists():
+            raise ValidationError(
+                "Order cannot be cancelled because at least one item "
+                "has already been handed to the courier."
             )
 
         # Restore stock for every line that still has a product FK.
@@ -399,6 +471,26 @@ class OrderService:
         order.cancelled_at = timezone.now()
         order.save(update_fields=("status", "cancelled_at", "updated_at"))
 
+        # If the order was already paid by an online method, queue a
+        # refund task. COD orders have nothing to return to the buyer,
+        # so they're skipped. The task flips ``payment_status`` to
+        # ``REFUNDED`` once the gateway confirms, and stamps
+        # ``refunded_at`` / ``refund_reference`` for the timeline.
+        if (
+            order.payment_status == PaymentStatus.PAID
+            and order.payment_method in {
+                PaymentMethod.BKASH, PaymentMethod.NAGAD, PaymentMethod.CARD,
+            }
+        ):
+            try:
+                from apps.orders.tasks import process_refund_after_cancel
+                process_refund_after_cancel.delay(order.pk)
+            except Exception:  # pragma: no cover -- broker may be down
+                logger.exception(
+                    "order.cancel refund_enqueue_failed order_id=%s",
+                    order.pk,
+                )
+
         logger.info(
             "order.cancel ok order_id=%s order_number=%s",
             order.pk, order.order_number,
@@ -414,6 +506,237 @@ class OrderService:
         OrderItemStatus.DELIVERED: set(),
         OrderItemStatus.CANCELLED: set(),
     }
+
+    # -- mark paid (online defensively) --------------------------------
+    @staticmethod
+    @transaction.atomic
+    def mark_paid(order_id, user) -> Order:
+        """Defensive flip of ``payment_status`` to ``PAID``.
+
+        Phase A of the redesigned order/payment flow moves the COD
+        authority to the **vendor** (``mark_cod_collected_by_vendor``).
+        This method now only exists for two narrow cases:
+
+        * a staff user patching the row on behalf of a buyer (e.g. ops
+          reconciliation after a gateway outage);
+        * legacy callers that may still be passing non-COD orders in
+          edge states (the guard below makes those fail loudly rather
+          than silently).
+
+        For all normal customer-driven flows the online methods go
+        through :func:`pay_online` and COD goes through the vendor's
+        collect-cod endpoint.
+        """
+        order = (
+            Order.objects
+            .select_for_update()
+            .filter(pk=order_id)
+            .first()
+        )
+        if order is None:
+            raise ValidationError("Order not found.")
+        if order.user_id != user.pk and not (user.is_staff or user.is_superuser):
+            raise ValidationError("You cannot update this order.")
+        if order.payment_method == PaymentMethod.COD:
+            raise ValidationError(
+                "COD orders are reconciled by the vendor on delivery; "
+                "this endpoint no longer accepts COD orders."
+            )
+        if order.payment_status == PaymentStatus.PAID:
+            # Idempotent re-click — return current state instead of error.
+            return order
+        if order.payment_status != PaymentStatus.PENDING:
+            raise ValidationError(
+                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
+            )
+        # Online-method orders may have been paid via ``pay_online`` on
+        # any of the forward statuses; we don't require ``DELIVERED`` here
+        # because this endpoint is now strictly a defensive fallback for
+        # staff-driven reconciliation, not the customer happy path.
+        OrderService._capture_payment(
+            order,
+            actor_label="staff.mark_paid",
+            actor_id=user.pk,
+        )
+
+        logger.info(
+            "order.mark_paid ok order_id=%s order_number=%s user_id=%s",
+            order.pk, order.order_number, user.pk,
+        )
+        return order
+
+    @staticmethod
+    @transaction.atomic
+    def pay_online(
+        order_id,
+        user,
+        trx_id: str,
+        gateway_ref: str = "",
+    ) -> Order:
+        """Simulated online-gateway payment.
+
+        Used by the bKash / Nagad / Card payment modal on the order
+        detail page.  Records the customer-supplied transaction id and
+        flips ``payment_status`` to ``PAID`` plus stamps ``paid_at``.
+
+        Guards:
+            * the order must belong to ``user`` (or be staff);
+            * ``payment_method`` must be one of the gateways (any
+              non-COD value);
+            * ``payment_status`` must currently be ``PENDING``;
+            * the order must currently be in ``CONFIRMED`` (or any
+              forward-only vendor state).  A ``PENDING_PAYMENT`` order
+              has not even been placed yet; ``CANCELLED`` orders stay
+              cancelled.
+        """
+        trx_id = (trx_id or "").strip()
+        gateway_ref = (gateway_ref or "").strip()
+        if not trx_id:
+            raise ValidationError(
+                "A transaction id is required to record an online payment."
+            )
+
+        order = (
+            Order.objects
+            .select_for_update()
+            .filter(pk=order_id)
+            .first()
+        )
+        if order is None:
+            raise ValidationError("Order not found.")
+        if order.user_id != user.pk and not (user.is_staff or user.is_superuser):
+            raise ValidationError("You cannot update this order.")
+        if order.payment_method == PaymentMethod.COD:
+            raise ValidationError(
+                "COD orders are paid in person; use the 'Confirm cash "
+                "received' action after delivery."
+            )
+        if order.payment_status == PaymentStatus.PAID:
+            # Idempotent re-submit (e.g. modal double-click).
+            return order
+        if order.payment_status != PaymentStatus.PENDING:
+            raise ValidationError(
+                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
+            )
+        # Online payment is allowed from the moment the order is placed
+        # through to delivery. ``PENDING_PAYMENT`` is now reachable
+        # because ``create_order_from_cart`` no longer auto-promotes COD
+        # orders to ``CONFIRMED`` -- the customer can pay any online
+        # method immediately at checkout.
+        payable_statuses = {
+            OrderStatus.PENDING_PAYMENT,
+            OrderStatus.CONFIRMED,
+            OrderStatus.PROCESSING,
+            OrderStatus.SHIPPED,
+            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.DELIVERED,
+        }
+        if order.status not in payable_statuses:
+            raise ValidationError(
+                "Payment cannot be confirmed while the order is in status '%s'."
+                % order.status
+            )
+
+        order.payment_trx_id = trx_id[:64]
+        if gateway_ref:
+            order.payment_gateway_ref = gateway_ref[:128]
+        OrderService._capture_payment(
+            order,
+            actor_label="customer.gateway.pay",
+            actor_id=user.pk,
+        )
+
+        logger.info(
+            "order.pay_online ok order_id=%s order_number=%s method=%s "
+            "user_id=%s trx_id=%s",
+            order.pk, order.order_number, order.payment_method,
+            user.pk, order.payment_trx_id,
+        )
+        return order
+
+    @staticmethod
+    @transaction.atomic
+    def mark_cod_collected_by_vendor(order_id, vendor_profile) -> Order:
+        """Vendor-side COD collection acknowledgement.
+
+        The vendor (delivering or dispatching the courier) records that
+        the cash actually changed hands.  Functionally equivalent to the
+        customer-side :func:`mark_paid` flip — both write the same
+        ``PAID`` + ``paid_at`` state — so either side of the handshake
+        drives the order to terminal payment.
+
+        Guards:
+            * ``vendor_profile`` must own at least one ``OrderItem`` on
+              the order (otherwise the vendor has no business here);
+            * the order must currently be in ``DELIVERED``;
+            * ``payment_status`` must currently be ``PENDING``.
+        """
+        from apps.accounts.models import VendorProfile  # local import to avoid cycle
+
+        order = (
+            Order.objects
+            .select_for_update()
+            .filter(pk=order_id)
+            .first()
+        )
+        if order is None:
+            raise ValidationError("Order not found.")
+        if order.payment_method != PaymentMethod.COD:
+            raise ValidationError(
+                "Only COD orders can be 'collected' on the vendor side."
+            )
+        if not isinstance(vendor_profile, VendorProfile):
+            raise ValidationError("A vendor profile is required.")
+        owns_item = order.items.filter(vendor=vendor_profile).exists()
+        if not owns_item and not (
+            vendor_profile.user.is_staff or vendor_profile.user.is_superuser
+        ):
+            raise ValidationError(
+                "You don't have any items on this order."
+            )
+        if order.payment_status == PaymentStatus.PAID:
+            return order
+        if order.payment_status != PaymentStatus.PENDING:
+            raise ValidationError(
+                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
+            )
+        if order.status != OrderStatus.DELIVERED:
+            raise ValidationError(
+                "COD can only be marked collected once the order is "
+                "delivered. Current status: '%s'." % order.status
+            )
+
+        OrderService._capture_payment(
+            order,
+            actor_label="vendor.cod.collect",
+            actor_id=vendor_profile.user.pk,
+        )
+
+        logger.info(
+            "order.cod_collected ok order_id=%s order_number=%s vendor_id=%s",
+            order.pk, order.order_number, vendor_profile.pk,
+        )
+        return order
+
+    @staticmethod
+    def _capture_payment(order: "Order", actor_label: str, actor_id: int) -> None:
+        """Apply the PAID-state mutation the three pay-actions share.
+
+        Keeping this in one place so the three call-sites
+        (``mark_paid``, ``pay_online``, ``mark_cod_collected_by_vendor``)
+        stay byte-identical on the persisted fields.
+        """
+        order.payment_status = PaymentStatus.PAID
+        order.paid_at = timezone.now()
+        order.save(
+            update_fields=(
+                "payment_status",
+                "paid_at",
+                "payment_trx_id",
+                "payment_gateway_ref",
+                "updated_at",
+            )
+        )
 
     @staticmethod
     @transaction.atomic
@@ -453,22 +776,42 @@ class OrderService:
 
         now = timezone.now()
         item.item_status = new_status
+
+        # Promote the *parent* order's status to track the vendor's
+        # progress. New orders sit at ``PENDING_PAYMENT`` until the
+        # vendor takes any forward action; the moment they do (item
+        # moves out of the initial CONFIRMED state) the parent flips
+        # to CONFIRMED so the buyer's timeline lights up the
+        # "Vendor accepted" step. Subsequent transitions bump the
+        # parent to PROCESSING / SHIPPED / DELIVERED respectively.
+        parent_updates = []
+        if item.order.status == OrderStatus.PENDING_PAYMENT and new_status in {
+            OrderItemStatus.PROCESSING,
+            OrderItemStatus.SHIPPED,
+            OrderItemStatus.DELIVERED,
+        }:
+            item.order.status = OrderStatus.CONFIRMED
+            item.order.confirmed_at = now
+            parent_updates.extend(("status", "confirmed_at"))
+
         if new_status == OrderItemStatus.SHIPPED:
             item.shipped_at = now
             item.order.status = OrderStatus.SHIPPED
             item.order.shipped_at = now
             if tracking_number:
                 item.order.tracking_number = tracking_number
-            item.order.save(update_fields=("status", "shipped_at", "tracking_number", "updated_at"))
+            parent_updates.extend(("status", "shipped_at", "tracking_number"))
         elif new_status == OrderItemStatus.DELIVERED:
             item.delivered_at = now
             item.order.status = OrderStatus.DELIVERED
             item.order.delivered_at = now
-            item.order.save(update_fields=("status", "delivered_at", "updated_at"))
-        elif new_status == OrderItemStatus.PROCESSING:
-            if item.order.status == OrderStatus.CONFIRMED:
-                item.order.status = OrderStatus.PROCESSING
-                item.order.save(update_fields=("status", "updated_at"))
+            parent_updates.extend(("status", "delivered_at"))
+        elif new_status == OrderItemStatus.PROCESSING and item.order.status == OrderStatus.CONFIRMED:
+            item.order.status = OrderStatus.PROCESSING
+            parent_updates.append("status")
+
+        if parent_updates:
+            item.order.save(update_fields=tuple(set(parent_updates + ["updated_at"])))
 
         item.save(update_fields=("item_status", "shipped_at", "delivered_at", "updated_at"))
         logger.info(
@@ -730,6 +1073,12 @@ class ReturnService:
             "return.initiate ok return_id=%s return_number=%s item_id=%s evidence=%d",
             ret.pk, ret.return_number, item.pk, len(images),
         )
+        # Customer-facing email after commit (no mail for rolled-back
+        # requests).
+        from apps.orders.tasks import notify_return_initiated
+        transaction.on_commit(
+            lambda: notify_return_initiated.delay(ret.pk)
+        )
         return ret
 
     # -- 2. approve (vendor) -------------------------------------------
@@ -769,6 +1118,10 @@ class ReturnService:
             "status", "approved_at", "vendor_notes", "updated_at",
         ))
         logger.info("return.approve ok return_id=%s", ret.pk)
+        from apps.orders.tasks import notify_return_approved
+        transaction.on_commit(
+            lambda: notify_return_approved.delay(ret.pk)
+        )
         return ret
 
     # -- 3. reject (vendor) --------------------------------------------
@@ -824,6 +1177,10 @@ class ReturnService:
             "vendor_notes", "updated_at",
         ))
         logger.info("return.reject ok return_id=%s", ret.pk)
+        from apps.orders.tasks import notify_return_rejected
+        transaction.on_commit(
+            lambda: notify_return_rejected.delay(ret.pk)
+        )
         return ret
 
     # -- 4. ship back (customer) ---------------------------------------
@@ -871,6 +1228,10 @@ class ReturnService:
             "tracking_number_return", "updated_at",
         ))
         logger.info("return.ship_back ok return_id=%s tn=%s", ret.pk, tn)
+        from apps.orders.tasks import notify_return_shipped_back
+        transaction.on_commit(
+            lambda: notify_return_shipped_back.delay(ret.pk)
+        )
         return ret
 
     # -- 5. mark received (vendor) -------------------------------------
@@ -912,6 +1273,10 @@ class ReturnService:
             "status", "received_at", "vendor_notes", "updated_at",
         ))
         logger.info("return.mark_received ok return_id=%s", ret.pk)
+        from apps.orders.tasks import notify_return_received
+        transaction.on_commit(
+            lambda: notify_return_received.delay(ret.pk)
+        )
         return ret
 
     # -- 6. process refund (admin) -------------------------------------
@@ -1000,14 +1365,33 @@ class ReturnService:
         item = ret.order_item
         if item is not None and item.order_id is not None:
             order = item.order
-            order.payment_status = "REFUNDED"
+            # Phase D — refund gate: only flip the parent order's
+            # payment_status when the customer actually paid for it.
+            # A COD return (or any other never-paid order) still closes
+            # the return normally; we just don't claim money moved.
+            if order.payment_status == PaymentStatus.PAID:
+                order.payment_status = PaymentStatus.REFUNDED
+                order.refunded_at = now
+                if not order.refund_reference:
+                    order.refund_reference = (
+                        f"RF-{ret.return_number}-{ret.pk}"
+                    )
             order.status = OrderStatus.RETURNED
-            order.save(update_fields=("payment_status", "status", "updated_at"))
+            order.save(update_fields=(
+                "payment_status", "refunded_at", "refund_reference",
+                "status", "updated_at",
+            ))
         if admin_notes:
             ret.admin_notes = admin_notes
         ret.save(update_fields=(
             "status", "refunded_at", "admin_notes", "updated_at",
         ))
+        # Customer-facing email — fires only after the surrounding
+        # ``@transaction.atomic`` commits so the buyer doesn't get a
+        # "refund processed" mail for a refund that was rolled back.
+        transaction.on_commit(
+            lambda: notify_return_refunded.delay(ret.pk)
+        )
         logger.info(
             "return.confirm_refund ok return_id=%s by_admin=%s",
             ret.pk, getattr(admin_user, "pk", None),

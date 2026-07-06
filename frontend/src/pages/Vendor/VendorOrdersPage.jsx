@@ -12,7 +12,17 @@
 // vendor update each item's status independently.
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowDown, ArrowUp, Calendar, Package, Search, Truck, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Banknote,
+  Calendar,
+  Loader2,
+  Package,
+  Search,
+  Truck,
+  X,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { useOrderStore } from '@context/useOrderStore';
@@ -23,6 +33,19 @@ import StatusBadge from '@components/common/StatusBadge';
 import { ORDER_STATUSES } from '@utils/constants';
 import { formatDate, formatPrice } from '@utils/formatters';
 import { paths } from '@routes/routePaths';
+
+// Compact label map for the payment_method values the vendor sees in
+// their flat rows. Mirrors the customer-side label map so the same
+// order reads consistently across both views.
+const VENDOR_PAYMENT_LABEL = {
+  COD: 'Cash on Delivery',
+  BKASH: 'bKash',
+  NAGAD: 'Nagad',
+  CARD: 'Card',
+};
+
+const vendorPaymentLabel = (raw) =>
+  VENDOR_PAYMENT_LABEL[(raw || 'COD').toUpperCase()] || raw || 'COD';
 
 // Allowed vendor transitions — order matters; index is the rank used to
 // disable backward moves in the dropdown.
@@ -41,6 +64,7 @@ const VENDOR_STATUS_FLOW = [
 // here makes that mapping explicit so future tabs stay consistent.
 const TABS = [
   { id: 'ALL', label: 'All', params: {} },
+  { id: ORDER_STATUSES.CONFIRMED, label: 'Confirmed', params: { status: ORDER_STATUSES.CONFIRMED } },
   { id: ORDER_STATUSES.PROCESSING, label: 'Processing', params: { status: ORDER_STATUSES.PROCESSING } },
   { id: 'OUT_FOR_SHIPPING', label: 'Out for shipping', params: { order_status: 'OUT_FOR_DELIVERY' } },
   { id: ORDER_STATUSES.SHIPPED, label: 'Shipped', params: { status: ORDER_STATUSES.SHIPPED } },
@@ -55,6 +79,7 @@ const VendorOrdersPage = () => {
   const vendorOrders = useOrderStore((s) => s.vendorOrders);
   const fetchVendorOrders = useOrderStore((s) => s.fetchVendorOrders);
   const updateItemStatus = useOrderStore((s) => s.updateItemStatus);
+  const collectCod = useOrderStore((s) => s.collectCod);
   const isLoading = useOrderStore((s) => s.vendorLoading);
 
   const [tab, setTab] = useState('ALL');
@@ -65,6 +90,7 @@ const VendorOrdersPage = () => {
   const [savingItemId, setSavingItemId] = useState(null);
   const [trackingForItemId, setTrackingForItemId] = useState(null);
   const [trackingDraft, setTrackingDraft] = useState('');
+  const [collectingItemId, setCollectingItemId] = useState(null);
 
   // Debounce free-text search so typing doesn't refetch every keystroke.
   const [appliedSearch, setAppliedSearch] = useState('');
@@ -88,34 +114,28 @@ const VendorOrdersPage = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, dateFrom, dateTo, fetchVendorOrders]);
 
-  // Flatten to item rows so each row has full context (order number +
-  // customer) regardless of which order it came from.
-  const allRows = useMemo(() => {
-    const rows = [];
-    for (const order of vendorOrders) {
-      for (const item of order.items || []) {
-        rows.push({ item, order });
-      }
-    }
-    return rows;
-  }, [vendorOrders]);
+  // Backend returns a *flat* list of item rows (one per OrderItem). Each
+  // row already carries the order number, customer name, product snapshot,
+  // qty/price, status and tracking — no nested expansion needed.
+  const allRows = useMemo(() => vendorOrders || [], [vendorOrders]);
 
   // Client-side filter (search) + sort.
   const itemRows = useMemo(() => {
     const filtered = !appliedSearch
       ? allRows
-      : allRows.filter(({ item, order }) => {
+      : allRows.filter((row) => {
           const haystacks = [
-            order.order_number,
-            order.shipping_address?.full_name,
-            item.product_name_snapshot,
-            item.product_slug,
+            row.order_number,
+            row.customer_name,
+            row.customer_first_name,
+            row.product_name_snapshot,
+            row.product_slug_snapshot,
           ];
           return haystacks.some(
             (h) => typeof h === 'string' && h.toLowerCase().includes(appliedSearch),
           );
         });
-    const ts = (o) => new Date(o.order?.created_at || 0).getTime();
+    const ts = (r) => new Date(r.order_date || 0).getTime();
     return [...filtered].sort((a, b) =>
       sortNewest ? ts(b) - ts(a) : ts(a) - ts(b),
     );
@@ -147,6 +167,20 @@ const VendorOrdersPage = () => {
       // interceptor surfaces the error
     } finally {
       setSavingItemId(null);
+    }
+  };
+
+  const onCollectCod = async (row) => {
+    setCollectingItemId(row.id);
+    try {
+      await collectCod(row.id);
+      toast.success(
+        `Cash received for ${row.order_number}. Order marked as paid.`,
+      );
+    } catch (err) {
+      // interceptor surfaces the error
+    } finally {
+      setCollectingItemId(null);
     }
   };
 
@@ -276,25 +310,26 @@ const VendorOrdersPage = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {itemRows.map(({ item, order }) => (
+              {itemRows.map((row) => (
                 <ItemRow
-                  key={item.id}
-                  item={item}
-                  order={order}
-                  saving={savingItemId === item.id}
-                  trackingOpen={trackingForItemId === item.id}
+                  key={row.id}
+                  row={row}
+                  saving={savingItemId === row.id}
+                  trackingOpen={trackingForItemId === row.id}
                   trackingDraft={trackingDraft}
                   onTrackingDraftChange={setTrackingDraft}
                   onOpenTracking={() => {
-                    setTrackingForItemId(item.id);
-                    setTrackingDraft(item.tracking_number || order.tracking_number || '');
+                    setTrackingForItemId(row.id);
+                    setTrackingDraft(row.tracking_number || '');
                   }}
                   onCancelTracking={() => {
                     setTrackingForItemId(null);
                     setTrackingDraft('');
                   }}
                   onChangeStatus={onChangeStatus}
-                  onViewOrder={() => navigate(paths.orderDetail(order.order_number))}
+                  onCollectCod={onCollectCod}
+                  collecting={collectingItemId === row.id}
+                  onViewOrder={() => navigate(paths.orderDetail(row.order_number))}
                 />
               ))}
             </tbody>
@@ -307,8 +342,7 @@ const VendorOrdersPage = () => {
 
 // ── one item row ─────────────────────────────────────────────────────
 const ItemRow = ({
-  item,
-  order,
+  row,
   saving,
   trackingOpen,
   trackingDraft,
@@ -316,15 +350,25 @@ const ItemRow = ({
   onOpenTracking,
   onCancelTracking,
   onChangeStatus,
+  onCollectCod,
+  collecting,
   onViewOrder,
 }) => {
-  const currentIdx = VENDOR_STATUS_FLOW.indexOf(item.item_status);
+  const currentIdx = VENDOR_STATUS_FLOW.indexOf(row.item_status);
 
   // Disable any status that is at or below the current status (forward-only).
   const isOptionDisabled = (s) => {
     const idx = VENDOR_STATUS_FLOW.indexOf(s);
     return idx <= currentIdx;
   };
+
+  // Payment state (parent-order level).
+  const paymentMethodRaw = (row.payment_method || 'COD').toUpperCase();
+  const isCOD = paymentMethodRaw === 'COD';
+  const paymentStatus = row.payment_status || 'PENDING';
+  const isPaid = paymentStatus === 'PAID';
+  const isDelivered = row.item_status === ORDER_STATUSES.DELIVERED;
+  const canCollectCOD = isCOD && isDelivered && !isPaid;
 
   return (
     <tr className="align-top">
@@ -334,16 +378,16 @@ const ItemRow = ({
           onClick={onViewOrder}
           className="hover:text-accent-600 hover:underline"
         >
-          {order.order_number}
+          {row.order_number}
         </button>
       </td>
       <td className="px-4 py-3">
         <div className="flex items-start gap-3">
           <div className="h-12 w-12 flex-shrink-0 overflow-hidden rounded-md border border-border bg-surface-50">
-            {item.primary_image_url ? (
+            {row.primary_image_url ? (
               <img
-                src={item.primary_image_url}
-                alt={item.product_name_snapshot}
+                src={row.primary_image_url}
+                alt={row.product_name_snapshot}
                 className="h-full w-full object-cover"
               />
             ) : (
@@ -352,30 +396,30 @@ const ItemRow = ({
           </div>
           <div className="min-w-0">
             <p className="line-clamp-2 text-sm font-medium text-text-primary">
-              {item.product_name_snapshot}
+              {row.product_name_snapshot}
             </p>
-            {item.product_slug && (
-              <p className="mt-0.5 text-[11px] text-text-secondary">/{item.product_slug}</p>
+            {row.product_slug_snapshot && (
+              <p className="mt-0.5 text-[11px] text-text-secondary">/{row.product_slug_snapshot}</p>
             )}
           </div>
         </div>
       </td>
       <td className="px-4 py-3 text-sm text-text-secondary">
-        {(order.shipping_address?.full_name || 'Customer')}
+        {(row.customer_name || row.customer_first_name || 'Customer')}
       </td>
       <td className="px-4 py-3 text-right text-sm text-text-primary">
-        {item.quantity} × {formatPrice(item.unit_price)}
+        {row.quantity} × {formatPrice(row.unit_price)}
         <div className="text-[11px] font-medium text-text-secondary">
-          = {formatPrice(item.line_total)}
+          = {formatPrice(row.line_total)}
         </div>
       </td>
       <td className="px-4 py-3 text-xs text-text-secondary">
-        {formatDate(order.created_at)}
+        {formatDate(row.order_date)}
       </td>
       <td className="px-4 py-3">
         <div className="flex flex-col gap-2">
           <select
-            value={item.item_status}
+            value={row.item_status}
             disabled={saving}
             onChange={(e) => {
               const next = e.target.value;
@@ -383,7 +427,7 @@ const ItemRow = ({
                 onOpenTracking();
                 return;
               }
-              onChangeStatus(item.id, next);
+              onChangeStatus(row.id, next);
             }}
             className="rounded-md border border-border bg-surface px-2 py-1 text-xs font-medium text-text-primary shadow-sm focus:border-accent-500 focus:outline-none focus:ring-2 focus:ring-accent-500/30 disabled:opacity-60"
           >
@@ -406,7 +450,7 @@ const ItemRow = ({
               />
               <button
                 type="button"
-                onClick={() => onChangeStatus(item.id, ORDER_STATUSES.SHIPPED, trackingDraft)}
+                onClick={() => onChangeStatus(row.id, ORDER_STATUSES.SHIPPED, trackingDraft)}
                 disabled={saving || !trackingDraft.trim()}
                 className="rounded-md bg-accent-500 px-2 py-1 text-xs font-semibold text-white hover:bg-accent-600 disabled:opacity-60"
               >
@@ -423,14 +467,44 @@ const ItemRow = ({
             </div>
           )}
 
-          {!trackingOpen && order.tracking_number && (
+          {!trackingOpen && row.tracking_number && (
             <span className="inline-flex items-center gap-1 text-[11px] text-text-secondary">
               <Truck className="h-3 w-3" />
-              {order.tracking_number}
+              {row.tracking_number}
             </span>
           )}
 
-          <StatusBadge status={item.item_status} size="sm" />
+          <StatusBadge status={row.item_status} size="sm" />
+
+          {/* Payment summary + Collect COD action */}
+          <div className="mt-2 flex items-center gap-1.5 text-[11px]">
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-semibold uppercase tracking-wide ${
+                isPaid
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-amber-100 text-amber-700'
+              }`}
+              title={`Payment via ${vendorPaymentLabel(paymentMethodRaw)}${isPaid && row.paid_at ? ` on ${formatDate(row.paid_at)}` : ''}`}
+            >
+              {isPaid ? 'Paid' : isCOD ? 'To collect' : 'Pending'} · {vendorPaymentLabel(paymentMethodRaw)}
+            </span>
+          </div>
+
+          {canCollectCOD && (
+            <button
+              type="button"
+              onClick={() => onCollectCod(row)}
+              disabled={collecting || saving}
+              className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-emerald-500 bg-surface px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-60"
+            >
+              {collecting ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Banknote className="h-3 w-3" />
+              )}
+              {collecting ? 'Recording…' : 'Collect COD'}
+            </button>
+          )}
         </div>
       </td>
     </tr>

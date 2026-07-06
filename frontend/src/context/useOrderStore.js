@@ -16,6 +16,32 @@ import { create } from 'zustand';
 
 import { orderService } from '@services/orderService';
 
+/**
+ * Convert a DRF error payload (`{field: ["msg"]}` or `{detail: "msg"}` or
+ * a plain string) into a one-line, human-readable message. Returns an
+ * empty string when the payload doesn't look like an error body so the
+ * caller can fall back to err.message.
+ */
+function formatApiError(body) {
+  if (!body) return '';
+  if (typeof body === 'string') return body;
+  if (Array.isArray(body)) return body.filter(Boolean).join('; ');
+  if (typeof body === 'object') {
+    if (typeof body.detail === 'string') return body.detail;
+    const parts = [];
+    for (const [field, msgs] of Object.entries(body)) {
+      if (msgs == null) continue;
+      const list = Array.isArray(msgs) ? msgs : [msgs];
+      for (const m of list) {
+        if (!m) continue;
+        parts.push(field === 'non_field_errors' || field === '__all__' ? String(m) : `${field}: ${m}`);
+      }
+    }
+    return parts.join('; ');
+  }
+  return '';
+}
+
 const initial = {
   addresses: [],
   defaultAddressId: null,
@@ -31,6 +57,10 @@ const initial = {
 
   vendorOrders: [],
   vendorOrdersMeta: { count: 0, page: 1, pageSize: 20, hasNext: false },
+  // Last params handed to fetchVendorOrders — reused by updateItemStatus
+  // and collectCod so the list refresh respects the active tab/date
+  // filters instead of falling back to "all orders ever".
+  vendorOrdersParams: {},
   vendorCurrentOrder: null,
   vendorLoading: false,
   vendorError: null,
@@ -54,6 +84,7 @@ export const useOrderStore = create((set, get) => ({
     set({
       vendorOrders: [],
       vendorOrdersMeta: initial.vendorOrdersMeta,
+      vendorOrdersParams: initial.vendorOrdersParams,
       vendorCurrentOrder: null,
       vendorLoading: false,
       vendorError: null,
@@ -186,10 +217,17 @@ export const useOrderStore = create((set, get) => ({
     }
   },
 
-  placeOrder: async ({ address_id, notes = '' }) => {
+  placeOrder: async ({ address_id, notes = '', payment_method = 'COD' } = {}) => {
     set({ ordersError: null });
     try {
-      const data = await orderService.placeOrder({ address_id, notes });
+      // COD-only platform: forward the chosen method (currently always
+      // "COD") so the backend can stamp it on the Order row. The store
+      // doesn't care about the value -- validation lives in the API.
+      const data = await orderService.placeOrder({
+        address_id,
+        notes,
+        payment_method,
+      });
       const created = data?.order || data; // envelope may wrap under "order"
       const orderNumber = created?.order_number;
       set({
@@ -198,7 +236,12 @@ export const useOrderStore = create((set, get) => ({
       });
       return created;
     } catch (err) {
-      set({ ordersError: err.message || 'Failed to place order' });
+      // Axios places the JSON body DRF sent on err.response.data; for
+      // validation errors that's a {field: [msgs]} object which is far
+      // more helpful than err.message ("Request failed with status 400").
+      const detail = err?.response?.data;
+      const friendly = formatApiError(detail) || err.message || 'Failed to place order';
+      set({ ordersError: friendly });
       throw err;
     }
   },
@@ -224,6 +267,98 @@ export const useOrderStore = create((set, get) => ({
     }
   },
 
+  // COD orders don't have a gateway webhook, so the customer (or staff
+  // on their behalf) flips the flag manually from the order detail page
+  // once the courier hands over the cash. Server-side the action is
+  // restricted to COD orders whose parent is DELIVERED. Backend stamps
+  // paid_at and we mirror it into the in-memory currentOrder / list
+  // rows so the timeline reflects the change without a refetch.
+  markPaid: async (orderNumber) => {
+    try {
+      const data = await orderService.markPaid(orderNumber);
+      const updated = data?.order || data;
+      const paid = {
+        ...updated,
+        payment_status: 'PAID',
+        paid_at: updated?.paid_at || new Date().toISOString(),
+      };
+      set({
+        orders: get().orders.map((o) =>
+          o.order_number === orderNumber ? { ...o, ...paid } : o
+        ),
+        currentOrder:
+          get().currentOrder?.order_number === orderNumber
+            ? { ...get().currentOrder, ...paid }
+            : get().currentOrder,
+      });
+      return paid;
+    } catch (err) {
+      set({ ordersError: err.message || 'Failed to mark order as paid' });
+      throw err;
+    }
+  },
+
+  // Customer-side online-gateway payment (bKash / Nagad / Card). Drives
+  // payment_status -> PAID, stamps paid_at and persists the supplied
+  // trx_id. Mirrors into currentOrder + orders[].
+  payOnline: async (orderNumber, payload) => {
+    try {
+      const data = await orderService.payOnline(orderNumber, payload);
+      const updated = data?.order || data;
+      const paid = {
+        ...updated,
+        payment_status: 'PAID',
+        paid_at: updated?.paid_at || new Date().toISOString(),
+        payment_trx_id:
+          updated?.payment_trx_id || payload?.trx_id || '',
+      };
+      set({
+        orders: get().orders.map((o) =>
+          o.order_number === orderNumber ? { ...o, ...paid } : o
+        ),
+        currentOrder:
+          get().currentOrder?.order_number === orderNumber
+            ? { ...get().currentOrder, ...paid }
+            : get().currentOrder,
+      });
+      return paid;
+    } catch (err) {
+      const detail = err?.response?.data;
+      const friendly = formatApiError(detail) || err.message || 'Failed to record payment';
+      set({ ordersError: friendly });
+      throw err;
+    }
+  },
+
+  // Vendor-side COD collection. The vendor (or their courier operator)
+  // hits this when the buyer hands over the cash. Server-side flips
+  // the *parent* order's payment_status to PAID; we mirror that into
+  // vendorCurrentOrder and any matching vendorOrders row.
+  collectCod: async (itemId) => {
+    try {
+      const data = await orderService.collectCod(itemId);
+      const updated = data?.order || data;
+      const paid = {
+        ...updated,
+        payment_status: 'PAID',
+        paid_at: updated?.paid_at || new Date().toISOString(),
+      };
+      set({
+        vendorCurrentOrder:
+          get().vendorCurrentOrder?.order_number === paid?.order_number
+            ? { ...get().vendorCurrentOrder, ...paid }
+            : get().vendorCurrentOrder,
+      });
+      // Re-pull the list view so the COD row flips to PAID and any
+      // sibling items on the same order inherit the new payment status.
+      await get().fetchVendorOrders(get().vendorOrdersParams || {});
+      return paid;
+    } catch (err) {
+      set({ vendorError: err.message || 'Failed to collect COD' });
+      throw err;
+    }
+  },
+
   // ─────────────────────── vendor orders ───────────────
   fetchVendorOrders: async (params = {}) => {
     set({ vendorLoading: true, vendorError: null });
@@ -236,7 +371,11 @@ export const useOrderStore = create((set, get) => ({
         pageSize: data?.page_size ?? params.page_size ?? 20,
         hasNext: !!data?.next,
       };
-      set({ vendorOrders: list, vendorOrdersMeta: meta });
+      set({
+        vendorOrders: list,
+        vendorOrdersMeta: meta,
+        vendorOrdersParams: params,
+      });
       return list;
     } catch (err) {
       set({ vendorError: err.message || 'Failed to load vendor orders' });
@@ -276,6 +415,11 @@ export const useOrderStore = create((set, get) => ({
         );
         set({ vendorCurrentOrder: { ...cur, items } });
       }
+      // Mirror in the list view: the vendor orders page renders flat
+      // item rows from vendorOrders (not vendorCurrentOrder). Without
+      // this refetch the dropdown keeps showing the previous status
+      // even though the API call succeeded.
+      await get().fetchVendorOrders(get().vendorOrdersParams || {});
       return data;
     } catch (err) {
       set({ vendorError: err.message || 'Failed to update item status' });
