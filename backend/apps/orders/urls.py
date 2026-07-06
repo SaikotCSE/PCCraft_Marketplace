@@ -32,8 +32,11 @@ from apps.orders.views import (
     CustomerShipBackView,
     OrderCancelView,
     OrderDetailView,
+    OrderMarkPaidView,
     OrderListCreateView,
+    OrderPayView,
     ReturnInitiateView,
+    VendorCodCollectView,
     VendorOrderDetailView,
     VendorOrderItemStatusView,
     VendorOrderListView,
@@ -59,6 +62,21 @@ urlpatterns: list = [
         OrderCancelView.as_view(),
         name="order-cancel",
     ),
+    # Manual COD payment acknowledgement — flips payment_status to PAID
+    # and stamps paid_at. See OrderMarkPaidView. Restricted to COD orders
+    # whose parent is DELIVERED.
+    path(
+        "orders/<str:order_number>/mark-paid/",
+        OrderMarkPaidView.as_view(),
+        name="order-mark-paid",
+    ),
+    # Simulated online-gateway payment for bKash / Nagad / Card orders.
+    # Body: { trx_id, gateway_ref? }. See OrderPayView.
+    path(
+        "orders/<str:order_number>/pay/",
+        OrderPayView.as_view(),
+        name="order-pay",
+    ),
 
     # ---- vendor order endpoints ----
     path("vendor/orders/", VendorOrderListView.as_view(), name="vendor-order-list"),
@@ -71,6 +89,13 @@ urlpatterns: list = [
         "vendor/orders/items/<uuid:item_id>/status/",
         VendorOrderItemStatusView.as_view(),
         name="vendor-order-item-status",
+    ),
+    # Vendor-side COD collection acknowledgement — flips the parent
+    # order's payment_status to PAID once the courier collected cash.
+    path(
+        "vendor/orders/items/<uuid:item_id>/cod-collect/",
+        VendorCodCollectView.as_view(),
+        name="vendor-cod-collect",
     ),
 
     # ------------------------------------------------------------------

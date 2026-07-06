@@ -187,6 +187,9 @@ class OrderSerializer(serializers.ModelSerializer):
             "confirmed_at",
             "shipped_at",
             "delivered_at",
+            "paid_at",
+            "payment_trx_id",
+            "payment_gateway_ref",
             "created_at",
             "updated_at",
         )
@@ -206,7 +209,17 @@ class OrderSerializer(serializers.ModelSerializer):
 # POST /orders/ payload
 # ---------------------------------------------------------------------------
 class OrderCreateSerializer(serializers.Serializer):
-    """Validate the ``POST /api/v1/orders/`` body."""
+    """Validate the ``POST /api/v1/orders/`` body.
+
+    Phase 1 of the redesigned checkout/payment flow: the customer's
+    chosen ``payment_method`` is now honored end-to-end. The client may
+    send one of ``COD`` / ``BKASH`` / ``NAGAD`` / ``CARD`` (or omit the
+    field entirely to fall back to ``COD``). Unknown values are rejected
+    with a validation error so a stale client cannot silently downgrade
+    to a method the user did not pick.
+    """
+
+    _ALLOWED_METHODS = {choice.value for choice in PaymentMethod}
 
     address_id = serializers.PrimaryKeyRelatedField(
         queryset=ShippingAddress.objects.all(),
@@ -215,12 +228,30 @@ class OrderCreateSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="",
         max_length=500,
     )
+    payment_method = serializers.CharField(
+        required=False, allow_blank=True, default="COD", max_length=16,
+    )
 
     def validate_address_id(self, value: ShippingAddress):
         request = self.context.get("request")
         if request is None or value.user_id != request.user.pk:
             raise serializers.ValidationError("Address does not belong to you.")
         return value
+
+    def validate_payment_method(self, value: str) -> str:
+        """Return the customer-chosen method, defaulting to ``COD``.
+
+        Unlike the previous "silently coerce everything to COD" policy,
+        we now honor ``BKASH`` / ``NAGAD`` / ``CARD`` so the simulated
+        gateway flow on the order detail page is real end-to-end.
+        """
+        chosen = (value or "COD").strip().upper() or "COD"
+        if chosen not in self._ALLOWED_METHODS:
+            raise serializers.ValidationError(
+                "Unsupported payment method '%s'. Allowed: %s."
+                % (chosen, ", ".join(sorted(self._ALLOWED_METHODS)))
+            )
+        return chosen
 
 
 # ---------------------------------------------------------------------------

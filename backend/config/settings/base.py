@@ -277,6 +277,14 @@ CELERY_BEAT_SCHEDULE = {
         # Nightly 04:00 UTC, keep 90 days.
         "schedule": {"hour": 4, "minute": 0},
     },
+    # Phase A of the redesigned order/payment flow -- auto-cancel stale
+    # online orders stuck in PENDING_PAYMENT. Runs every minute so the
+    # buyer isn't surprised by a sudden "out of stock" if they come
+    # back hours later. COD orders are excluded by the task itself.
+    "auto-cancel-stale-pending-payments": {
+        "task": "apps.orders.tasks.auto_cancel_stale_pending_payments",
+        "schedule": 60.0,
+    },
 }
 
 # ─────────────────────────────────────────────────────────────────

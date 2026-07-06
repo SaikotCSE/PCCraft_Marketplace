@@ -246,6 +246,24 @@ class Order(TimeStampedModel):
     confirmed_at = models.DateTimeField(null=True, blank=True)
     shipped_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
+    # Stamped when the customer (or platform) flips payment_status → PAID.
+    # For COD this is what the courier hands the cash over; for online
+    # gateways the gateway webhook would set it. Null until then.
+    paid_at = models.DateTimeField(null=True, blank=True)
+    # Online-gateway fields -- populated when payment_method is one of the
+    # gateways (bKash / Nagad / Card). For COD these stay NULL.  bKash /
+    # Nagad simulated flow here stores the customer's transaction id; the
+    # gateway-side reference would arrive on webhook in production.
+    payment_trx_id = models.CharField(max_length=64, blank=True, default="")
+    payment_gateway_ref = models.CharField(max_length=128, blank=True, default="")
+    # Refund fields -- populated when an already-paid order is cancelled
+    # or a return completes with a money-back outcome. Both nullable so
+    # the migration is additive and no existing row needs a default.
+    # ``refunded_at`` is stamped when the gateway refund is finalised;
+    # ``refund_reference`` is the gateway-issued id we hand back to the
+    # customer (bKash/Nagad use the same format as payment_trx_id).
+    refunded_at = models.DateTimeField(null=True, blank=True)
+    refund_reference = models.CharField(max_length=64, blank=True, default="")
 
     class Meta:
         verbose_name = "Order"

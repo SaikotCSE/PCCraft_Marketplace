@@ -83,6 +83,33 @@ export const orderService = {
   cancelOrder: (orderNumber) =>
     api.post(`/orders/${orderNumber}/cancel/`).then(unwrap),
 
+  /**
+   * Manual acknowledgement of Cash-on-Delivery collection. Flips the
+   * order's payment_status to PAID and stamps paid_at. Online payment
+   * gateways would normally drive this via a webhook, but COD doesn't
+   * have one — the customer (or staff) clicks a button on the order
+   * detail page once the courier has handed over the cash.
+   *
+   * @param {string} orderNumber e.g. "PCM-20260705-00005"
+   * @returns {Promise<{order_number: string, payment_status: 'PAID',
+   *                    paid_at: string, ...fullOrder}>}
+   */
+  markPaid: (orderNumber) =>
+    api.post(`/orders/${orderNumber}/mark-paid/`).then(unwrap),
+
+  /**
+   * Customer-side online-gateway payment (bKash / Nagad / Card).
+   *
+   * Drives payment_status -> PAID and stamps paid_at along with the
+   * customer-provided transaction id. Server-side it's restricted to
+   * non-COD orders; COD orders should use markPaid() instead.
+   *
+   * @param {string} orderNumber
+   * @param {{trx_id: string, gateway_ref?: string}} payload
+   */
+  payOnline: (orderNumber, payload) =>
+    api.post(`/orders/${orderNumber}/pay/`, payload).then(unwrap),
+
   // ──────────────────── vendor orders ───────────────────────
   /**
    * @param {{status?: string, item_status?: string,
@@ -103,6 +130,18 @@ export const orderService = {
    */
   updateVendorItemStatus: (itemId, payload) =>
     api.patch(`/vendor/orders/items/${itemId}/status/`, payload).then(unwrap),
+
+  /**
+   * Vendor-side acknowledgement that a COD order has been collected
+   * from the buyer. Functionally equivalent to the customer's markPaid
+   * — both write the same PAID state — but drives from the vendor
+   * dashboard, since it's the courier who hands the cash over.
+   *
+   * @param {string} itemId OrderItem id (not order_number).
+   * @returns {Promise<fullOrderPayload>}
+   */
+  collectCod: (itemId) =>
+    api.post(`/vendor/orders/items/${itemId}/cod-collect/`).then(unwrap),
 };
 
 export default orderService;

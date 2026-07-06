@@ -275,6 +275,7 @@ class OrderCreateView(APIView):
                 user=request.user,
                 address_id=serializer.validated_data["address_id"].pk,
                 notes=serializer.validated_data.get("notes", ""),
+                payment_method=serializer.validated_data.get("payment_method", "COD"),
             )
         except ValidationError as exc:
             return _service_error(exc)
@@ -325,6 +326,95 @@ class OrderCancelView(APIView):
             order = OrderService.cancel_order(order.pk, request.user)
         except ValidationError as exc:
             return _service_error(exc)
+        order = (
+            Order.objects
+            .prefetch_related("items", "items__vendor", "items__product")
+            .get(pk=order.pk)
+        )
+        return api_response(
+            data=OrderSerializer(order).data,
+            status=drf_status.HTTP_200_OK,
+        )
+
+
+class OrderMarkPaidView(APIView):
+    """``POST /api/v1/orders/{order_number}/mark-paid/``.
+
+    Customer-side confirmation that the Cash-on-Delivery handover has
+    completed.  Restricted to **COD** orders whose parent is already in
+    ``DELIVERED`` -- the customer cannot self-attest payment before the
+    package has actually arrived.  Online-method orders should go
+    through :class:`OrderPayView` instead.
+
+    Returns the full order payload so the frontend can refresh its
+    timeline in one round-trip.
+    """
+
+    permission_classes = (IsAuthenticated, IsCustomer)
+
+    def post(self, request, order_number, *args, **kwargs):
+        try:
+            order = Order.objects.get(order_number=order_number)
+        except Order.DoesNotExist as exc:
+            raise NotFound("Order not found.") from exc
+        # Ownership is enforced inside OrderService.mark_paid so staff
+        # can also flip the flag on behalf of a buyer.
+        try:
+            order = OrderService.mark_paid(order.pk, request.user)
+        except ValidationError as exc:
+            return _service_error(exc)
+        order = (
+            Order.objects
+            .prefetch_related("items", "items__vendor", "items__product")
+            .get(pk=order.pk)
+        )
+        return api_response(
+            data=OrderSerializer(order).data,
+            status=drf_status.HTTP_200_OK,
+        )
+
+
+class OrderPayView(APIView):
+    """``POST /api/v1/orders/{order_number}/pay/``.
+
+    Simulated online-gateway payment.  Body:
+
+    ::
+
+        { "trx_id": "<customer-provided transaction id>",
+          "gateway_ref": "<optional, mostly for tests>" }
+
+    Restricted to non-COD orders; COD flows through ``mark-paid`` /
+    the vendor collect-cod action.
+    """
+
+    permission_classes = (IsAuthenticated, IsCustomer)
+
+    def post(self, request, order_number, *args, **kwargs):
+        try:
+            order = Order.objects.get(order_number=order_number)
+        except Order.DoesNotExist as exc:
+            raise NotFound("Order not found.") from exc
+
+        trx_id = (request.data.get("trx_id") or "").strip()
+        if not trx_id:
+            return _bad_request(
+                "validation_error",
+                "Transaction id is required to record an online payment.",
+                {"trx_id": ["This field is required."]},
+            )
+        gateway_ref = (request.data.get("gateway_ref") or "").strip()
+
+        try:
+            order = OrderService.pay_online(
+                order.pk,
+                request.user,
+                trx_id=trx_id,
+                gateway_ref=gateway_ref,
+            )
+        except ValidationError as exc:
+            return _service_error(exc)
+
         order = (
             Order.objects
             .prefetch_related("items", "items__vendor", "items__product")
@@ -405,6 +495,13 @@ class VendorOrderListView(APIView):
                 ),
                 "order_date": order.created_at.isoformat() if order.created_at else None,
                 "tracking_number": order.tracking_number,
+                # Payment info — used by the vendor to know whether this
+                # order is COD (so they can collect cash on delivery) and
+                # whether the parent payment_status has already been
+                # reconciled.
+                "payment_method": order.payment_method,
+                "payment_status": order.payment_status,
+                "paid_at": order.paid_at.isoformat() if order.paid_at else None,
             })
 
         if page is not None:
@@ -494,6 +591,56 @@ class VendorOrderItemStatusView(APIView):
 
         return api_response(
             data=OrderItemSerializer(item).data,
+            status=drf_status.HTTP_200_OK,
+        )
+
+
+class VendorCodCollectView(APIView):
+    """``POST /api/v1/vendor/orders/items/{id}/cod-collect/``.
+
+    Vendor (or dispatching courier operator) records that cash changed
+    hands on a COD order once the package is ``DELIVERED``.  Either
+    party -- the buyer via :class:`OrderMarkPaidView` or the vendor via
+    this endpoint -- can drive the parent ``Order`` to ``PAID``; the
+    operation is idempotent on the server.
+
+    The path uses ``{item_id}`` rather than the order id because that's
+    the entity the vendor already manipulates via
+    :class:`VendorOrderItemStatusView`; the service then walks up to
+    the parent order for the payment flip.
+    """
+
+    permission_classes = (IsAuthenticated, IsApprovedVendor)
+
+    def post(self, request, item_id, *args, **kwargs):
+        from apps.orders.models import OrderItem
+
+        vendor_profile = getattr(request.user, "vendor_profile", None)
+        if vendor_profile is None:
+            return api_response(
+                status=drf_status.HTTP_403_FORBIDDEN,
+                error={"code": "permission_denied", "message": "Vendor profile missing."},
+            )
+
+        try:
+            item = OrderItem.objects.select_related("order").get(pk=item_id)
+        except OrderItem.DoesNotExist as exc:
+            raise NotFound("Order item not found.") from exc
+
+        try:
+            order = OrderService.mark_cod_collected_by_vendor(
+                item.order_id, vendor_profile,
+            )
+        except ValidationError as exc:
+            return _service_error(exc)
+
+        order = (
+            Order.objects
+            .prefetch_related("items", "items__vendor", "items__product")
+            .get(pk=order.pk)
+        )
+        return api_response(
+            data=OrderSerializer(order).data,
             status=drf_status.HTTP_200_OK,
         )
 
