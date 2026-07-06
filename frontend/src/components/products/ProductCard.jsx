@@ -7,12 +7,14 @@
 //   - Rating row above the price (★ + count, Newegg-style).
 //   - "Save ৳X" savings line below the price.
 //   - Reserved slot (PCBuilderChip) at the bottom — Tier 3 will populate it.
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ShoppingCart, Heart, Star, Zap, Loader2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import PriceDisplay from './PriceDisplay';
 import StockBadge from './StockBadge';
 import { useWishlistStore } from '@context/useWishlistStore';
+import { useCartStore } from '@context/useCartStore';
 import { useBuyNow } from '@hooks/useBuyNow';
 
 const PLACEHOLDER_IMG =
@@ -26,6 +28,14 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
     product?.id ? s.has(product.id) : false,
   );
   const toggleWishlist = useWishlistStore((s) => s.toggle);
+
+  // Default add-to-cart handler — falls back to the global cart store so the
+  // button works on every listing surface (Home, Shop, Category, Search,
+  // cross-sell, etc.) without each parent having to wire `onAddToCart`.
+  // A caller-supplied prop still wins so screens like the cart page can
+  // override behaviour (e.g. open the mini-cart drawer).
+  const cartAddItem = useCartStore((s) => s.addItem);
+  const [adding, setAdding] = useState(false);
 
   // Reuses the same one-click buy-now flow as the PDP — see
   // `frontend/src/hooks/useBuyNow.js`. Cards default to qty=1.
@@ -50,6 +60,32 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
     avg_rating = 0,
     review_count = 0,
   } = product;
+
+  const outOfStock =
+    stock_status === 'OUT_OF_STOCK' || Number(stock_quantity) <= 0;
+
+  const handleAddToCart = async (e) => {
+    e?.preventDefault?.();
+    e?.stopPropagation?.();
+    if (adding) return;
+    if (onAddToCart) {
+      onAddToCart(product);
+      return;
+    }
+    if (!product?.id || outOfStock) return;
+    setAdding(true);
+    try {
+      await cartAddItem({ product_id: product.id, quantity: 1 });
+      toast.success(`${product.name} added to cart`);
+    } catch (err) {
+      toast.error(
+        err?.response?.data?.error?.message ||
+          'Could not add to cart. Please try again.',
+      );
+    } finally {
+      setAdding(false);
+    }
+  };
 
   // ProductListSerializer/ProductInlineSerializer return `primary_image` as
   // a plain absolute URL string. Other call sites (cart, wishlist, orders)
@@ -163,20 +199,21 @@ const ProductCard = ({ product, onAddToCart, onToggleWishlist, pcBuilderSlot = n
         <div className="mt-auto flex items-center gap-2 pt-2">
           <button
             type="button"
-            onClick={(e) => {
-              e.preventDefault();
-              onAddToCart?.(product);
-            }}
-            disabled={stock_status === 'OUT_OF_STOCK' || stock_quantity <= 0}
+            onClick={handleAddToCart}
+            disabled={adding || outOfStock}
             className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-accent-500 px-3 py-2 text-sm font-semibold text-white transition-colors hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <ShoppingCart className="h-4 w-4" />
-            Add to cart
+            {adding ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <ShoppingCart className="h-4 w-4" />
+            )}
+            {adding ? 'Adding…' : 'Add to cart'}
           </button>
           {/* Buy-now shortcut: lands on the same one-click order flow the
               PDP exposes. Hidden when out of stock so the disabled Add to
               cart is the only CTA. */}
-          {(stock_status !== 'OUT_OF_STOCK' && stock_quantity > 0) && (
+          {!outOfStock && (
             <button
               type="button"
               onClick={(e) => {
