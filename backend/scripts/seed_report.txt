@@ -1,0 +1,19 @@
+categories.count = 18
+brands.count     = 60
+products.count   = 150
+
+categories (first 5):
+  - Accessories (slug=accessories, parent=None)
+  - CPU (slug=cpu, parent=None)
+  - CPU Cooler (slug=cpu-cooler, parent=None)
+  - GPU (slug=gpu, parent=None)
+  - HDD (slug=hdd, parent=None)
+
+brands (first 5):
+  - Acer (slug=acer, featured=False)
+  - ADATA (slug=adata, featured=False)
+  - AMD (slug=amd, featured=True)
+  - Antec (slug=antec, featured=False)
+  - AOC (slug=aoc, featured=False)
+
+CPU category spec_template keys:
