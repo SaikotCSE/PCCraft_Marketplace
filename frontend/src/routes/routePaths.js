@@ -18,12 +18,13 @@ export const ROUTE_PATHS = Object.freeze({
   REGISTER_VENDOR: '/register/vendor',
   VENDOR_PENDING: '/vendor/pending',
   FORGOT_PASSWORD: '/forgot-password',
-  RESET_PASSWORD: '/reset-password/:uid/:token',
+  RESET_PASSWORD: '/reset-password',
   PRODUCTS: '/products',
   PRODUCT_DETAIL: '/products/:slug',
   CATEGORIES: '/categories',
   BRANDS: '/brands',
   SEARCH: '/search',
+  COMPARE: '/compare',
   PC_BUILDER: '/pc-builder',
   MY_BUILDS: '/builds',
   SHARED_BUILD: '/builds/share/:token',
@@ -36,6 +37,7 @@ export const ROUTE_PATHS = Object.freeze({
   CHECKOUT: '/checkout',
   ORDERS: '/orders',
   ORDER_DETAIL: '/orders/:orderNumber',
+  ORDER_INVOICE: '/orders/:orderNumber/invoice',
   RETURNS: '/returns',
   RETURN_DETAIL: '/returns/:returnId',
   PROFILE: '/profile',
@@ -68,6 +70,11 @@ export const ROUTE_PATHS = Object.freeze({
   ADMIN_CATEGORY_NEW: '/admin/categories/new',
   ADMIN_CATEGORY_EDIT: '/admin/categories/:slug/edit',
 
+  // ----- information pages -----
+  TERMS: '/legal/terms',
+  PRIVACY: '/legal/privacy',
+  HELP: '/help',
+
   // ----- fallbacks -----
   NOT_FOUND: '*',
   NOT_FOUND_LITERAL: '/not-found',
@@ -86,7 +93,7 @@ export const paths = {
   register: () => ROUTE_PATHS.REGISTER,
   registerVendor: () => ROUTE_PATHS.REGISTER_VENDOR,
   forgotPassword: () => ROUTE_PATHS.FORGOT_PASSWORD,
-  resetPassword: (uid, token) => buildPath(ROUTE_PATHS.RESET_PASSWORD, { uid, token }),
+  resetPassword: () => ROUTE_PATHS.RESET_PASSWORD,
 
   products: () => ROUTE_PATHS.PRODUCTS,
   productDetail: (slug) => buildPath(ROUTE_PATHS.PRODUCT_DETAIL, { slug }),
@@ -96,6 +103,9 @@ export const paths = {
   brands: () => ROUTE_PATHS.BRANDS,
 
   search: () => ROUTE_PATHS.SEARCH,
+  /** Side by side; without slugs, what was picked in this browser. */
+  compare: (slugs = []) =>
+    slugs.length > 0 ? `${ROUTE_PATHS.COMPARE}?ids=${slugs.join(',')}` : ROUTE_PATHS.COMPARE,
   pcBuilder: () => ROUTE_PATHS.PC_BUILDER,
   myBuilds: () => ROUTE_PATHS.MY_BUILDS,
   sharedBuild: (token) => buildPath(ROUTE_PATHS.SHARED_BUILD, { token }),
@@ -105,6 +115,7 @@ export const paths = {
   checkout: () => ROUTE_PATHS.CHECKOUT,
   orders: () => ROUTE_PATHS.ORDERS,
   orderDetail: (orderNumber) => buildPath(ROUTE_PATHS.ORDER_DETAIL, { orderNumber }),
+  orderInvoice: (orderNumber) => buildPath(ROUTE_PATHS.ORDER_INVOICE, { orderNumber }),
   returns: () => ROUTE_PATHS.RETURNS,
   returnDetail: (returnId) => buildPath(ROUTE_PATHS.RETURN_DETAIL, { returnId }),
   profile: () => ROUTE_PATHS.PROFILE,
@@ -134,7 +145,32 @@ export const paths = {
   adminCategoryNew: () => ROUTE_PATHS.ADMIN_CATEGORY_NEW,
   adminCategoryEdit: (slug) => buildPath(ROUTE_PATHS.ADMIN_CATEGORY_EDIT, { slug }),
 
+  terms: () => ROUTE_PATHS.TERMS,
+  privacy: () => ROUTE_PATHS.PRIVACY,
+  help: () => ROUTE_PATHS.HELP,
+
   notFound: () => ROUTE_PATHS.NOT_FOUND_LITERAL,
+};
+
+/** Where somebody with this role starts after signing in. */
+export const homeForRole = (role) =>
+  ({
+    vendor: ROUTE_PATHS.VENDOR_DASHBOARD,
+    admin: ROUTE_PATHS.ADMIN_DASHBOARD,
+  })[role] || ROUTE_PATHS.HOME;
+
+/**
+ * The page a `?next=` parameter asks for, or null. Only paths on this site:
+ * anything else would let a link to our login page lead somewhere foreign.
+ */
+export const safeNextPath = (search) => {
+  const next = new URLSearchParams(search).get('next');
+  const base = window.location.origin;
+  if (!next?.startsWith('/') || !URL.canParse(next, base)) return null;
+  // Let the browser's own parser decide: it drops tabs and reads a backslash as "/".
+  const { origin, pathname, search: query, hash } = new URL(next, base);
+  const ours = origin === base && !pathname.startsWith('//');
+  return ours ? pathname + query + hash : null;
 };
 
 // Nested `ROUTES` is the convenient short-hand used by pages:
@@ -182,8 +218,8 @@ export const ROUTES = Object.freeze({
     CATEGORY_EDIT: ROUTE_PATHS.ADMIN_CATEGORY_EDIT,
   }),
   LEGAL: Object.freeze({
-    TERMS: '/legal/terms',
-    PRIVACY: '/legal/privacy',
+    TERMS: ROUTE_PATHS.TERMS,
+    PRIVACY: ROUTE_PATHS.PRIVACY,
   }),
 });
 

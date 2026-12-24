@@ -1,85 +1,109 @@
-// CategoriesPage — full category tree. Spec §2.7.
+// CategoriesPage — every category, with its subcategories.
 import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronRight, FolderTree } from 'lucide-react';
-import { usePageTitle } from '@/hooks/usePageTitle';
-import { categoryService } from '@/services/categoryService';
-import Skeleton from '@/components/common/Skeleton';
-import EmptyState from '@/components/common/EmptyState';
+import { ArrowRight } from 'lucide-react';
 
-const CategoryNode = ({ node, depth = 0 }) => {
-  if (!node) return null;
-  const children = node.children || [];
-  return (
-    <li>
-      <Link
-        to={`/products?category=${node.slug}`}
-        className="flex items-center justify-between rounded-lg px-3 py-2 transition-colors hover:bg-bg-muted"
-        style={{ paddingLeft: 12 + depth * 20 }}
-      >
-        <span className="flex items-center gap-2 text-sm text-text-primary">
-          {children.length > 0 ? (
-            <ChevronRight className="h-4 w-4 text-text-secondary" />
-          ) : (
-            <span className="inline-block h-4 w-4" />
-          )}
-          {node.name}
+import EmptyState from '@components/common/EmptyState';
+import PageMeta from '@components/common/PageMeta';
+import ErrorState from '@components/common/ErrorState';
+import Skeleton from '@components/common/Skeleton';
+import { paths } from '@routes/routePaths';
+import { categoryService } from '@services/categoryService';
+import { categoryLook } from '@utils/categoryLooks';
+import { cn } from '@utils/cn';
+
+const GRID = 'grid gap-4 sm:grid-cols-2 lg:grid-cols-3';
+const linkTo = (category) => `${paths.products()}?category=${category.slug}`;
+
+const CategoryCard = ({ category }) => (
+  <li className="flex flex-col rounded-xl border border-border bg-surface p-4 transition hover:border-accent-300 hover:shadow-md sm:p-5">
+    <Link to={linkTo(category)} className="group flex flex-1 items-center gap-4">
+      <CategoryIcon slug={category.slug} />
+      <span className="min-w-0 flex-1">
+        <span className="block font-heading text-lg font-semibold text-text-primary group-hover:text-accent-600">
+          {category.name}
         </span>
-        <span className="text-xs text-text-secondary">{node.product_count ?? ''}</span>
-      </Link>
-      {children.length > 0 && (
-        <ul>
-          {children.map((c) => (
-            <CategoryNode key={c.slug} node={c} depth={depth + 1} />
-          ))}
-        </ul>
+        <span className="line-clamp-2 block text-sm text-text-secondary">
+          {category.description}
+        </span>
+        <span className="mt-1 block text-xs font-medium text-text-secondary">
+          {category.product_count} product{category.product_count === 1 ? '' : 's'}
+        </span>
+      </span>
+      <ArrowRight
+        className="h-5 w-5 shrink-0 text-text-secondary transition-transform group-hover:translate-x-0.5 group-hover:text-accent-600"
+        aria-hidden="true"
+      />
+    </Link>
+    {category.children?.length > 0 && (
+      <ul className="mt-3 flex flex-wrap gap-2 border-t border-border pt-3">
+        {category.children.map((child) => (
+          <li key={child.slug}>
+            <Link
+              to={linkTo(child)}
+              className="inline-flex rounded-full border border-border px-3 py-1 text-xs font-medium text-text-secondary hover:border-accent-400 hover:text-accent-600"
+            >
+              {child.name}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    )}
+  </li>
+);
+
+const CategoryIcon = ({ slug }) => {
+  const { icon: Icon, text, tile } = categoryLook(slug);
+  return (
+    <span
+      className={cn(
+        'grid h-16 w-16 shrink-0 place-items-center rounded-xl bg-gradient-to-br',
+        tile,
+        text,
       )}
-    </li>
+    >
+      <Icon className="h-8 w-8" strokeWidth={1.5} aria-hidden="true" />
+    </span>
   );
 };
 
 const CategoriesPage = () => {
-  usePageTitle('Categories · PCCraft');
-
-  const { data, isLoading, isError } = useQuery({
+  const { data: categories, isPending, isError, refetch } = useQuery({
     queryKey: ['categories-tree'],
     queryFn: () => categoryService.tree(),
   });
 
-  const tree = Array.isArray(data) ? data : data?.results ?? [];
-
   return (
-    <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
-      <header className="mb-6 flex items-center gap-2">
-        <FolderTree className="h-6 w-6 text-accent-500" />
-        <div>
-          <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">Categories</h1>
-          <p className="mt-1 text-sm text-text-secondary">
-            Browse products by their hierarchical taxonomy.
-          </p>
-        </div>
+    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+      <PageMeta
+        title="All categories"
+        description="Processors, motherboards, graphics cards, laptops, monitors and more: every category of PCCraft Marketplace."
+        path={paths.categories()}
+      />
+      <header className="mb-6">
+        <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">Categories</h1>
+        <p className="mt-1 text-sm text-text-secondary">
+          From processors to headsets: pick a category to see its products.
+        </p>
       </header>
 
-      <div className="rounded-xl border border-border bg-surface p-4">
-        {isLoading ? (
-          <ul className="flex flex-col gap-2">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-9 w-full" />
-            ))}
-          </ul>
-        ) : isError || tree.length === 0 ? (
-          <EmptyState
-            title="No categories yet"
-            description="Categories will appear here once an admin creates them."
-          />
-        ) : (
-          <ul className="flex flex-col gap-1">
-            {tree.map((node) => (
-              <CategoryNode key={node.slug} node={node} />
-            ))}
-          </ul>
-        )}
-      </div>
+      {isPending ? (
+        <div className={GRID}>
+          {Array.from({ length: 6 }).map((_, i) => (
+            <Skeleton key={i} className="h-32 w-full" rounded="rounded-xl" />
+          ))}
+        </div>
+      ) : isError ? (
+        <ErrorState title="Could not load the categories" onRetry={refetch} />
+      ) : categories.length === 0 ? (
+        <EmptyState title="No categories yet" />
+      ) : (
+        <ul className={GRID}>
+          {categories.map((category) => (
+            <CategoryCard key={category.slug} category={category} />
+          ))}
+        </ul>
+      )}
     </div>
   );
 };

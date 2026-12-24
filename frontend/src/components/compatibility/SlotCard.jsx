@@ -14,20 +14,16 @@
 // or swap the current one (filled). The `×` button is the only way to
 // clear a slot from this card — the page-level CTA is `clearAll`.
 
-import { X, Plus, AlertCircle } from 'lucide-react';
+import { AlertCircle, Plus, X } from 'lucide-react';
 
+import { categoryLook } from '@utils/categoryLooks';
 import { cn } from '@utils/cn';
 import { formatPrice } from '@utils/formatters';
 
-// Lucide icon name → component map. Kept module-local so this file is
-// the single source of truth for the slot icons (slot defs in
-// pcSlots.js only carry the icon name string).
-import * as Icons from 'lucide-react';
-
-const Icon = ({ name, className }) => {
-  const Component = Icons[name];
-  if (!Component) return null;
-  return <Component className={className} aria-hidden="true" />;
+/** The same icon that stands for the slot's category in the shop. */
+const SlotIcon = ({ slot, className }) => {
+  const { icon: Icon } = categoryLook(slot.categorySlug);
+  return <Icon className={className} aria-hidden="true" />;
 };
 
 // Per-category accent palette — gives each slot a recognisable color
@@ -37,8 +33,8 @@ const SLOT_ACCENT = {
   MOBO:    { tint: 'from-violet-500/15 to-violet-500/0',     text: 'text-violet-600',    chip: 'bg-violet-500/12 text-violet-700',     border: 'border-violet-500/40', glow: 'shadow-violet-500/20', dot: 'bg-violet-500' },
   RAM_1:   { tint: 'from-sky-500/15 to-sky-500/0',           text: 'text-sky-600',       chip: 'bg-sky-500/12 text-sky-700',           border: 'border-sky-500/40',    glow: 'shadow-sky-500/20',    dot: 'bg-sky-500' },
   RAM_2:   { tint: 'from-sky-500/15 to-sky-500/0',           text: 'text-sky-600',       chip: 'bg-sky-500/12 text-sky-700',           border: 'border-sky-500/40',    glow: 'shadow-sky-500/20',    dot: 'bg-sky-500' },
-  GPU:     { tint: 'from-emerald-500/15 to-emerald-500/0',   text: 'text-emerald-600',   chip: 'bg-emerald-500/12 text-emerald-700',   border: 'border-emerald-500/40',glow: 'shadow-emerald-500/20',dot: 'bg-emerald-500' },
-  PSU:     { tint: 'from-amber-500/15 to-amber-500/0',       text: 'text-amber-600',     chip: 'bg-amber-500/12 text-amber-700',       border: 'border-amber-500/40',  glow: 'shadow-amber-500/20',  dot: 'bg-amber-500' },
+  GPU:     { tint: 'from-emerald-500/15 to-emerald-500/0',   text: 'text-emerald-700',   chip: 'bg-emerald-500/12 text-emerald-700',   border: 'border-emerald-500/40',glow: 'shadow-emerald-500/20',dot: 'bg-emerald-500' },
+  PSU:     { tint: 'from-amber-500/15 to-amber-500/0',       text: 'text-amber-700',     chip: 'bg-amber-500/12 text-amber-700',       border: 'border-amber-500/40',  glow: 'shadow-amber-500/20',  dot: 'bg-amber-500' },
   CASE:    { tint: 'from-slate-500/15 to-slate-500/0',       text: 'text-slate-600',     chip: 'bg-slate-500/12 text-slate-700',       border: 'border-slate-500/40',  glow: 'shadow-slate-500/20',  dot: 'bg-slate-500' },
   COOLER:  { tint: 'from-cyan-500/15 to-cyan-500/0',         text: 'text-cyan-600',      chip: 'bg-cyan-500/12 text-cyan-700',         border: 'border-cyan-500/40',   glow: 'shadow-cyan-500/20',   dot: 'bg-cyan-500' },
   SSD_1:   { tint: 'from-fuchsia-500/15 to-fuchsia-500/0',   text: 'text-fuchsia-600',   chip: 'bg-fuchsia-500/12 text-fuchsia-700',   border: 'border-fuchsia-500/40',glow: 'shadow-fuchsia-500/20',dot: 'bg-fuchsia-500' },
@@ -71,25 +67,28 @@ const SlotCard = ({
   style,
 }) => {
   const isFilled = Boolean(product?.id);
-  const price = product?.effective_price ?? product?.price ?? null;
+  const price = product?.effective_price ?? null;
   const accent = SLOT_ACCENT[slot.key] || SLOT_ACCENT.CPU;
 
-  const handleClick = () => {
-    if (readOnly) return;
-    onSelect?.(slot);
-  };
-
-  const handleClear = (e) => {
-    e.stopPropagation();
-    if (readOnly) return;
-    onClear?.(slot);
-  };
+  if (!isFilled && readOnly) {
+    return (
+      <div
+        className={cn(
+          'flex w-full items-center gap-3 rounded-2xl border border-dashed border-surface-300 bg-surface-50 p-4 text-sm text-text-secondary',
+          className,
+        )}
+      >
+        <SlotIcon slot={slot} className="h-6 w-6" />
+        {slot.label}: not chosen
+      </div>
+    );
+  }
 
   if (!isFilled) {
     return (
       <button
         type="button"
-        onClick={handleClick}
+        onClick={() => onSelect?.(slot)}
         style={style}
         className={cn(
           'pccraft-slot group relative flex w-full items-center gap-3 overflow-hidden rounded-2xl border-2 border-dashed bg-surface-50 p-4 text-left transition-all duration-200',
@@ -115,7 +114,7 @@ const SlotCard = ({
             accent.tint,
           )}
         >
-          <Icon name={slot.icon} className={cn('h-6 w-6', accent.text)} />
+          <SlotIcon slot={slot} className={cn('h-6 w-6', accent.text)} />
         </div>
 
         <div className="relative min-w-0 flex-1">
@@ -125,7 +124,7 @@ const SlotCard = ({
             </span>
             {slot.required && (
               <span
-                className="inline-flex items-center gap-0.5 rounded-full bg-danger/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-danger"
+                className="inline-flex items-center gap-0.5 rounded-full bg-danger/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-danger-700"
                 aria-label="required"
                 title="Required slot"
               >
@@ -150,64 +149,31 @@ const SlotCard = ({
   }
 
   // ----- filled -----
-  const thumbnail =
-    product?.thumbnail_url ||
-    product?.primary_image ||
-    product?.image ||
-    product?.images?.[0]?.image ||
-    null;
+  const thumbnail = product.primary_image;
+  const brandName = product.brand?.name;
 
-  const brandName = product?.brand?.name || product?.brand_name;
-
-  return (
-    <div
-      role={readOnly ? undefined : 'button'}
-      tabIndex={readOnly ? -1 : 0}
-      onClick={handleClick}
-      onKeyDown={(e) => {
-        if (readOnly) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          handleClick();
-        }
-      }}
-      style={style}
-      className={cn(
-        'pccraft-slot group relative flex w-full cursor-pointer items-center gap-3 overflow-hidden rounded-2xl border bg-surface-50 p-3.5 text-left shadow-sm transition-all duration-200',
-        'hover:-translate-y-0.5 hover:shadow-md',
-        accent.border,
-        readOnly && 'cursor-default',
-        className,
-      )}
-    >
-      {/* Left edge accent stripe */}
-      <div
-        className={cn(
-          'absolute left-0 top-0 h-full w-1 bg-gradient-to-b',
-          accent.tint,
-        )}
-        aria-hidden="true"
-      />
-
+  const content = (
+    <>
       {thumbnail ? (
         <img
           src={thumbnail}
           alt=""
-          className="relative h-16 w-16 shrink-0 rounded-xl object-cover ring-1 ring-surface-300"
+          className="h-16 w-16 shrink-0 rounded-xl object-cover ring-1 ring-surface-300"
           loading="lazy"
         />
       ) : (
-        <div
+        <span
           className={cn(
-            'relative flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br',
+            'flex h-16 w-16 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br',
             accent.tint,
           )}
         >
-          <Icon name={slot.icon} className={cn('h-7 w-7', accent.text)} />
-        </div>
+          <SlotIcon slot={slot} className={cn('h-7 w-7', accent.text)} />
+        </span>
       )}
-      <div className="relative min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1.5">
+          {!readOnly && <span className="sr-only">Change</span>}
           <span
             className={cn(
               'inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider',
@@ -222,12 +188,12 @@ const SlotCard = ({
               Required
             </span>
           )}
-        </div>
-        <div className="mt-1 line-clamp-1 font-heading text-sm font-semibold text-text-primary">
-          {product?.name || 'Unnamed product'}
-        </div>
-        <div className="mt-1 flex items-center gap-2">
-          {price !== null && price !== undefined && (
+        </span>
+        <span className="mt-1 line-clamp-1 font-heading text-sm font-semibold text-text-primary">
+          {product.name || 'Unnamed product'}
+        </span>
+        <span className="mt-1 flex items-center gap-2">
+          {price !== null && (
             <span className="font-heading text-sm font-bold text-accent-600">
               {formatPrice(price)}
             </span>
@@ -237,17 +203,54 @@ const SlotCard = ({
               • {brandName}
             </span>
           )}
-        </div>
-      </div>
-      {!readOnly && (
-        <button
-          type="button"
-          onClick={handleClear}
-          aria-label={`Remove ${slot.label}`}
-          className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-surface-200/80 text-text-secondary opacity-0 transition group-hover:opacity-100 hover:bg-danger hover:text-white focus:opacity-100"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        </span>
+      </span>
+    </>
+  );
+  const row = 'flex w-full items-center gap-3 p-3.5 text-left';
+
+  return (
+    <div
+      style={style}
+      className={cn(
+        'pccraft-slot group relative overflow-hidden rounded-2xl border bg-surface-50 shadow-sm transition-all duration-200',
+        !readOnly && 'hover:-translate-y-0.5 hover:shadow-md',
+        accent.border,
+        className,
+      )}
+    >
+      {/* Left edge accent stripe */}
+      <div
+        className={cn(
+          'absolute left-0 top-0 h-full w-1 bg-gradient-to-b',
+          accent.tint,
+        )}
+        aria-hidden="true"
+      />
+
+      {readOnly ? (
+        <div className={row}>{content}</div>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => onSelect?.(slot)}
+            className={cn(
+              row,
+              'rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-500',
+            )}
+          >
+            {content}
+          </button>
+          <button
+            type="button"
+            onClick={() => onClear?.(slot)}
+            aria-label={`Remove ${slot.label}`}
+            className="absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-full bg-surface-200/80 text-text-secondary opacity-0 transition group-hover:opacity-100 hover:bg-danger-700 hover:text-white focus:opacity-100 pointer-coarse:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </>
       )}
     </div>
   );

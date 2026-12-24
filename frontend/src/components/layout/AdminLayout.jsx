@@ -83,7 +83,7 @@ const SidebarLink = ({ to, label, icon: Icon }) => (
 );
 
 const AdminShell = () => (
-  <div className="mx-auto flex w-full max-w-screen-2xl gap-6 px-4 py-6 sm:px-6 lg:px-8">
+  <div className="mx-auto flex w-full max-w-screen-2xl flex-col gap-6 md:flex-row px-4 py-6 sm:px-6 lg:px-8">
     {/* Sidebar */}
     <aside className="sticky top-20 hidden h-[calc(100vh-6rem)] w-60 shrink-0 overflow-y-auto rounded-xl border border-surface-200 bg-surface-50 p-4 shadow-sm md:block">
       <div className="mb-4 px-1">
@@ -94,7 +94,7 @@ const AdminShell = () => (
           Operations
         </h2>
       </div>
-      <nav className="space-y-5">
+      <nav aria-label="Admin" className="space-y-5">
         {NAV_GROUPS.map((group) => (
           <div key={group.title}>
             <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-widest text-text-secondary">
@@ -111,7 +111,7 @@ const AdminShell = () => (
     </aside>
 
     {/* Mobile horizontal nav — visible only on small screens */}
-    <div className="mb-4 flex w-full gap-1.5 overflow-x-auto rounded-xl border border-surface-200 bg-surface-50 p-2 md:hidden">
+    <div className="flex w-full gap-1.5 overflow-x-auto rounded-xl border border-surface-200 bg-surface-50 p-2 md:hidden">
       {NAV_GROUPS.flatMap((g) => g.items).map((item) => (
         <NavLink
           key={item.to}

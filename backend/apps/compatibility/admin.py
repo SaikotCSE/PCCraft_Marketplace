@@ -23,15 +23,21 @@ class PCBuildItemInline(admin.TabularInline):
 
     model = PCBuildItem
     extra = 0
-    raw_id_fields = ("product",)
     autocomplete_fields = ("product",)
 
 
 # ====================================================================
 # Model admins
 # ====================================================================
+class _EveryRowAdmin(admin.ModelAdmin):
+    """Also list rows that are switched off, so they can be switched on again."""
+
+    def get_queryset(self, request):
+        return self.model.all_objects.all()
+
+
 @admin.register(CompatibilityAttribute)
-class CompatibilityAttributeAdmin(admin.ModelAdmin):
+class CompatibilityAttributeAdmin(_EveryRowAdmin):
     list_display = ("name", "data_type", "is_active", "created_at")
     list_filter = ("data_type", "is_active")
     search_fields = ("name", "description")
@@ -39,7 +45,7 @@ class CompatibilityAttributeAdmin(admin.ModelAdmin):
 
 
 @admin.register(CompatibilityRule)
-class CompatibilityRuleAdmin(admin.ModelAdmin):
+class CompatibilityRuleAdmin(_EveryRowAdmin):
     list_display = ("rule_name", "rule_type", "severity", "category_a", "category_b", "is_active")
     list_filter = ("rule_type", "severity", "is_active")
     search_fields = ("rule_name", "description")
@@ -51,7 +57,7 @@ class CompatibilityRuleAdmin(admin.ModelAdmin):
 class PCBuildAdmin(admin.ModelAdmin):
     list_display = ("name", "user", "status", "total_price", "is_public", "share_token", "updated_at")
     list_filter = ("status", "is_public")
-    search_fields = ("name", "user__email", "user__username", "share_token")
+    search_fields = ("name", "user__email", "share_token")
     readonly_fields = ("share_token", "total_price", "created_at", "updated_at")
     inlines = (PCBuildItemInline,)
     raw_id_fields = ("user",)

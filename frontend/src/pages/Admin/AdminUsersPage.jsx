@@ -1,41 +1,27 @@
-// AdminUsersPage — Module 9 admin user-management console.
-//
-// Spec §2.9:
-//   • Filterable table (search by name/email, role filter, status filter)
-//   • Columns: avatar+name, email, role badge, status chip (active/inactive/
-//     locked), joined date + last seen
-//   • Row actions: Unlock (locked accounts), Suspend (modal w/ reason),
-//     Activate, Change Role, Delete (soft, ConfirmDialog)
-//
-// The admin user serializer (`AdminUserSerializer`) exposes:
-//   id, email, full_name, phone, role, is_active, is_staff, is_locked,
-//   failed_login_attempts, last_failed_login, date_joined, last_login,
-//   vendor_status (vendor's application status, if any).
-import { useEffect, useMemo, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+// AdminUsersPage — every account: unlock, suspend, change the role, delete.
+import { useState } from 'react';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Eraser,
-  Filter,
   KeyRound,
   Loader2,
   Lock,
   LockOpen,
-  Search,
   ShieldCheck,
-  Trash2,
   UserCheck,
   UserX,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
-import ConfirmDialog from '@components/common/ConfirmDialog';
+import { useTableFilters } from '@/hooks/useTableFilters';
 import EmptyState from '@components/common/EmptyState';
 import Modal from '@components/common/Modal';
+import ErrorState from '@components/common/ErrorState';
 import Skeleton from '@components/common/Skeleton';
+import { SearchField } from '@components/common/TableFilters';
+import Pagination from '@components/products/Pagination';
 import StatusBadge from '@components/common/StatusBadge';
 import { adminService } from '@services/adminService';
 import { ROLES, ROLE_LABELS } from '@/utils/constants';
@@ -95,48 +81,29 @@ const AdminUsersPage = () => {
   usePageTitle('Users · Admin · PCCraft');
   const queryClient = useQueryClient();
 
-  const [search, setSearch] = useState('');
-  const [role, setRole] = useState('');
-  const [status, setStatus] = useState('');
-  const [page, setPage] = useState(1);
+  const { filters, set, params, setPage, clear } = useTableFilters({ role: '' });
 
   const [suspendTarget, setSuspendTarget] = useState(null);
   const [suspendReason, setSuspendReason] = useState('');
   const [roleTarget, setRoleTarget] = useState(null);
   const [pendingRole, setPendingRole] = useState('');
-  const [deleteTarget, setDeleteTarget] = useState(null);
   const [hardDeleteTarget, setHardDeleteTarget] = useState(null);
   const [hardDeleteConfirm, setHardDeleteConfirm] = useState('');
   const [hardDeleteReason, setHardDeleteReason] = useState('');
 
-  // Debounce search → query string.
-  const [appliedSearch, setAppliedSearch] = useState('');
-  useEffect(() => {
-    const t = setTimeout(() => setAppliedSearch(search.trim()), 300);
-    return () => clearTimeout(t);
-  }, [search]);
-
-  // Reset page when filters change.
-  useEffect(() => {
-    setPage(1);
-  }, [appliedSearch, role, status]);
-
-  const filters = useMemo(
-    () => ({
-      search: appliedSearch || undefined,
-      role: role || undefined,
-      status: status || undefined,
-      page,
-      page_size: PAGE_SIZE,
-    }),
-    [appliedSearch, role, status, page],
-  );
-
-  const query = useQuery({
-    queryKey: ['admin', 'users', filters],
-    queryFn: () => adminService.listUsers(filters),
-    keepPreviousData: true,
+  const query = {
+    search: params.search,
+    role: filters.role || undefined,
+    status: params.status,
+    page: params.page,
+    page_size: PAGE_SIZE,
+  };
+  const { data, isPending, isError, refetch } = useQuery({
+    queryKey: ['admin', 'users', query],
+    queryFn: () => adminService.listUsers(query),
+    placeholderData: keepPreviousData,
   });
+  const results = data?.results ?? [];
 
   // ---------- mutations ----------------------------------------------
 
@@ -148,8 +115,6 @@ const AdminUsersPage = () => {
       setSuspendTarget(null);
       setSuspendReason('');
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Suspend failed'),
   });
 
   const activateMutation = useMutation({
@@ -158,8 +123,6 @@ const AdminUsersPage = () => {
       toast.success('User activated');
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Activate failed'),
   });
 
   const unlockMutation = useMutation({
@@ -168,8 +131,6 @@ const AdminUsersPage = () => {
       toast.success('Account unlocked');
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Unlock failed'),
   });
 
   const changeRoleMutation = useMutation({
@@ -180,92 +141,21 @@ const AdminUsersPage = () => {
       setRoleTarget(null);
       setPendingRole('');
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Role change failed'),
   });
-
-  const deleteMutation = useMutation({
-    mutationFn: (id) => adminService.deleteUser(id),
-    onSuccess: () => {
-      toast.success('User deactivated');
-      queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
-      setDeleteTarget(null);
-    },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Delete failed'),
-  });
-
-  // Dedicated toast id so identical failure toasts *replace* the
-  // previous one rather than stacking into an unreadable column.
-  // Used by every ``hardDeleteMutation`` failure path below.
-  const HARD_DELETE_BLOCKER_TOAST_ID = 'hard-delete-blockers';
-  const HARD_DELETE_GENERIC_TOAST_ID = 'hard-delete-generic';
 
   const hardDeleteMutation = useMutation({
-    mutationFn: ({ id, reason }) =>
-      adminService.hardDeleteUser(id, { reason }),
-    onSuccess: (snapshot) => {
-      // The success toast is also keyed so any leftover error toast
-      // disappears the moment the delete actually completes.
-      toast.success(
-        `User ${snapshot?.email || ''} permanently deleted. They can re-register with the same email.`,
-        { id: HARD_DELETE_GENERIC_TOAST_ID },
-      );
+    mutationFn: ({ id, reason }) => adminService.hardDeleteUser(id, { reason }),
+    onSuccess: ({ email }) => {
+      toast.success(`${email} is permanently deleted and can register again.`);
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
+    },
+    // The API's message names what still refers to the account, if anything.
+    onSettled: () => {
       setHardDeleteTarget(null);
       setHardDeleteConfirm('');
       setHardDeleteReason('');
     },
-    onError: (err) => {
-      const errorObj = err?.response?.data?.error;
-      // ``user_has_references`` is the structured 409 raised when
-      // PROTECT FKs (orders, return requests, reviews) still point
-      // at the user. Render the per-blocker list so the admin
-      // knows which related rows must be cleaned up first instead
-      // of seeing a bare "Permanent delete failed".
-      if (errorObj?.code === 'user_has_references') {
-        const blockers = errorObj?.fields?.blockers;
-        const summary = Array.isArray(blockers) && blockers.length
-          ? blockers
-              .map((b) => b.label || `${b.count} ${b.model}`)
-              .join(', ')
-          : 'related history rows';
-        toast.error(
-          `Cannot permanently delete this user while ${summary} still reference them. Remove or reassign those rows first.`,
-          { id: HARD_DELETE_BLOCKER_TOAST_ID, duration: 8000 },
-        );
-        // Close the dialog so the admin isn't staring at a stale
-        // "type DELETE to confirm" prompt while they go clean up
-        // the blocker rows. Form fields reset for the next target.
-        setHardDeleteTarget(null);
-        setHardDeleteConfirm('');
-        setHardDeleteReason('');
-        return;
-      }
-      toast.error(
-        errorObj?.message || 'Permanent delete failed',
-        { id: HARD_DELETE_GENERIC_TOAST_ID },
-      );
-    },
   });
-
-  // ---------- derived -------------------------------------------------
-
-  // `unwrap` peels the envelope → response is `{data: [...], meta: {pagination: {...}}}`.
-  const results = Array.isArray(query.data?.data)
-    ? query.data.data
-    : Array.isArray(query.data)
-    ? query.data
-    : [];
-  const pagination = query.data?.meta?.pagination || {};
-  const totalCount = pagination.total_items ?? results.length;
-  const totalPages =
-    pagination.total_pages ?? Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
-
-  const onSearchSubmit = (e) => {
-    e.preventDefault();
-    setAppliedSearch(search.trim());
-  };
 
   // ---------- render --------------------------------------------------
 
@@ -277,33 +167,23 @@ const AdminUsersPage = () => {
             Users
           </h1>
           <p className="mt-1 text-sm text-text-secondary">
-            Manage all platform accounts · {totalCount.toLocaleString()} total
+            Everyone with an account
+            {data ? ` · ${data.pagination.total_items.toLocaleString()} found` : ''}
           </p>
         </div>
       </header>
 
       {/* ----- filter bar ----------------------------------------- */}
-      <form
-        onSubmit={onSearchSubmit}
-        className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3"
-      >
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-text-secondary" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by name or email…"
-            className="w-full rounded-md border border-border bg-surface py-1.5 pl-8 pr-3 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-          />
-        </div>
-        <div className="flex items-center gap-1.5 text-xs text-text-secondary">
-          <Filter className="h-3.5 w-3.5" />
-          <span>Filter</span>
-        </div>
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3">
+        <SearchField
+          value={filters.search}
+          onChange={(search) => set({ search })}
+          placeholder="Search by name or email…"
+        />
         <select
-          value={role}
-          onChange={(e) => setRole(e.target.value)}
+          aria-label="Role"
+          value={filters.role}
+          onChange={(e) => set({ role: e.target.value })}
           className="rounded-md border border-border bg-surface py-1.5 pl-2 pr-7 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
         >
           {ROLE_FILTERS.map((opt) => (
@@ -313,8 +193,9 @@ const AdminUsersPage = () => {
           ))}
         </select>
         <select
-          value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          aria-label="Status"
+          value={filters.status}
+          onChange={(e) => set({ status: e.target.value })}
           className="rounded-md border border-border bg-surface py-1.5 pl-2 pr-7 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
         >
           {STATUS_FILTERS.map((opt) => (
@@ -323,20 +204,26 @@ const AdminUsersPage = () => {
             </option>
           ))}
         </select>
-      </form>
+      </div>
 
       {/* ----- table ---------------------------------------------- */}
       <div className="overflow-hidden rounded-xl border border-surface-200 bg-surface shadow-sm">
-        {query.isLoading ? (
+        {isPending ? (
           <div className="space-y-2 p-4">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
+        ) : isError ? (
+          <ErrorState title="Could not load the users" onRetry={refetch} />
         ) : results.length === 0 ? (
           <EmptyState
             title="No users match your filters"
-            description="Try clearing the search box or changing the role/status filter."
+            actionLabel="Clear filters"
+            onAction={() => {
+              clear();
+              set({ role: '' });
+            }}
             className="border-0 bg-transparent py-12"
           />
         ) : (
@@ -344,13 +231,13 @@ const AdminUsersPage = () => {
             <table className="w-full text-sm">
               <thead className="border-b border-surface-200 bg-surface-50 text-left text-xs uppercase tracking-wide text-text-secondary">
                 <tr>
-                  <th className="px-4 py-2.5">User</th>
-                  <th className="px-4 py-2.5">Email</th>
-                  <th className="px-4 py-2.5">Role</th>
-                  <th className="px-4 py-2.5">Status</th>
-                  <th className="px-4 py-2.5">Joined</th>
-                  <th className="px-4 py-2.5">Last seen</th>
-                  <th className="px-4 py-2.5 text-right">Actions</th>
+                  <th className="px-3 py-2.5">User</th>
+                  <th className="px-3 py-2.5">Phone</th>
+                  <th className="px-3 py-2.5">Role</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5">Joined</th>
+                  <th className="px-3 py-2.5">Last seen</th>
+                  <th className="px-3 py-2.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
@@ -362,41 +249,42 @@ const AdminUsersPage = () => {
                       key={u.id}
                       className="border-b border-surface-100 last:border-0 hover:bg-surface-50/60"
                     >
-                      <td className="px-4 py-2.5">
+                      <td className="px-3 py-2.5">
                         <div className="flex items-center gap-3">
                           <span
                             className={cn(
-                              'flex h-9 w-9 items-center justify-center rounded-full text-xs font-bold',
+                              'flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold',
                               initialsClass(u.id || u.email),
                             )}
                             aria-hidden="true"
                           >
                             {initials}
                           </span>
-                          <div>
-                            <p className="font-medium text-text-primary">
+                          <div className="min-w-0">
+                            <p className="whitespace-nowrap font-medium text-text-primary">
                               {u.full_name || '—'}
                             </p>
-                            {u.phone && (
-                              <p className="text-xs text-text-secondary">{u.phone}</p>
-                            )}
+                            <p className="text-xs text-text-secondary">{u.email}</p>
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 text-text-secondary">{u.email}</td>
-                      <td className="px-4 py-2.5">
+                      <td className="whitespace-nowrap px-3 py-2.5 text-text-secondary">{u.phone || '—'}</td>
+                      <td className="px-3 py-2.5">
                         <RoleBadge role={u.role} />
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td className="px-3 py-2.5">
                         <UserStatusCell u={u} />
                       </td>
-                      <td className="px-4 py-2.5 text-text-secondary">
+                      <td className="whitespace-nowrap px-3 py-2.5 text-text-secondary">
                         {formatDate(u.date_joined)}
                       </td>
-                      <td className="px-4 py-2.5 text-text-secondary">
-                        {u.last_login ? formatDateTime(u.last_login) : 'Never'}
+                      <td
+                        className="whitespace-nowrap px-3 py-2.5 text-text-secondary"
+                        title={formatDateTime(u.last_login)}
+                      >
+                        {u.last_login ? formatDate(u.last_login) : 'Never'}
                       </td>
-                      <td className="px-4 py-2.5">
+                      <td className="px-3 py-2.5">
                         <div className="flex items-center justify-end gap-1">
                           {u.is_locked && (
                             <IconAction
@@ -438,14 +326,6 @@ const AdminUsersPage = () => {
                           />
                           {!isAdmin && (
                             <IconAction
-                              icon={Trash2}
-                              label="Delete"
-                              tone="rose"
-                              onClick={() => setDeleteTarget(u)}
-                            />
-                          )}
-                          {!isAdmin && (
-                            <IconAction
                               icon={Eraser}
                               label="Delete permanently"
                               tone="rose"
@@ -466,33 +346,10 @@ const AdminUsersPage = () => {
           </div>
         )}
 
-        {/* ----- pagination --------------------------------------- */}
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between border-t border-surface-200 bg-surface-50 px-4 py-2.5 text-xs text-text-secondary">
-            <span>
-              Page {page} of {totalPages} · {totalCount.toLocaleString()} users
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={page <= 1}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" /> Prev
-              </button>
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={page >= totalPages}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Next <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
       </div>
+      {data?.pagination.total_pages > 1 && (
+        <Pagination pagination={data.pagination} onPageChange={setPage} />
+      )}
 
       {/* ----- modals --------------------------------------------- */}
 
@@ -542,10 +399,14 @@ const AdminUsersPage = () => {
               </strong>
               . They will be unable to sign in until reactivated.
             </p>
-            <label className="block text-xs font-semibold uppercase tracking-wide text-text-secondary">
+            <label
+              htmlFor="suspend-reason"
+              className="block text-xs font-semibold uppercase tracking-wide text-text-secondary"
+            >
               Reason (optional, stored in audit log)
             </label>
             <textarea
+              id="suspend-reason"
               value={suspendReason}
               onChange={(e) => setSuspendReason(e.target.value)}
               rows={3}
@@ -601,10 +462,14 @@ const AdminUsersPage = () => {
               </strong>
               . Current role: <strong>{ROLE_LABELS[roleTarget.role] || roleTarget.role}</strong>.
             </p>
-            <label className="block text-xs font-semibold uppercase tracking-wide text-text-secondary">
+            <label
+              htmlFor="new-role"
+              className="block text-xs font-semibold uppercase tracking-wide text-text-secondary"
+            >
               New role
             </label>
             <select
+              id="new-role"
               value={pendingRole}
               onChange={(e) => setPendingRole(e.target.value)}
               className="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
@@ -618,19 +483,6 @@ const AdminUsersPage = () => {
           </div>
         )}
       </Modal>
-
-      <ConfirmDialog
-        open={Boolean(deleteTarget)}
-        onClose={() =>
-          deleteMutation.isPending ? null : setDeleteTarget(null)
-        }
-        onConfirm={() => deleteMutation.mutate(deleteTarget.id)}
-        title={`Deactivate ${deleteTarget?.full_name || deleteTarget?.email || 'user'}?`}
-        description="The account will be soft-deleted and the user will be unable to sign in. This action is logged and can be reversed by an administrator via the support tool."
-        confirmLabel="Deactivate user"
-        tone="danger"
-        loading={deleteMutation.isPending}
-      />
 
       {/*
         Hard-delete confirmation -- permanent removal from the DB.
@@ -685,7 +537,7 @@ const AdminUsersPage = () => {
         }
       >
         <div className="flex gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-danger/10 text-danger">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-danger/10 text-danger-700">
             <Eraser className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="space-y-3 text-sm text-text-secondary">
@@ -715,7 +567,7 @@ const AdminUsersPage = () => {
             </label>
             <label className="block">
               <span className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-                Type <span className="font-mono text-danger">DELETE</span> to confirm
+                Type <span className="font-mono text-danger-700">DELETE</span> to confirm
               </span>
               <input
                 type="text"

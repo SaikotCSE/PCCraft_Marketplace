@@ -4,7 +4,14 @@ from __future__ import annotations
 from django.contrib import admin
 from django.utils.html import format_html
 
-from apps.orders.models import Order, OrderItem, ShippingAddress
+from apps.orders.models import (
+    Order,
+    OrderItem,
+    OrderStatus,
+    ReturnEvidence,
+    ReturnRequest,
+    ShippingAddress,
+)
 
 
 @admin.register(ShippingAddress)
@@ -39,12 +46,14 @@ class OrderItemInline(admin.TabularInline):
     raw_id_fields = ("product", "vendor")
     show_change_link = True
 
+    def has_add_permission(self, request, obj=None):
+        # Lines come from checkout, which also reserves the stock.
+        return False
+
     def line_total_display(self, obj: OrderItem) -> str:
         return "৳ %s" % obj.line_total
 
     line_total_display.short_description = "Line total"  # type: ignore[attr-defined]
-    # `total` is also a property of OrderAdmin below; alias to avoid clash.
-    line_total_display = line_total_display
 
 
 @admin.register(Order)
@@ -65,22 +74,30 @@ class OrderAdmin(admin.ModelAdmin):
         "order_number", "shipping_address_snapshot",
         "created_at", "updated_at",
         "cancelled_at", "confirmed_at", "shipped_at", "delivered_at",
+        "paid_at", "refunded_at", "refunded_amount",
     )
     inlines = (OrderItemInline,)
     date_hierarchy = "created_at"
     list_select_related = ("user",)
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).prefetch_related("items")
+
+    def has_add_permission(self, request):
+        # Orders come from checkout, which also reserves the stock.
+        return False
+
     def status_badge(self, obj: Order) -> str:
         color = {
-            Order.PENDING_PAYMENT: "#facc15",
-            Order.CONFIRMED: "#22c55e",
-            Order.PROCESSING: "#3b82f6",
-            Order.SHIPPED: "#0ea5e9",
-            Order.OUT_FOR_DELIVERY: "#6366f1",
-            Order.DELIVERED: "#16a34a",
-            Order.CANCELLED: "#ef4444",
-            Order.RETURN_REQUESTED: "#f97316",
-            Order.RETURNED: "#a855f7",
+            OrderStatus.PENDING_PAYMENT: "#facc15",
+            OrderStatus.CONFIRMED: "#22c55e",
+            OrderStatus.PROCESSING: "#3b82f6",
+            OrderStatus.SHIPPED: "#0ea5e9",
+            OrderStatus.OUT_FOR_DELIVERY: "#6366f1",
+            OrderStatus.DELIVERED: "#16a34a",
+            OrderStatus.CANCELLED: "#ef4444",
+            OrderStatus.RETURN_REQUESTED: "#f97316",
+            OrderStatus.RETURNED: "#a855f7",
         }.get(obj.status, "#6b7280")
         return format_html(
             '<span style="background:{};color:#fff;padding:2px 8px;border-radius:8px;font-size:11px;">{}</span>',
@@ -123,3 +140,32 @@ class OrderItemAdmin(admin.ModelAdmin):
         return "৳ %s" % obj.line_total
 
     line_total_display.short_description = "Line total"  # type: ignore[attr-defined]
+
+
+class ReturnEvidenceInline(admin.TabularInline):
+    model = ReturnEvidence
+    extra = 0
+    fields = ("image", "caption", "created_at")
+    readonly_fields = fields
+    can_delete = False
+
+
+@admin.register(ReturnRequest)
+class ReturnRequestAdmin(admin.ModelAdmin):
+    """Read-mostly: moving a return along goes through the admin panel's API,
+    which also updates the order and emails the buyer."""
+
+    list_display = ("return_number", "customer", "order_item", "reason", "status", "created_at")
+    list_filter = ("status", "reason")
+    search_fields = ("return_number", "customer__email", "order_item__order__order_number")
+    raw_id_fields = ("order_item", "customer")
+    readonly_fields = (
+        "return_number", "status", "refund_amount",
+        "approved_at", "rejected_at", "shipped_back_at", "received_at",
+        "refund_initiated_at", "refunded_at", "created_at", "updated_at",
+    )
+    list_select_related = ("customer", "order_item")
+    inlines = (ReturnEvidenceInline,)
+
+    def has_add_permission(self, request):
+        return False

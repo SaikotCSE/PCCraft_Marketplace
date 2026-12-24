@@ -5,21 +5,19 @@
 // a role-appropriate landing page (customer → /, vendor → /vendor/dashboard,
 // admin → /admin/dashboard) via the `redirectByRole` helper below.
 //
-// Backend contract (LoginView): invalid credentials come back as HTTP 401
-// with `code: "authentication_failed"` in the envelope error. Wrong-role
-// logins come back as HTTP 403 with `code: "role_mismatch"`. The form
-// treats both as inline form errors.
+// Backend contract (LoginView): wrong credentials are a 401 with the code
+// "unauthenticated". Every other refusal (role_mismatch, account_disabled,
+// account_locked, email_not_verified) carries a message made for the user.
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useLocation } from 'react-router-dom';
+import { Link, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { motion, AnimatePresence } from 'framer-motion';
 import { toast } from 'react-hot-toast';
-import { Mail, Lock, ArrowLeft, LogIn } from 'lucide-react';
+import { ArrowLeft, LogIn, Mail, Shield, Store, User } from 'lucide-react';
 
 import useAuthStore from '@context/useAuthStore';
 import { loginSchema } from '@utils/validators';
-import { ROUTES } from '@routes/routePaths';
+import { homeForRole, ROUTES, safeNextPath } from '@routes/routePaths';
 import FormField, { PasswordField } from '@components/common/FormField';
 import RoleCard from '@components/common/RoleCard';
 import { cn } from '@utils/cn';
@@ -29,30 +27,24 @@ const ROLE_OPTIONS = [
     value: 'customer',
     title: 'Customer',
     description: 'Shop PC parts, build wishlists, and track orders.',
-    icon: 'user',
+    icon: User,
     tone: 'accent',
   },
   {
     value: 'vendor',
     title: 'Vendor',
     description: 'Manage your storefront, products, and fulfillment.',
-    icon: 'store',
+    icon: Store,
     tone: 'info',
   },
   {
     value: 'admin',
     title: 'Admin',
     description: 'Approve vendors, moderate catalog, and review reports.',
-    icon: 'shield',
+    icon: Shield,
     tone: 'warning',
   },
 ];
-
-const ROLE_HOME = {
-  customer: ROUTES.HOME,
-  vendor: ROUTES.VENDOR.DASHBOARD,
-  admin: ROUTES.ADMIN.DASHBOARD,
-};
 
 export default function LoginPage() {
   const navigate = useNavigate();
@@ -87,14 +79,6 @@ export default function LoginPage() {
     if (selectedRole) setValue('role', selectedRole, { shouldValidate: false });
   }, [selectedRole, setValue]);
 
-  // If an already-logged-in user lands here, bounce to their home.
-  useEffect(() => {
-    if (isAuthenticated && role) {
-      const target = location.state?.from || ROLE_HOME[role] || ROUTES.HOME;
-      navigate(target, { replace: true });
-    }
-  }, [isAuthenticated, role, location.state, navigate]);
-
   const handleRoleSelect = (value) => {
     setSelectedRole(value);
     setPhase('credentials');
@@ -112,50 +96,34 @@ export default function LoginPage() {
       // RHF holds `role` (synced from `selectedRole` above), so we pass
       // the form values through as-is.
       const user = await login({ ...values, role: values.role || selectedRole });
+      // Signing in re-renders this page, which then redirects (see below).
       toast.success(`Welcome back, ${user?.full_name || 'friend'}!`);
-      const target = location.state?.from || ROLE_HOME[user.role] || ROUTES.HOME;
-      navigate(target, { replace: true });
     } catch (err) {
-      // axiosInstance unwraps `r.data.data` so err.response.data is the
-      // envelope error: { success: false, error: { code, message } }.
       const apiError = err.response?.data?.error;
-      const code = apiError?.code;
-      const message = apiError?.message || 'Login failed. Please try again.';
-
-      if (code === 'role_mismatch') {
-        // Backend says the role we selected doesn't match this account.
-        setError('root', { message });
-        toast.error(message);
-      } else if (code === 'authentication_failed') {
+      if (apiError?.code === 'unauthenticated') {
         setError('password', { type: 'server', message: 'Email or password is incorrect.' });
-      } else if (code === 'account_inactive') {
-        setError('root', { message });
-        toast.error(message);
-      } else if (code === 'account_locked') {
-        // 423 LOCKED — too many recent failed attempts; backend auto-unlocks
-        // after LOCKOUT_MINUTES (15). Surface the server-supplied message
-        // verbatim because it tells the user exactly when to retry.
-        setError('root', { message });
-        toast.error(message);
-      } else if (code === 'no_active_account') {
-        // SIMPLE_JWT default — wrong email/password, or account inactive.
-        // Don't show "Email or password is incorrect" on the wrong-field
-        // because the user already filled it; route through `password`.
-        setError('password', { type: 'server', message: 'Email or password is incorrect.' });
+      } else if (apiError?.code === 'email_not_verified') {
+        // The code screen of the sign-up page can send a new code.
+        toast.error(apiError.message);
+        navigate(ROUTES.AUTH.REGISTER_CUSTOMER, {
+          state: { verifyEmail: values.email, from: safeNextPath(location.search) },
+        });
       } else {
-        setError('root', { message: 'Unexpected error. Please try again.' });
+        setError('root', {
+          message: apiError?.message || 'Could not reach the server. Please try again.',
+        });
       }
     }
   };
 
+  // Signed in, now or already: on to the page they came for.
+  if (isAuthenticated && role) {
+    return <Navigate to={safeNextPath(location.search) || homeForRole(role)} replace />;
+  }
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-surface-200 px-4 py-12">
-      <motion.div
-        initial={{ opacity: 0, y: 12 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.25 }}
-        className="w-full max-w-2xl rounded-md border border-surface-300 bg-white p-8 shadow-md"
-      >
+      <div className="w-full max-w-2xl animate-pccraft-fade-up rounded-md border border-surface-300 bg-white p-8 shadow-md">
         <div className="mb-6 text-center">
           <Link to={ROUTES.HOME} className="text-sm text-text-secondary hover:text-accent-500">
             ← Back to home
@@ -168,132 +136,115 @@ export default function LoginPage() {
           </p>
         </div>
 
-        <AnimatePresence mode="wait">
-          {registrationMessage && phase === 'select' ? (
-            <div
-              role="status"
-              className="mb-4 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success"
+        {registrationMessage && phase === 'select' ? (
+          <div
+            role="status"
+            className="mb-4 rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success-700"
+          >
+            {registrationMessage}
+          </div>
+        ) : null}
+
+        {phase === 'select' ? (
+          <div key="select" className="grid animate-pccraft-fade-up gap-4 sm:grid-cols-3">
+            {ROLE_OPTIONS.map((opt) => (
+              <RoleCard
+                key={opt.value}
+                icon={opt.icon}
+                title={opt.title}
+                description={opt.description}
+                tone={opt.tone}
+                onSelect={() => handleRoleSelect(opt.value)}
+              />
+            ))}
+          </div>
+        ) : (
+          <form
+            key="credentials"
+            onSubmit={handleSubmit(onSubmit)}
+            noValidate
+            className="animate-pccraft-fade-up space-y-4"
+          >
+            <button
+              type="button"
+              onClick={handleBack}
+              className="inline-flex items-center gap-1 text-sm text-text-secondary hover:text-accent-500"
             >
-              {registrationMessage}
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Change role
+            </button>
+
+            <div className="rounded-md border border-surface-200 bg-surface-50 px-3 py-2 text-xs uppercase tracking-wide text-text-secondary">
+              Signing in as <span className="font-semibold text-text-primary">{selectedRole}</span>
             </div>
-          ) : null}
 
-          {phase === 'select' ? (
-            <motion.div
-              key="select"
-              initial={{ opacity: 0, x: -16 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -16 }}
-              transition={{ duration: 0.2 }}
-              className="grid gap-4 sm:grid-cols-3"
-            >
-              {ROLE_OPTIONS.map((opt) => (
-                <RoleCard
-                  key={opt.value}
-                  icon={opt.icon}
-                  title={opt.title}
-                  description={opt.description}
-                  tone={opt.tone}
-                  onSelect={() => handleRoleSelect(opt.value)}
-                />
-              ))}
-            </motion.div>
-          ) : (
-            <motion.form
-              key="credentials"
-              initial={{ opacity: 0, x: 16 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: 16 }}
-              transition={{ duration: 0.2 }}
-              onSubmit={handleSubmit(onSubmit)}
-              noValidate
-              className="space-y-4"
-            >
-              <button
-                type="button"
-                onClick={handleBack}
-                className="inline-flex items-center gap-1 text-sm text-text-secondary hover:text-accent-500"
+            <FormField
+              label="Email address"
+              type="email"
+              error={errors.email?.message}
+              required
+              registration={register('email')}
+              autoComplete="email"
+              placeholder="you@example.com"
+              leadingIcon={<Mail className="h-4 w-4" />}
+            />
+
+            {/*
+              Hidden `role` so the zodResolver sees a complete payload
+              (loginSchema requires role). The user picks the role on
+              phase 1; we mirror it into the form via setValue above.
+            */}
+            <input type="hidden" {...register('role')} value={selectedRole || ''} />
+
+            <PasswordField
+              label="Password"
+              error={errors.password?.message}
+              required
+              autoComplete="current-password"
+              registration={register('password')}
+            />
+
+            <div className="text-right text-sm">
+              <Link
+                to={ROUTES.AUTH.FORGOT_PASSWORD}
+                className="text-accent-500 hover:underline"
               >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                Change role
-              </button>
+                Forgot password?
+              </Link>
+            </div>
 
-              <div className="rounded-md border border-surface-200 bg-surface-50 px-3 py-2 text-xs uppercase tracking-wide text-text-secondary">
-                Signing in as <span className="font-semibold text-text-primary">{selectedRole}</span>
-              </div>
-
-              <FormField
-                label="Email address"
-                type="email"
-                error={errors.email?.message}
-                required
-                registration={register('email')}
-                autoComplete="email"
-                placeholder="you@example.com"
-                leadingIcon={<Mail className="h-4 w-4" />}
-              />
-
-              {/*
-                Hidden `role` so the zodResolver sees a complete payload
-                (loginSchema requires role). The user picks the role on
-                phase 1; we mirror it into the form via setValue above.
-              */}
-              <input type="hidden" {...register('role')} value={selectedRole || ''} />
-
-              <PasswordField
-                label="Password"
-                error={errors.password?.message}
-                required
-                autoComplete="current-password"
-                registration={register('password')}
-              />
-
-              <div className="flex items-center justify-between text-sm">
-                <label className="inline-flex items-center gap-2 text-text-secondary">
-                  <input
-                    type="checkbox"
-                    className="rounded border-surface-300 text-accent-500 focus:ring-accent-500"
-                  />
-                  Remember me
-                </label>
-                <Link
-                  to={ROUTES.AUTH.FORGOT_PASSWORD}
-                  className="text-accent-500 hover:underline"
-                >
-                  Forgot password?
-                </Link>
-              </div>
-
-              {errors.root?.message && (
-                <div
-                  role="alert"
-                  className={cn(
-                    'rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger'
-                  )}
-                >
-                  {errors.root.message}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-accent-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-60"
+            {errors.root?.message && (
+              <div
+                role="alert"
+                className={cn(
+                  'rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger-700'
+                )}
               >
-                <LogIn className="h-4 w-4" />
-                {isSubmitting ? 'Signing in…' : 'Sign in'}
-              </button>
+                {errors.root.message}
+              </div>
+            )}
 
-              <p className="text-center text-sm text-text-secondary">
-                Don&apos;t have an account?{' '}
-                <Link to={ROUTES.AUTH.REGISTER_CUSTOMER} className="text-accent-500 hover:underline">
-                  Create one
-                </Link>
-              </p>
-            </motion.form>
-          )}
-        </AnimatePresence>
-      </motion.div>
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-accent-500 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <LogIn className="h-4 w-4" />
+              {isSubmitting ? 'Signing in…' : 'Sign in'}
+            </button>
+
+            <p className="text-center text-sm text-text-secondary">
+              {selectedRole === 'vendor' ? 'Not selling with us yet?' : "Don't have an account?"}{' '}
+              <Link
+                to={selectedRole === 'vendor' ? ROUTES.AUTH.REGISTER_VENDOR : ROUTES.AUTH.REGISTER_CUSTOMER}
+                className="text-accent-500 hover:underline"
+              >
+                {selectedRole === 'vendor' ? 'Apply to sell' : 'Create one'}
+              </Link>
+            </p>
+          </form>
+        )}
+      </div>
     </div>
   );
 }

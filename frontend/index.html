@@ -3,24 +3,37 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0F172A" />
+    <title>PCCraft Marketplace</title>
     <meta
       name="description"
-      content="PCCraft Marketplace — multi-vendor PC components, laptops, and peripherals."
+      content="PC components, laptops and accessories from verified vendors in Bangladesh. Build your PC and check that the parts fit together."
     />
+    <meta name="theme-color" content="#0f172a" />
 
-    <!-- Google Fonts: Inter (body) + Space Grotesk (headings) -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <!-- The text font, before the stylesheet asks for it. -->
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
-      rel="stylesheet"
+      rel="preload"
+      href="/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
     />
 
-    <title>PCCraft Marketplace</title>
+    <!-- For link previews; pages with a card of their own: backend/apps/seo -->
+    <meta property="og:site_name" content="PCCraft Marketplace" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="PCCraft Marketplace" />
+    <meta
+      property="og:description"
+      content="PC components, laptops and accessories from verified vendors in Bangladesh."
+    />
   </head>
   <body>
     <div id="root"></div>
+    <noscript>PCCraft Marketplace needs JavaScript. Please turn it on in your browser.</noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

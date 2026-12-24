@@ -2,134 +2,14 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 
 from django.db import models, transaction
-from django.utils.text import slugify
 
 from apps.brands.models import Brand
+from apps.common.audit import log_action
+from apps.common.files import delete_files_on_commit
 
 logger = logging.getLogger(__name__)
-
-
-class BrandServiceError(Exception):
-    def __init__(self, code: str, message: str, *, fields: dict | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.fields = fields or {}
-
-
-class BrandService:
-    """Stateless helper — every method is a classmethod-equivalent."""
-
-    # ------------------------------------------------------------------
-    # Writes (admin only — enforced at the view layer)
-    # ------------------------------------------------------------------
-    @classmethod
-    @transaction.atomic
-    def create(cls, data: dict[str, Any]) -> Brand:
-        """Create a new :class:`Brand`.
-
-        Derives the slug from ``data['name']`` if no explicit ``slug``
-        is supplied, and refuses creation if the resulting slug is
-        already taken.
-
-        Args:
-            data: Validated brand fields. May include an optional
-                ``slug``; otherwise it is auto-generated from
-                ``name``. The ``slug`` key is popped before being
-                passed to the model constructor.
-
-        Returns:
-            The newly created :class:`Brand` instance.
-
-        Raises:
-            BrandServiceError: If the slug is already in use
-                (``code='duplicate_slug'``).
-        """
-        slug = data.pop("slug", None) or slugify(data.get("name", ""))
-        if Brand.objects.filter(slug=slug).exists():
-            raise BrandServiceError(
-                "duplicate_slug",
-                "A brand with this slug already exists.",
-                fields={"slug": "Already taken."},
-            )
-        brand = Brand(slug=slug, **data)
-        brand.save()
-        return brand
-
-    @classmethod
-    @transaction.atomic
-    def update(cls, brand: Brand, data: dict[str, Any]) -> Brand:
-        """Update an existing :class:`Brand` with the supplied fields.
-
-        Supports changing the ``slug`` (with duplicate check) and a
-        fixed list of editable attributes: ``name``, ``description``,
-        ``website``, ``is_active``, ``is_featured``, ``display_order``,
-        ``logo``, and ``banner``.
-
-        Args:
-            brand: The :class:`Brand` instance to update.
-            data: Mapping of field names to new values. Unknown fields
-                are ignored.
-
-        Returns:
-            The updated :class:`Brand` instance.
-
-        Raises:
-            BrandServiceError: If a new ``slug`` is provided and
-                another brand already uses it
-                (``code='duplicate_slug'``).
-        """
-        if "slug" in data and data["slug"]:
-            new_slug = data["slug"]
-            if (
-                Brand.objects.filter(slug=new_slug)
-                .exclude(pk=brand.pk)
-                .exists()
-            ):
-                raise BrandServiceError(
-                    "duplicate_slug",
-                    "A brand with this slug already exists.",
-                    fields={"slug": "Already taken."},
-                )
-            brand.slug = new_slug
-
-        for field in (
-            "name",
-            "description",
-            "website",
-            "is_active",
-            "is_featured",
-            "display_order",
-        ):
-            if field in data:
-                setattr(brand, field, data[field])
-
-        for field in ("logo", "banner"):
-            if field in data:
-                setattr(brand, field, data[field])
-
-        brand.save()
-        return brand
-
-    @classmethod
-    def soft_delete(cls, brand: Brand) -> None:
-        """Refuse if any products still reference this brand."""
-        # Avoid a hard import on the products app so we don't introduce
-        # an import cycle (products → brands → products).
-        try:
-            from apps.products.models import Product
-        except Exception:  # pragma: no cover -- products not migrated yet
-            Product = None  # type: ignore[assignment]
-
-        if Product is not None and Product.all_objects.filter(brand=brand).exists():
-            raise BrandServiceError(
-                "has_products",
-                "Re-assign or delete products under this brand before removing it.",
-            )
-        brand.soft_delete()
 
 
 # ====================================================================
@@ -158,16 +38,15 @@ class BrandAdminServiceError(Exception):
 class BrandAdminService:
     """Business-logic for admin brand CRUD (Module 9 §9.4).
 
-    Mirrors :class:`BrandService` but every mutation records an audit
-    log entry and refuses to operate on brands still referenced by
-    products.
+    Every mutation records an audit log entry. Brands that products still
+    refer to can't be removed.
     """
 
     @staticmethod
     def list_brands(*, search: str = "", is_active: str = "", ordering: str = "created_at"):
         """Return a queryset of :class:`Brand` with optional filters.
 
-        Filters by ``name__icontains`` (case-insensitive) when
+        Filters by name or slug (case-insensitive) when
         ``search`` is provided, and by ``is_active`` when
         ``is_active`` is one of ``"true"|"1"|"yes"`` or
         ``"false"|"0"|"no"``. ``ordering`` is restricted to an
@@ -183,20 +62,24 @@ class BrandAdminService:
                 ``"no"`` filter to inactive; any other value is
                 ignored.
             ordering: One of the allowed orderings:
-                ``created_at``, ``-created_at``, ``name``,
-                ``-name``.
+                ``created_at``, ``name`` or ``display_order``, optionally
+                with a leading ``-``.
 
         Returns:
             A queryset of :class:`Brand` rows.
         """
-        qs = Brand.all_objects.all()
+        qs = Brand.all_objects.annotate(product_count=models.Count("products"))
         if search:
-            qs = qs.filter(name__icontains=search.strip())
+            term = search.strip()
+            qs = qs.filter(models.Q(name__icontains=term) | models.Q(slug__icontains=term))
         if is_active in {"true", "1", "yes"}:
             qs = qs.filter(is_active=True)
         elif is_active in {"false", "0", "no"}:
             qs = qs.filter(is_active=False)
-        allowed = {"created_at", "-created_at", "name", "-name"}
+        allowed = {
+            "created_at", "-created_at", "name", "-name",
+            "display_order", "-display_order",
+        }
         if ordering in allowed:
             qs = qs.order_by(ordering)
         else:
@@ -290,7 +173,7 @@ class BrandAdminService:
         # up last in the storefront directory. Non-zero values are
         # honored verbatim so the admin can still pin a brand to a
         # specific slot.
-        raw_order = data.get("display_order", None)
+        raw_order = data.get("display_order")
         if raw_order in (None, "", 0) or int(raw_order or 0) <= 0:
             max_order = (
                 Brand.all_objects.filter(is_active=True)
@@ -339,6 +222,7 @@ class BrandAdminService:
             BrandAdminServiceError: If the new ``slug`` is already in
                 use by another brand (``code='slug_taken'``).
         """
+        BrandAdminService._refuse_slug_clash(brand, data)
         editable = {
             "name", "slug", "description", "website",
             "is_featured", "is_active", "display_order",
@@ -383,18 +267,14 @@ class BrandAdminService:
                 this brand (``code='has_products'``,
                 ``http_status=400``).
         """
-        try:
-            from apps.products.models import Product
-            if Product.all_objects.filter(brand=brand).exists():
-                raise BrandAdminServiceError(
-                    "has_products",
-                    "Re-assign or delete products under this brand before removing it.",
-                    http_status=400,
-                )
-        except BrandAdminServiceError:
-            raise
-        except Exception:  # pragma: no cover
-            pass
+        from apps.products.models import Product  # products imports this app
+
+        if Product.all_objects.filter(brand=brand).exists():
+            raise BrandAdminServiceError(
+                "has_products",
+                "Re-assign or delete products under this brand before removing it.",
+                http_status=400,
+            )
         brand.soft_delete()
         BrandAdminService._audit(actor, "brand.soft_delete", brand, request=request)
 
@@ -486,18 +366,14 @@ class BrandAdminService:
                 fields={"is_active": "Brand must be archived before a permanent delete."},
                 http_status=409,
             )
-        try:
-            from apps.products.models import Product
-            if Product.all_objects.filter(brand=brand).exists():
-                raise BrandAdminServiceError(
-                    "has_products",
-                    "Re-assign or delete products under this brand before removing it.",
-                    http_status=400,
-                )
-        except BrandAdminServiceError:
-            raise
-        except Exception:  # pragma: no cover — products app missing
-            pass
+        from apps.products.models import Product  # products imports this app
+
+        if Product.all_objects.filter(brand=brand).exists():
+            raise BrandAdminServiceError(
+                "has_products",
+                "Re-assign or delete products under this brand before removing it.",
+                http_status=400,
+            )
 
         # Capture identifiers for the audit entry BEFORE the row goes
         # away. ``all_objects.delete()`` cascades to file fields and
@@ -508,22 +384,7 @@ class BrandAdminService:
             "slug": brand.slug,
             "name": brand.name,
         }
-        # Drop the underlying ImageFieldFile objects so storage cleanup
-        # can run even when the row is removed in the same transaction.
-        for field_name in ("logo", "banner"):
-            file_obj = getattr(brand, field_name, None)
-            if not file_obj:
-                continue
-            try:
-                # ``storage`` is the FileSystemStorage configured in
-                # settings; ``delete`` silently no-ops if the file is
-                # already gone.
-                file_obj.storage.delete(file_obj.name)
-            except Exception:  # pragma: no cover — best-effort
-                logger.exception(
-                    "best-effort logo/banner cleanup failed for %s",
-                    snapshot["id"],
-                )
+        delete_files_on_commit((brand.logo, brand.banner))
 
         # Audit first while we still have row-level context in memory.
         BrandAdminService._audit(
@@ -538,25 +399,19 @@ class BrandAdminService:
         )
 
     @staticmethod
-    def _audit(actor, action: str, target, *, request=None):
-        """Best-effort audit log write (see ``AccountService._audit``).
-
-        Args:
-            actor: User performing the action (may be ``None``).
-            action: Stable action code, e.g. ``"brand.create"``.
-            target: Brand instance being acted upon.
-            request: Optional Django request for IP / UA capture.
-        """
-        try:
-            from apps.common.audit import log_action  # type: ignore
-        except Exception:  # pragma: no cover
+    def _refuse_slug_clash(brand: Brand, data: dict) -> None:
+        """Re-activating through an edit must respect the unique active slug."""
+        if not data.get("is_active") or brand.is_active:
             return
-        try:
-            log_action(
-                actor=actor,
-                action=action,
-                target=target,
-                request=request,
+        slug = (data.get("slug") or brand.slug).strip()
+        if Brand.objects.filter(slug=slug).exclude(pk=brand.pk).exists():
+            raise BrandAdminServiceError(
+                "slug_conflict",
+                "Another active brand already uses this slug.",
+                fields={"slug": "Slug is in use by another active brand."},
+                http_status=409,
             )
-        except Exception:  # pragma: no cover
-            logger.exception("audit log failed for %s", action)
+
+    @staticmethod
+    def _audit(actor, action: str, target, *, request=None):
+        log_action(actor=actor, action=action, target=target, request=request)

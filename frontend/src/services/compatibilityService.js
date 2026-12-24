@@ -24,14 +24,12 @@
 //   GET    /api/v1/compatibility/builds/<int:pk>/    -- user: retrieve own build
 //   PATCH  /api/v1/compatibility/builds/<int:pk>/    -- user: update own build
 //   DELETE /api/v1/compatibility/builds/<int:pk>/    -- user: delete own build
-//   GET    /api/v1/builds/                           -- alias for /compatibility/builds/
-//                                                       (spec §2.10: "On login: auto-POST")
 //   GET    /api/v1/builds/share/<uuid:token>/        -- public share link
 
 import api from '@services/axiosInstance';
-import { buildSelectionQuery, getQueryKey } from '@utils/pcSlots';
+import { unwrap, unwrapPage } from '@services/envelope';
+import { buildSelectionQuery } from '@utils/pcSlots';
 
-const unwrap = (response) => response?.data?.data ?? response?.data;
 
 export const compatibilityService = {
   // ------------------------------------------------------------------
@@ -45,6 +43,7 @@ export const compatibilityService = {
    *   e.g. `{ CPU: 'uuid', MOBO: 'uuid', PSU: 'uuid' }`.
    *
    * @returns {Promise<{
+   *   slots: { [slotKey: string]: object|null },  // product cards
    *   results: Array<{
    *     rule_name: string,
    *     status: 'OK'|'WARNING'|'ERROR'|'INFO',
@@ -53,10 +52,10 @@ export const compatibilityService = {
    *     category_b: string,
    *   }>,
    *   wattage: {
-   *     estimated_tdp: number,
-   *     psu_wattage: number|null,
-   *     psu_headroom: number|null,
-   *     status: 'OK'|'WARNING'|'ERROR',
+   *     estimated_tdp: string,
+   *     psu_wattage: string|null,
+   *     psu_max_load: string|null,
+   *     status: 'ok'|'warning'|'error'|'none',
    *     message: string,
    *   },
    *   total_price: string,
@@ -66,7 +65,19 @@ export const compatibilityService = {
     api.post('/compatibility/check/', { slots: slots || {} }).then(unwrap),
 
   /**
-   * List products compatible with the current build for one slot.
+   * Would these products go with the parts in `slots`? Answers for the
+   * products that a rule can judge: `{ [productId]: { status, message } }`.
+   *
+   * @param {{ [slotKey: string]: string }} slots
+   * @param {string[]} products  at most 60 product ids
+   */
+  fit: (slots, products) =>
+    api
+      .post('/compatibility/fit/', { slots, products }, { suppressToast: true })
+      .then(unwrap),
+
+  /**
+   * List products for one slot, limited to those that fit `slots`.
    * Per spec §2.10, query keys are slot-specific (`cpu_id`, `mobo_id`,
    * ...). The caller may also pass `search`, `page`, `page_size`.
    *
@@ -92,7 +103,7 @@ export const compatibilityService = {
     if (pageSize) params.page_size = pageSize;
     return api
       .get(`/compatibility/products/${encodeURIComponent(slotKey)}/`, { params })
-      .then(unwrap);
+      .then(unwrapPage);
   },
 
   // ------------------------------------------------------------------
@@ -101,7 +112,7 @@ export const compatibilityService = {
 
   /** GET /compatibility/rules/ -- paginated list. */
   listRules: (params = {}) =>
-    api.get('/compatibility/rules/', { params }).then(unwrap),
+    api.get('/compatibility/rules/', { params }).then(unwrapPage),
 
   /** POST /compatibility/rules/ -- create. */
   createRule: (payload) =>
@@ -126,7 +137,7 @@ export const compatibilityService = {
   // ------------------------------------------------------------------
 
   listAttributes: (params = {}) =>
-    api.get('/compatibility/attributes/', { params }).then(unwrap),
+    api.get('/compatibility/attributes/', { params }).then(unwrapPage),
 
   createAttribute: (payload) =>
     api.post('/compatibility/attributes/', payload).then(unwrap),
@@ -152,7 +163,7 @@ export const compatibilityService = {
 
   /** GET /compatibility/builds/ -- paginated list of own builds. */
   listBuilds: (params = {}) =>
-    api.get('/compatibility/builds/', { params }).then(unwrap),
+    api.get('/compatibility/builds/', { params }).then(unwrapPage),
 
   /**
    * POST /compatibility/builds/ -- create a new build.
@@ -161,16 +172,16 @@ export const compatibilityService = {
    * @param {boolean} [payload.is_public]
    * @param {{ [slotKey: string]: string|null }} payload.slots
    */
-  createBuild: (payload) =>
-    api.post('/compatibility/builds/', payload).then(unwrap),
+  createBuild: (payload, config) =>
+    api.post('/compatibility/builds/', payload, config).then(unwrap),
 
   /** GET /compatibility/builds/<id>/ -- retrieve one (owner / admin). */
   getBuild: (id) =>
     api.get(`/compatibility/builds/${encodeURIComponent(id)}/`).then(unwrap),
 
   /** PATCH /compatibility/builds/<id>/ -- partial update. */
-  updateBuild: (id, patch) =>
-    api.patch(`/compatibility/builds/${encodeURIComponent(id)}/`, patch).then(unwrap),
+  updateBuild: (id, patch, config) =>
+    api.patch(`/compatibility/builds/${encodeURIComponent(id)}/`, patch, config).then(unwrap),
 
   /** DELETE /compatibility/builds/<id>/ -- delete (soft). */
   deleteBuild: (id) =>
@@ -188,41 +199,6 @@ export const compatibilityService = {
     api
       .get(`/compatibility/builds/share/${encodeURIComponent(token)}/`)
       .then(unwrap),
-
-  // ------------------------------------------------------------------
-  // Spec §2.10 alias: /api/v1/builds/ (auto-POST on login)
-  // ------------------------------------------------------------------
-  // The backend mounts the same build-CRUD views at `/api/v1/builds/` so
-  // the spec-mandated auto-POST on login doesn't have to traverse the
-  // `/compatibility/` prefix. `createBuildAlias` exists so `usePCBuilder`
-  // can target it directly when migrating anonymous localStorage builds.
-
-  /** POST /builds/ -- alias for POST /compatibility/builds/. */
-  createBuildAlias: (payload) =>
-    api.post('/builds/', payload).then(unwrap),
-
-  /** GET /builds/ -- alias for GET /compatibility/builds/. */
-  listBuildsAlias: (params = {}) =>
-    api.get('/builds/', { params }).then(unwrap),
 };
-
-// ----------------------------------------------------------------------
-// Helpers (kept off the namespace object so they don't trigger the
-// React-query-style refetch when callers spread the service).
-// ----------------------------------------------------------------------
-
-/**
- * Build the slot-key → query-key mapping for any caller that wants to
- * write the URL by hand (e.g. deep links). Mirrors the backend
- * `CompatibleProductsView.SLOT_QUERY_KEYS`.
- *
- * @deprecated prefer `buildSelectionQuery` from `@utils/pcSlots`.
- */
-export const SLOT_QUERY_KEYS = new Proxy(
-  {},
-  {
-    get: (_target, prop) => getQueryKey(prop),
-  },
-);
 
 export default compatibilityService;

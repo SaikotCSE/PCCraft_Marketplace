@@ -15,12 +15,15 @@ import ErrorBoundary from '@components/common/ErrorBoundary';
 import { useAuthStore } from '@/context/useAuthStore';
 import { useCartStore } from '@/context/useCartStore';
 import { useWishlistStore } from '@/context/useWishlistStore';
-import { tokenStorage } from '@services/tokenStorage';
+import { secondsLeft } from '@utils/jwt';
+
+/** Once more, unless the server understood the request and refused it. */
+const retry = (count, error) => count < 1 && !(error.response?.status < 500);
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: 1,
+      retry,
       refetchOnWindowFocus: false,
       staleTime: 30_000,
     },
@@ -30,45 +33,49 @@ const queryClient = new QueryClient({
   },
 });
 
+// What the server answered one person must not be shown to the next.
+const userId = ({ isAuthenticated, user }) => (isAuthenticated ? user?.id : null);
+useAuthStore.subscribe((state, previous) => {
+  if (userId(state) !== userId(previous)) queryClient.clear();
+});
+
+const isTokenGood = () => secondsLeft(useAuthStore.getState().accessToken) > 30;
+
 const App = () => {
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const refreshProfile = useAuthStore((s) => s.refreshProfile);
-  const silentRefresh = useAuthStore((s) => s.silentRefresh);
-  const syncCart = useCartStore((s) => s.syncAnonymousToServer);
-  const syncWishlist = useWishlistStore((s) => s.syncAnonymousToServer);
+  // Whose cart and wishlist to show; null for visitors, vendors and admins.
+  const customerId = useAuthStore((s) =>
+    s.isAuthenticated && s.role === 'customer' ? s.user?.id : null,
+  );
+  // Somebody whose token has run out waits for a new one. Everybody else
+  // sees the page at once.
   const [bootReady, setBootReady] = useState(
-    // First render keeps `bootReady` in sync with whatever the store
-    // already knows, so a fresh anonymous visit never shows a flash.
-    () => !tokenStorage.read().refreshToken,
+    () => !useAuthStore.getState().isAuthenticated || isTokenGood(),
   );
 
-  // On mount:
-  //   1. silently refresh the access token from the persisted refresh
-  //      token (keeps the user logged in across page reloads);
-  //   2. once we (re)have a session, hydrate /profile so any role flip
-  //      the server might have applied since the token was issued
-  //      lands in the store BEFORE the router renders — otherwise the
-  //      user can click a navbar link and hit a stale "role mismatch"
-  //      gate before `silentRefresh` finishes;
-  //   3. push any anonymous cart/wishlist into the server-side copy.
-  // Idempotent across hot reloads — each step is safe to retry.
+  // Learn what changed about the user since the last visit, such as the
+  // role. A new session comes with the profile. (Since the first render,
+  // another tab may have signed out or got a new token.)
   useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await silentRefresh();
-      if (cancelled) return;
-      if (useAuthStore.getState().isAuthenticated) {
-        await refreshProfile();
-        if (cancelled) return;
-        syncCart();
-        syncWishlist();
-      }
-      if (!cancelled) setBootReady(true);
-    })();
+    const { isAuthenticated, refreshSession, refreshProfile } = useAuthStore.getState();
+    if (isAuthenticated && !isTokenGood()) {
+      refreshSession().finally(() => setBootReady(true));
+      return;
+    }
+    setBootReady(true);
+    if (isAuthenticated) refreshProfile();
+  }, []);
+
+  // Load the cart and wishlist when a customer signs in (which also adds
+  // what they collected before), and forget them when that customer leaves.
+  useEffect(() => {
+    if (!bootReady || !customerId) return undefined;
+    useCartStore.getState().fetch().catch(() => {});
+    useWishlistStore.getState().fetch().catch(() => {});
     return () => {
-      cancelled = true;
+      useCartStore.getState().forgetServerRows();
+      useWishlistStore.getState().forgetServerRows();
     };
-  }, [silentRefresh, refreshProfile, syncCart, syncWishlist]);
+  }, [bootReady, customerId]);
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -80,10 +87,6 @@ const App = () => {
         {bootReady ? (
           <AppRouter />
         ) : (
-          // Hydrating the auth store from /auth/me/ before mounting the
-          // router prevents the "Vendor Dashboard click → silent bounce
-          // because localStorage said `customer`" race. The splash is
-          // minimal — the navbar background already covers the screen.
           <div
             role="status"
             aria-live="polite"

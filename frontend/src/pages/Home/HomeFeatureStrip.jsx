@@ -1,38 +1,32 @@
-// HomeFeatureStrip — value-prop / trust strip on the HomePage.
-//
-// Four-tile row highlighting the marketplace's unique value props:
-//   1. Trade-licensed verified vendors (§2.3 vendor approval workflow)
-//   2. Compatibility-checked carts  (§2.10 PC builder rules)
-//   3. Fast Dhaka + nationwide delivery (operational highlight)
-//   4. Secure payments + structured returns (§2.11 returns)
-//
-// Pure static block — no data fetch, no lazy-load.
+// HomeFeatureStrip — what shoppers get from this marketplace.
 import { ShieldCheck, Cpu, Truck, RotateCcw } from 'lucide-react';
+
+import { FLAT_SHIPPING_FEE } from '@utils/constants';
 
 const features = [
   {
     icon: ShieldCheck,
     title: 'Verified vendors',
-    description: 'Every store is trade-licensed and approved before listing.',
-    tone: 'text-success bg-success/10',
+    description: 'We check the trade license of every store before it can sell.',
+    tone: 'text-success-700 bg-success/10',
   },
   {
     icon: Cpu,
     title: 'Compatibility checked',
-    description: 'Wattage, socket, form factor — verified as you build.',
+    description: 'The PC builder checks socket, power and size as you pick parts.',
     tone: 'text-accent-700 bg-accent-500/10',
   },
   {
     icon: Truck,
-    title: 'Fast delivery',
-    description: 'Same-day inside Dhaka, 2–4 days nationwide.',
-    tone: 'text-info bg-info/10',
+    title: 'One delivery price',
+    description: `৳${FLAT_SHIPPING_FEE} per order, however many stores it comes from.`,
+    tone: 'text-info-700 bg-info/10',
   },
   {
     icon: RotateCcw,
     title: 'Easy returns',
-    description: 'Structured return & refund policy on every order.',
-    tone: 'text-warning bg-warning/10',
+    description: 'Ask within 7 days of delivery if something is wrong.',
+    tone: 'text-warning-700 bg-warning/10',
   },
 ];
 

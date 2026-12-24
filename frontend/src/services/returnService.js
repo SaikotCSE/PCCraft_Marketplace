@@ -19,14 +19,14 @@
 //     PATCH /api/v1/admin/returns/<id>/confirm-refund/   confirmRefund(id, payload)
 //
 // Field names match the backend serializers verbatim — DO NOT rename.
-//   - reason:           DAMAGED | DEFECTIVE | WRONG_ITEM | NOT_AS_DESCRIBED | OTHER
+//   - reason:           DAMAGED | DEFECTIVE | WRONG_ITEM | NOT_AS_DESCRIBED | MISSING_PARTS
 //   - status:           PENDING | APPROVED | REJECTED | SHIPPED_BACK
 //                       | RECEIVED | REFUND_INITIATED | REFUNDED
 //   - evidence[]:       { id, image_url, caption, uploaded_at }
 //   - return_number:    RET-YYYYMMDD-NNNNN
 import api from '@services/axiosInstance';
+import { unwrap, unwrapPage } from '@services/envelope';
 
-const unwrap = (r) => r.data?.data ?? r.data;
 
 export const returnService = {
   // ─────────────────────── customer ───────────────────────
@@ -63,7 +63,7 @@ export const returnService = {
    * @param {{ status?: string, page?: number, page_size?: number }} params
    */
   listMyReturns: (params = {}) =>
-    api.get('/returns/', { params }).then(unwrap),
+    api.get('/returns/', { params }).then(unwrapPage),
 
   getReturn: (id) =>
     api.get(`/returns/${id}/`).then(unwrap),
@@ -80,7 +80,7 @@ export const returnService = {
    * @param {{ status?: string, page?: number, page_size?: number }} params
    */
   listVendorReturns: (params = {}) =>
-    api.get('/vendor/returns/', { params }).then(unwrap),
+    api.get('/vendor/returns/', { params }).then(unwrapPage),
 
   /**
    * @param {string} id
@@ -103,7 +103,7 @@ export const returnService = {
    * @param {{ status?: string, page?: number, page_size?: number }} params
    */
   listAdminReturns: (params = {}) =>
-    api.get('/admin/returns/', { params }).then(unwrap),
+    api.get('/admin/returns/', { params }).then(unwrapPage),
 
   /**
    * @param {string} id
@@ -119,10 +119,5 @@ export const returnService = {
   confirmRefund: (id, payload = {}) =>
     api.patch(`/admin/returns/${id}/confirm-refund/`, payload).then(unwrap),
 };
-
-// Backwards-compat aliases for the old stub shape.
-returnService.request = returnService.initiateReturn;
-returnService.list = returnService.listMyReturns;
-returnService.status = returnService.getReturn;
 
 export default returnService;

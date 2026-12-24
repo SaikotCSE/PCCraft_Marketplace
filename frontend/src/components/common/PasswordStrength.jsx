@@ -48,10 +48,10 @@ export default function PasswordStrength({ password = '' }) {
         <span
           className={`ml-3 text-xs font-medium ${
             score >= 3
-              ? 'text-success'
+              ? 'text-success-700'
               : score === 2
-                ? 'text-warning'
-                : 'text-danger'
+                ? 'text-warning-700'
+                : 'text-danger-700'
           }`}
         >
           {LABELS[label] || 'Weak'}
@@ -65,7 +65,7 @@ export default function PasswordStrength({ password = '' }) {
             <li
               key={rule.key}
               className={`flex items-center gap-1.5 ${
-                passed ? 'text-success' : 'text-text-secondary'
+                passed ? 'text-success-700' : 'text-text-secondary'
               }`}
             >
               {passed ? (

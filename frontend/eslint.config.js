@@ -8,7 +8,7 @@ import reactHooks from 'eslint-plugin-react-hooks';
 
 export default [
   {
-    ignores: ['dist/**', 'node_modules/**', '.vite/**'],
+    ignores: ['dist/**', 'node_modules/**', '.vite/**', 'playwright-report/**', 'test-results/**'],
   },
   js.configs.recommended,
   {
@@ -29,7 +29,11 @@ export default [
       'react-hooks': reactHooks,
     },
     rules: {
-      'react/jsx-uses-react': 'off',
+      // Without these, ESLint does not see what JSX uses, or uses undefined.
+      'react/jsx-uses-vars': 'error',
+      'react/jsx-no-undef': 'error',
+      'react/jsx-key': 'error',
+      'react/no-unknown-property': 'error',
       'react/react-in-jsx-scope': 'off',
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'warn',

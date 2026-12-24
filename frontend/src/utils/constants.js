@@ -22,17 +22,11 @@ export const VENDOR_APPROVAL_STATUSES = Object.freeze({
   PENDING: 'PENDING',
   APPROVED: 'APPROVED',
   REJECTED: 'REJECTED',
-  SUSPENDED: 'SUSPENDED',
+  INFO_REQUESTED: 'INFO_REQUESTED',
 });
 
-// Mirrors the backend ``OrderStatus`` enum in apps/orders/models.py.
-// Phase 1 of the redesigned checkout/payment flow introduced
-// PENDING_PAYMENT (the moment between Place Order and money moving)
-// and OUT_FOR_DELIVERY (courier handoff before DELIVERED). The
-// PENDING key is kept as an alias of PENDING_PAYMENT for legacy UI
-// code that still references it.
+// Mirrors `OrderStatus` in apps/orders/models.py.
 export const ORDER_STATUSES = Object.freeze({
-  PENDING: 'PENDING_PAYMENT',
   PENDING_PAYMENT: 'PENDING_PAYMENT',
   CONFIRMED: 'CONFIRMED',
   PROCESSING: 'PROCESSING',
@@ -42,15 +36,15 @@ export const ORDER_STATUSES = Object.freeze({
   CANCELLED: 'CANCELLED',
   RETURN_REQUESTED: 'RETURN_REQUESTED',
   RETURNED: 'RETURNED',
-  REFUNDED: 'REFUNDED',
 });
 
-export const RETURN_REASONS = Object.freeze({
-  DAMAGED: 'DAMAGED',
-  NOT_AS_DESCRIBED: 'NOT_AS_DESCRIBED',
-  WRONG_ITEM: 'WRONG_ITEM',
-  DEFECTIVE: 'DEFECTIVE',
-  MISSING_PARTS: 'MISSING_PARTS',
+// Mirrors `ReturnReason` in apps/orders/models.py.
+export const RETURN_REASON_LABELS = Object.freeze({
+  DAMAGED: 'Damaged in transit',
+  NOT_AS_DESCRIBED: 'Not as described',
+  WRONG_ITEM: 'Wrong item received',
+  DEFECTIVE: 'Defective / not working',
+  MISSING_PARTS: 'Missing parts or accessories',
 });
 
 export const RETURN_STATUSES = Object.freeze({
@@ -78,6 +72,26 @@ export const STOCK_STATUS = Object.freeze({
   OUT_OF_STOCK: 'OUT_OF_STOCK',
 });
 
+// Mirror FLAT_SHIPPING_FEE and VAT_RATE in apps.orders.services. The cart
+// shows an estimate with them; the order itself is priced by the server.
+export const FLAT_SHIPPING_FEE = 60;
+export const VAT_RATE = 0.05;
+
+// Sort orders that both `/products/` and `/search/` understand.
+export const PRODUCT_SORTS = Object.freeze([
+  { value: '-created_at', label: 'Newest' },
+  { value: 'price', label: 'Price: low to high' },
+  { value: '-price', label: 'Price: high to low' },
+  { value: '-discount_percent', label: 'Biggest discount' },
+  { value: '-avg_rating', label: 'Top rated' },
+  { value: '-popularity', label: 'Best selling' },
+]);
+
+export const SEARCH_SORTS = Object.freeze([
+  { value: 'relevance', label: 'Best match' },
+  ...PRODUCT_SORTS,
+]);
+
 export const PAGINATION_DEFAULTS = Object.freeze({
   PAGE_SIZE: 20,
   MAX_PAGE_SIZE: 100,
@@ -95,16 +109,23 @@ export const PRODUCT_STATUS = Object.freeze({
   HIDDEN: 'HIDDEN',
 });
 
+// Mirrors VendorProfile.BusinessType in the backend.
+export const BUSINESS_TYPE_LABELS = Object.freeze({
+  SOLE_PROP: 'Sole proprietorship',
+  PARTNERSHIP: 'Partnership',
+  PVT_LTD: 'Private limited',
+  OTHER: 'Other',
+});
+
 // localStorage keys — keep these here so the rest of the app doesn't sprinkle
-// magic strings (Frontend Standards rule #12 — sensitive data never in
-// localStorage; only the session key for anonymous view tracking lives there).
+// magic strings.
 export const STORAGE_KEYS = Object.freeze({
   SESSION_KEY: 'pccraft.session_key',
   ACCESS_TOKEN: 'pccraft.access_token',
-  REFRESH_TOKEN: 'pccraft.refresh_token',
   USER: 'pccraft.user',
   CART_BACKUP: 'pccraft.cart_backup',
   WISHLIST_BACKUP: 'pccraft.wishlist_backup',
-  UI_PREFS: 'pccraft.ui_prefs',
   RECENT_SEARCHES: 'pccraft.recent_searches',
+  COMPARE: 'pccraft.compare',
+  SHOP_LAYOUT: 'pccraft.shop_layout',
 });

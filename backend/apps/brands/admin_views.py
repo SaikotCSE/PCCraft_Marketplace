@@ -64,7 +64,7 @@ class AdminBrandCollectionView(APIView):
         )
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(qs, request, view=self)
-        data = BrandAdminListSerializer(page, many=True).data
+        data = BrandAdminListSerializer(page, many=True, context={"request": request}).data
         return paginator.get_paginated_response(data)
 
     def post(self, request: Request) -> Response:
@@ -88,7 +88,7 @@ class AdminBrandCollectionView(APIView):
             return _service_error(exc)
         logger.info("admin.brands.create ok brand_id=%s actor=%s", brand.pk, request.user.pk)
         return api_response(
-            data=BrandAdminDetailSerializer(brand).data,
+            data=BrandAdminDetailSerializer(brand, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -107,7 +107,7 @@ class AdminBrandDetailView(APIView):
         except BrandAdminServiceError as exc:
             return _service_error(exc)
         return api_response(
-            data=BrandAdminDetailSerializer(brand).data,
+            data=BrandAdminDetailSerializer(brand, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -137,7 +137,7 @@ class AdminBrandDetailView(APIView):
             return _service_error(exc)
         logger.info("admin.brands.update ok brand_id=%s actor=%s", brand.pk, request.user.pk)
         return api_response(
-            data=BrandAdminDetailSerializer(brand).data,
+            data=BrandAdminDetailSerializer(brand, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -177,7 +177,7 @@ class AdminBrandRestoreView(APIView):
             return _service_error(exc)
         logger.info("admin.brands.restore ok brand_id=%s actor=%s", brand.pk, request.user.pk)
         return api_response(
-            data=BrandAdminDetailSerializer(brand).data,
+            data=BrandAdminDetailSerializer(brand, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 

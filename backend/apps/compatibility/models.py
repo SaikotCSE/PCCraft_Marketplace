@@ -32,7 +32,6 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
-from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
 from apps.categories.models import Category
@@ -273,23 +272,6 @@ class PCBuild(TimeStampedModel):
 
     def __str__(self) -> str:  # pragma: no cover
         return "%s <%s>" % (self.name, self.user_id or "anon")
-
-    def recompute_total_price(self) -> Decimal:
-        """Sum the effective prices of every non-empty slot."""
-        total = Decimal("0.00")
-        for item in self.items.select_related("product").all():
-            product = item.product
-            if product is None:
-                continue
-            total += product.effective_price
-        return total
-
-    def save(self, *args, **kwargs):
-        # ``name`` defaults to "My Build" -- no slug to generate here.
-        # Keep ``status`` flipped to COMPLETE only by the service layer;
-        # a direct ``save()`` will not change it.
-        super().save(*args, **kwargs)
-
 
 # ====================================================================
 # PCBuildItem

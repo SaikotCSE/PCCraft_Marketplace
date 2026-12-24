@@ -3,15 +3,14 @@
 // Two-column layout on lg+ (items left, summary right). On mobile it
 // collapses to a single column with the summary at the bottom.
 //
-// Hydrates from the server on mount and on auth changes; shows a
-// loading skeleton while the first fetch is in flight.
+// Visitors see the cart this browser remembers; checkout asks them to sign
+// in, which moves those rows to their account (see useCartStore).
 import { useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ShoppingBag } from 'lucide-react';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { useCartStore } from '@context/useCartStore';
-import { useAuthStore } from '@context/useAuthStore';
 import CartItem from '@components/cart/CartItem';
 import CartSummary from '@components/cart/CartSummary';
 import Skeleton from '@components/common/Skeleton';
@@ -27,34 +26,11 @@ const CartPage = () => {
   const isLoading = useCartStore((s) => s.isLoading);
   const fetch = useCartStore((s) => s.fetch);
   const error = useCartStore((s) => s.error);
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const navigate = useNavigate();
 
   useEffect(() => {
-    if (isAuthenticated) fetch().catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAuthenticated]);
-
-  if (!isAuthenticated) {
-    return (
-      <section className="mx-auto max-w-3xl px-4 py-16 sm:px-6 lg:px-8">
-        <EmptyState
-          icon={ShoppingBag}
-          title="Sign in to see your cart"
-          description="Your cart syncs across devices once you're logged in."
-          actionLabel="Log in"
-          onAction={() => {
-            window.location.assign(paths.login());
-          }}
-        />
-        <p className="mt-6 text-center text-sm text-text-secondary">
-          New here?{' '}
-          <Link to={paths.register()} className="text-accent-500 hover:text-accent-600">
-            Create an account
-          </Link>
-        </p>
-      </section>
-    );
-  }
+    fetch().catch(() => {}); // shown through `error`
+  }, [fetch]);
 
   return (
     <section className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
@@ -74,12 +50,12 @@ const CartPage = () => {
       </div>
 
       {error && (
-        <p className="mb-4 rounded-md border border-danger/30 bg-danger/10 px-4 py-2 text-sm text-danger">
+        <p className="mb-4 rounded-md border border-danger/30 bg-danger/10 px-4 py-2 text-sm text-danger-700">
           {error}
         </p>
       )}
 
-      <div className="grid gap-6 lg:grid-cols-[1fr_22rem]">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div>
           {isLoading && items.length === 0 ? (
             <ul className="space-y-3">
@@ -100,9 +76,7 @@ const CartPage = () => {
               title="Your cart is empty"
               description="Find something you love in the catalog."
               actionLabel="Browse products"
-              onAction={() => {
-                window.location.assign(paths.products());
-              }}
+              onAction={() => navigate(paths.products())}
             />
           ) : (
             <ul className="space-y-3">
@@ -119,7 +93,8 @@ const CartPage = () => {
       </div>
 
       <RecommendationCarousel
-        title="You Might Also Need"
+        inset={false}
+        title="You might also need"
         fetchFn={() => recommendationService.getTrending({ limit: 10 })}
       />
     </section>

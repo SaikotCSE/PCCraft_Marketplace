@@ -11,14 +11,15 @@ from django.urls import include, path
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularRedocView,
-    SpectacularSwaggerView,
+    SpectacularSwaggerSplitView,
 )
 
-from apps.products import urls as products_urls
-from apps.orders import urls as apps_orders_urls
-from apps.reviews import urls as apps_reviews_urls
+from apps.accounts.views import PublicStoreView
 from apps.compatibility import urls as compatibility_urls
+from apps.orders import urls as apps_orders_urls
+from apps.products import urls as products_urls
 from apps.recommendations import search_urls as search_analytics_urls
+from apps.reviews import urls as apps_reviews_urls
 
 api_v1_patterns = [
     path("common/", include(("apps.common.urls", "common"), namespace="common")),
@@ -45,6 +46,7 @@ api_v1_patterns = [
     # "vendor/" sub-prefix. Expose it at the project root so the spec's
     # /api/v1/vendor/products/* URLs resolve cleanly.
     path("vendor/", include((products_urls.vendor_router.urls, "vendor-products"), namespace="vendor-products")),
+    path("vendors/<slug:store_slug>/", PublicStoreView.as_view(), name="public-store"),
     path("cart/", include(("apps.cart.urls", "cart"), namespace="cart")),
     path("wishlist/", include(("apps.wishlist.urls", "wishlist"), namespace="wishlist")),
     # Address book lives at /api/v1/addresses/ per spec
@@ -114,11 +116,12 @@ api_v1_patterns = [
 ]
 
 urlpatterns = [
-    path("admin/", admin.site.urls),
+    path(settings.DJANGO_ADMIN_PATH, admin.site.urls),
     path("api/v1/", include((api_v1_patterns, "api"), namespace="api")),
     path("api/schema/", SpectacularAPIView.as_view(), name="schema"),
-    path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger-ui"),
+    path("api/docs/", SpectacularSwaggerSplitView.as_view(url_name="schema"), name="swagger-ui"),
     path("api/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
+    path("", include("apps.seo.urls")),
 ]
 
 if settings.DEBUG:

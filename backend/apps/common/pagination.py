@@ -14,6 +14,11 @@ class StandardResultsPagination(PageNumberPagination):
     page_size_query_param = "page_size"
     max_page_size = 100
 
+    def get_page_number(self, request, paginator):
+        """Past the end means the last page: rows go away while people browse."""
+        number = super().get_page_number(request, paginator)
+        return min(int(number), paginator.num_pages) if str(number).isdecimal() else number
+
     def get_paginated_response(self, data) -> Response:
         return APIResponse(
             data=data,

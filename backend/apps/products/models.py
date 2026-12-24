@@ -4,22 +4,26 @@ from __future__ import annotations
 import uuid
 from decimal import Decimal
 
-from django.contrib.postgres.search import SearchVectorField
+from django.conf import settings
+from django.contrib.postgres.search import SearchVector, SearchVectorField
+from django.core.files.base import File
 from django.core.validators import MinValueValidator
-from django.db import models
+from django.db import connections, models
+from django.utils import timezone
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
 from apps.brands.models import Brand
 from apps.categories.models import Category
-from apps.common.models import TimeStampedModel
+from apps.common.images import WebImageField
+from apps.common.models import ActiveManager, AllObjectsManager, TimeStampedModel
 from apps.common.validators import ImageValidator
 
 
 # --------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------
-def _product_image_path(instance: "ProductImage", filename: str) -> str:
+def _product_image_path(instance: ProductImage, filename: str) -> str:
     return "products/%s/%s" % (uuid.uuid4().hex, filename)
 
 
@@ -37,6 +41,62 @@ class StockStatus(models.TextChoices):
     IN_STOCK = "IN_STOCK", _("In stock")
     LOW_STOCK = "LOW_STOCK", _("Low stock")
     OUT_OF_STOCK = "OUT_OF_STOCK", _("Out of stock")
+
+
+class ProductQuerySet(models.QuerySet):
+    def public(self) -> ProductQuerySet:
+        """What shoppers may see: live products of approved, active vendors."""
+        from apps.accounts.models import UserRole, VendorStatus
+
+        return self.filter(
+            is_active=True,
+            status=ProductStatus.ACTIVE,
+            vendor__is_active=True,
+            vendor__status=VendorStatus.APPROVED,
+            vendor__user__is_active=True,
+            vendor__user__role=UserRole.VENDOR,
+        )
+
+    def with_effective_price(self) -> ProductQuerySet:
+        """Annotate the price shoppers pay now, for filtering and sorting.
+
+        ``effective_price_db`` and ``discount_percent_db`` are the SQL twins
+        of :attr:`Product.effective_price` and :attr:`Product.discount_percent`.
+        """
+        now = timezone.now()
+        discounted = models.Q(discounted_price__isnull=False) & (
+            models.Q(discount_start__isnull=True) | models.Q(discount_start__lte=now)
+        ) & (
+            models.Q(discount_end__isnull=True) | models.Q(discount_end__gte=now)
+        )
+        price = models.DecimalField(max_digits=12, decimal_places=2)
+        return self.annotate(
+            effective_price_db=models.Case(
+                models.When(discounted, then=models.F("discounted_price")),
+                default=models.F("base_price"),
+                output_field=price,
+            ),
+        ).annotate(
+            discount_percent_db=models.ExpressionWrapper(
+                (models.F("base_price") - models.F("effective_price_db"))
+                * 100.0 / models.F("base_price"),
+                output_field=models.FloatField(),
+            ),
+        )
+
+    def for_cards(self) -> ProductQuerySet:
+        """Load everything a product card shows, whatever the page size."""
+        return self.select_related(
+            "brand", "category", "category__parent", "vendor", "vendor__user",
+        ).prefetch_related("images")
+
+
+class ActiveProductManager(ActiveManager.from_queryset(ProductQuerySet)):
+    """``Product.objects`` -- hides soft-deleted rows."""
+
+
+class AllProductManager(AllObjectsManager.from_queryset(ProductQuerySet)):
+    """``Product.all_objects`` -- every row."""
 
 
 class Product(TimeStampedModel):
@@ -152,7 +212,10 @@ class Product(TimeStampedModel):
     # description (C). Recomputed in ``Product.save`` via a single
     # ``SearchVector`` update so the GIN index always reflects the
     # latest text. Null when the row has not been indexed yet.
-    search_vector = SearchVectorField(null=True, blank=True)
+    search_vector = SearchVectorField(null=True, blank=True, editable=False)
+
+    objects = ActiveProductManager()
+    all_objects = AllProductManager()
 
     class Meta:
         verbose_name = _("Product")
@@ -179,37 +242,27 @@ class Product(TimeStampedModel):
     # Pricing helpers
     # ------------------------------------------------------------------
     def is_discount_active(self) -> bool:
-        """True iff a discount window exists and is currently in effect."""
+        """True iff a discounted price is set and its window is open now.
+
+        A missing start or end leaves that side of the window open.
+        """
         if self.discounted_price is None:
             return False
-        if self.discount_start and self.discount_end:
-            from django.utils import timezone
-            now = timezone.now()
-            return self.discount_start <= now <= self.discount_end
-        if self.discount_start:
-            from django.utils import timezone
-            return self.discount_start <= timezone.now()
-        if self.discount_end:
-            from django.utils import timezone
-            return timezone.now() <= self.discount_end
-        return True  # discount price set but no window => always on
+        now = timezone.now()
+        return (self.discount_start is None or self.discount_start <= now) and (
+            self.discount_end is None or now <= self.discount_end
+        )
 
     @property
     def effective_price(self) -> Decimal:
         """Display price honouring the active discount window."""
-        if self.is_discount_active() and self.discounted_price is not None:
-            return self.discounted_price
-        return self.base_price
+        return self.discounted_price if self.is_discount_active() else self.base_price
 
     @property
     def discount_percent(self) -> int:
-        if (
-            self.discounted_price is None
-            or self.discounted_price >= self.base_price
-        ):
-            return 0
-        delta = self.base_price - self.discounted_price
-        return int((delta / self.base_price) * Decimal(100))
+        """Whole percent off right now; 0 outside the discount window."""
+        saved = self.base_price - self.effective_price
+        return int(saved / self.base_price * 100) if saved > 0 else 0
 
     @property
     def is_in_stock(self) -> bool:
@@ -238,13 +291,36 @@ class Product(TimeStampedModel):
         return StockStatus.IN_STOCK
 
     @property
-    def is_purchasable(self) -> bool:
-        """A product is purchasable iff it is ACTIVE, soft-active and in stock."""
+    def is_on_sale_to_public(self) -> bool:
+        """Python twin of :meth:`ProductQuerySet.public`."""
+        from apps.accounts.models import UserRole, VendorStatus
+
+        vendor = self.vendor
         return (
             self.is_active
             and self.status == ProductStatus.ACTIVE
-            and self.is_in_stock
+            and vendor.is_active
+            and vendor.status == VendorStatus.APPROVED
+            and vendor.user.is_active
+            and vendor.user.role == UserRole.VENDOR
         )
+
+    @property
+    def is_purchasable(self) -> bool:
+        """On sale to the public, and in stock."""
+        return self.is_on_sale_to_public and self.is_in_stock
+
+    @property
+    def primary_image_file(self):
+        """The thumbnail of the main picture, or ``None``.
+
+        Reads ``images.all()`` so a prefetch is reused; filtering here
+        would cost a query per product.
+        """
+        images = [img for img in self.images.all() if img.is_active and img.image]
+        if not images:
+            return None
+        return min(images, key=lambda img: (not img.is_primary, img.display_order)).small
 
     # ------------------------------------------------------------------
     # Slug auto-gen with collision handling
@@ -263,34 +339,25 @@ class Product(TimeStampedModel):
                 slug = "%s-%d" % (base, i)
             self.slug = slug
         super().save(*args, **kwargs)
-        # Module 11: keep the GIN-indexed ``search_vector`` in sync.
-        # Performed as a single ``SearchVector(...)`` UPDATE so the
-        # weighted vectors (A=name, B=short_description, C=description)
-        # recompute in the database and the index reflects the latest
-        # text. Silently no-ops on non-Postgres databases.
-        self._refresh_search_vector()
+        changed = kwargs.get("update_fields")
+        if changed is None or {"name", "short_description", "description"} & set(changed):
+            self._refresh_search_vector()
 
     def _refresh_search_vector(self) -> None:
-        """Recompute ``search_vector`` via a single UPDATE (Module 11).
+        """Recompute ``search_vector`` in the database (Module 11).
 
-        Imported lazily to avoid a circular import on models import
-        (django.contrib.postgres.search pulls in DB machinery the
-        settings layer only loads when it sees the schema).
+        Only PostgreSQL has full-text search. The test suite may run on
+        SQLite, where search falls back to plain substring matching.
         """
-        try:
-            from django.contrib.postgres.search import SearchVector
-        except Exception:  # noqa: BLE001 -- only absent on non-PG
+        if connections[self._state.db].vendor != "postgresql":
             return
-        try:
-            Product.all_objects.filter(pk=self.pk).update(
-                search_vector=(
-                    SearchVector("name", weight="A")
-                    + SearchVector("short_description", weight="B")
-                    + SearchVector("description", weight="C")
-                ),
-            )
-        except Exception:  # noqa: BLE001 -- never block a save on vector
-            pass
+        Product.all_objects.filter(pk=self.pk).update(
+            search_vector=(
+                SearchVector("name", weight="A")
+                + SearchVector("short_description", weight="B")
+                + SearchVector("description", weight="C")
+            ),
+        )
 
 
 class ProductImage(TimeStampedModel):
@@ -302,10 +369,14 @@ class ProductImage(TimeStampedModel):
         on_delete=models.CASCADE,
         related_name="images",
     )
-    image = models.ImageField(
+    image = WebImageField(
         _("image"),
         upload_to=_product_image_path,
         validators=[ImageValidator(max_size_mb=8)],
+    )
+    # For cards and lists, made from ``image``.
+    thumbnail = WebImageField(
+        _("thumbnail"), upload_to=_product_image_path, max_side=640, blank=True, editable=False,
     )
     alt_text = models.CharField(_("alt text"), max_length=200, blank=True)
     display_order = models.PositiveSmallIntegerField(_("display order"), default=0)
@@ -331,6 +402,16 @@ class ProductImage(TimeStampedModel):
     def __str__(self) -> str:  # pragma: no cover
         return "%s <%s>" % (self.product_id, self.image.name)
 
+    def save(self, *args, **kwargs):
+        if self.image and not self.image._committed:  # a new upload
+            self.thumbnail = File(self.image.file, self.image.name)
+        super().save(*args, **kwargs)
+
+    @property
+    def small(self):
+        """The thumbnail, or the picture itself if there is none yet."""
+        return self.thumbnail or self.image
+
 
 class PriceHistory(TimeStampedModel):
     """Append-only log of price changes."""
@@ -354,3 +435,28 @@ class PriceHistory(TimeStampedModel):
 
     def __str__(self) -> str:  # pragma: no cover
         return "%s @ %s" % (self.product_id, self.recorded_at.isoformat())
+
+
+class StockAlert(models.Model):
+    """A customer who wants one email when a sold-out product is back.
+
+    The row is deleted once the email is sent (see ``apps.products.tasks``).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="stock_alerts",
+    )
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="stock_alerts")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Stock alert"
+        verbose_name_plural = "Stock alerts"
+        ordering = ("created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=("user", "product"), name="uniq_stock_alert"),
+        ]
+
+    def __str__(self) -> str:  # pragma: no cover
+        return f"StockAlert<{self.user_id}, {self.product_id}>"

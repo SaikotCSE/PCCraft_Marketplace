@@ -18,8 +18,8 @@ import logging
 
 from django.db.models import Count
 
-from apps.orders.models import OrderItem, OrderStatus
-from apps.recommendations.cache import cached_list
+from apps.orders.models import OrderItem, OrderItemStatus, OrderStatus
+from apps.recommendations.cache import MAX_ITEMS, cached_list
 from apps.recommendations.engine import RecommendationStrategy
 from apps.recommendations.models import ProductView
 from apps.recommendations.strategies.trending import TrendingStrategy
@@ -69,11 +69,8 @@ class PersonalizedStrategy(RecommendationStrategy):
                 if len(user_vector) < COLD_START_MIN_DISTINCT:
                     # Cold start → fall back to global trending.
                     return TrendingStrategy().get_recommendations(
-                        context={"user_id": user_id}, limit=limit,
+                        context={}, limit=MAX_ITEMS,
                     )
-
-                if not user_vector:
-                    return []
 
                 # 2. neighbor_users = users sharing ≥2 product_ids with the vector.
                 #    Use OrderItem to derive the neighbor set.
@@ -100,7 +97,7 @@ class PersonalizedStrategy(RecommendationStrategy):
                 ]
                 if not neighbors:
                     return TrendingStrategy().get_recommendations(
-                        context={"user_id": user_id}, limit=limit,
+                        context={}, limit=MAX_ITEMS,
                     )
 
                 # 3. neighbor_products = products ordered by neighbors not in user_vector.
@@ -112,14 +109,15 @@ class PersonalizedStrategy(RecommendationStrategy):
                         is_active=True,
                         product__isnull=False,
                     )
+                    .exclude(item_status=OrderItemStatus.CANCELLED)
                     .exclude(product_id__in=list(user_vector))
                     .values("product_id")
                     .annotate(c=Count("order__user_id", distinct=True))
-                    .order_by("-c")[:limit]
+                    .order_by("-c")[:MAX_ITEMS]
                 )
                 return [row["product_id"] for row in neighbor_orders]
             except Exception:  # noqa: BLE001 -- spec: never raise
                 logger.exception("PersonalizedStrategy failed user_id=%s", user_id)
                 return []
 
-        return cached_list(cache_key, CACHE_TTL_SECONDS, _compute)
+        return cached_list(cache_key, CACHE_TTL_SECONDS, _compute)[:limit]

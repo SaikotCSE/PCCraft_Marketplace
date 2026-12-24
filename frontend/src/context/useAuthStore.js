@@ -1,19 +1,15 @@
-// useAuthStore — Zustand store for the authenticated user + JWT pair.
+// useAuthStore — Zustand store for the authenticated user + access token.
 //
 // Contract with axiosInstance:
-//   - axiosInstance imports `getAccessToken`, `getRefreshToken`,
-//     `setTokens`, `clearAuth` from this module.
-//   - It does NOT subscribe to the store (no React re-renders for token
-//     rotation). The store is updated whenever authService.login /
-//     refresh / logout succeed, so the next request sees fresh tokens.
+//   - axiosInstance reads the access token with `getState()` and calls
+//     `refreshSession` when the API answers 401.
 //
 // Persistence:
-//   - access_token + refresh_token live in localStorage under
-//     STORAGE_KEYS.ACCESS_TOKEN / REFRESH_TOKEN.
-//   - user is stored under STORAGE_KEYS.USER (so the navbar can render
-//     a name before /profile loads).
-//   - On store creation we hydrate from storage; if either token is
-//     missing we treat the user as anonymous.
+//   - The access token and the user record live in localStorage (the latter
+//     so the navbar can render a name before /profile loads). Without a
+//     token the user is anonymous.
+//   - The refresh token is in a cookie that no script can read; the browser
+//     sends it along with `refreshSession` and `logout`.
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 
@@ -21,15 +17,20 @@ import { authService } from '@services/authService';
 import { tokenStorage } from '@services/tokenStorage';
 import { STORAGE_KEYS } from '@utils/constants';
 
-const initialTokens = tokenStorage.read();
+const SESSION_KEYS = [STORAGE_KEYS.ACCESS_TOKEN, STORAGE_KEYS.USER];
+
+let pendingRefresh = null;
+
+/** Run `task` while no other tab refreshes; older browsers just run it. */
+const withRefreshLock = async (task) =>
+  navigator.locks ? navigator.locks.request('pccraft.refresh', task) : task();
 
 export const useAuthStore = create(
   subscribeWithSelector((set, get) => ({
     // ----- state -----
     user: tokenStorage.readUser(),
-    accessToken: initialTokens.accessToken || null,
-    refreshToken: initialTokens.refreshToken || null,
-    isAuthenticated: Boolean(initialTokens.accessToken),
+    accessToken: tokenStorage.readToken(),
+    isAuthenticated: Boolean(tokenStorage.readToken()),
     // `role` is intentionally a computed alias for `user.role` — not a
     // separate field. Storing it independently used to let it go stale
     // (e.g. localStorage said `customer` while the server had promoted
@@ -48,17 +49,13 @@ export const useAuthStore = create(
     isVerified: () => Boolean(get().user?.is_verified),
 
     // ----- mutators -----
-    /**
-     * Persist a fresh token pair + user record.
-     * Called by login, register, and refresh flows.
-     */
-    setAuth: ({ user, access, refresh }) => {
-      tokenStorage.write({ accessToken: access, refreshToken: refresh });
+    /** Persist a new session. Called by login and email verification. */
+    setAuth: ({ user, access }) => {
+      tokenStorage.writeToken(access);
       tokenStorage.writeUser(user);
       set({
         user,
         accessToken: access,
-        refreshToken: refresh,
         isAuthenticated: Boolean(access),
         // Always derive from the user blob so role can never go stale
         // relative to the server-authoritative user record.
@@ -95,23 +92,18 @@ export const useAuthStore = create(
       });
     },
 
-    /** Update tokens after a successful refresh. */
-    setTokens: ({ access, refresh }) => {
-      tokenStorage.write({ accessToken: access, refreshToken: refresh });
-      set({
-        accessToken: access,
-        refreshToken: refresh || get().refreshToken,
-        isAuthenticated: Boolean(access),
-      });
+    /** Use a new access token for the same user. */
+    setToken: (access) => {
+      tokenStorage.writeToken(access);
+      set({ accessToken: access, isAuthenticated: Boolean(access) });
     },
 
-    /** Wipe tokens + user. Used on logout and unrecoverable refresh failure. */
+    /** Wipe token + user. Used on logout and unrecoverable refresh failure. */
     clearAuth: () => {
       tokenStorage.clear();
       set({
         user: null,
         accessToken: null,
-        refreshToken: null,
         isAuthenticated: false,
         role: null,
         error: null,
@@ -160,34 +152,62 @@ export const useAuthStore = create(
     },
 
     logout: async () => {
-      const { refreshToken } = get();
       // authService.logout is best-effort — never throws — so a flaky
       // backend can't keep the user stuck on a spinner.
-      if (refreshToken) await authService.logout(refreshToken);
+      await authService.logout();
       get().clearAuth();
     },
 
     /**
-     * Silent refresh on app init. Called from <App /> once on mount
-     * when we have a refresh token in storage but no (or stale) access
-     * token. Returns true if we recovered a usable access token.
+     * Get a new access token, and the current user record with it. Returns
+     * the token, or null when that failed.
+     *
+     * Each refresh replaces the session cookie, so two must never run at the
+     * same time: callers in this tab share one request, and a lock keeps
+     * other tabs waiting. Whoever gets the lock second finds the new token
+     * in storage and uses that.
+     * @param {string} [stale]  the token that didn't work
      */
-    silentRefresh: async () => {
-      const { refreshToken } = get();
-      if (!refreshToken) return false;
-      try {
-        const data = await authService.refreshToken(refreshToken);
-        const payload = data?.data || data;
-        get().setTokens({
-          access: payload.access,
-          refresh: payload.refresh ?? refreshToken,
-        });
-        if (payload.user) get().setUser(payload.user);
-        return true;
-      } catch {
-        get().clearAuth();
-        return false;
-      }
+    refreshSession: (stale = get().accessToken) => {
+      pendingRefresh ??= withRefreshLock(async () => {
+        const stored = tokenStorage.readToken();
+        if (stored && stored !== stale) {
+          get().syncFromStorage();
+          return stored;
+        }
+        try {
+          const { access, user } = await authService.refreshSession();
+          get().setToken(access);
+          get().setUser(user);
+          return access;
+        } catch (err) {
+          // Only a refusal ends the session. Being offline or a server
+          // error says nothing about the token.
+          if ([400, 401, 403].includes(err.response?.status)) get().clearAuth();
+          return null;
+        }
+      }).finally(() => {
+        pendingRefresh = null;
+      });
+      return pendingRefresh;
+    },
+
+    /** Take over what another tab stored: a new token, a login or a logout. */
+    syncFromStorage: () => {
+      const accessToken = tokenStorage.readToken();
+      const user = tokenStorage.readUser();
+      set({
+        user,
+        accessToken,
+        isAuthenticated: Boolean(accessToken),
+        role: user?.role ?? null,
+      });
+    },
+
+    changePassword: async (payload) => {
+      const data = await authService.changePassword(payload);
+      get().setToken(data.access);
+      return data;
     },
 
     refreshProfile: async () => {
@@ -197,8 +217,7 @@ export const useAuthStore = create(
         get().setUser(user);
         return user;
       } catch {
-        // 401 here means the access token is dead AND refresh failed —
-        // axiosInstance already redirected to /login. Nothing to do.
+        // The request already reported its own error.
         return null;
       }
     },
@@ -223,7 +242,7 @@ export const useAuthStore = create(
     },
 
     /**
-     * POST /auth/verify-email/ — submit the 6-digit code, get tokens back
+     * POST /auth/verify-email/ — submit the 6-digit code, get a session back
      * and authenticate the user in-place. The component calling this is
      * responsible for advancing the UI to the "DONE" step.
      * @param {{ email: string, code: string }} payload
@@ -234,14 +253,7 @@ export const useAuthStore = create(
       try {
         const data = await authService.verifyOtp(payload);
         const body = data?.data || data;
-        // server shape: {access, refresh, user}
-        if (body?.access) {
-          get().setAuth({
-            user: body.user,
-            access: body.access,
-            refresh: body.refresh,
-          });
-        }
+        if (body?.access) get().setAuth(body);
         return body?.user || null;
       } catch (err) {
         const apiError = err.response?.data?.error;
@@ -276,14 +288,13 @@ export const useAuthStore = create(
   }))
 );
 
-// ----- non-React accessors for axiosInstance -----
-// These avoid the `useAuthStore.getState()` hop in the hot request path
-// and keep the store import surface narrow for the HTTP layer.
-export const getAccessToken = () => useAuthStore.getState().accessToken;
-export const getRefreshToken = () => useAuthStore.getState().refreshToken;
-export const getSessionUser = () => useAuthStore.getState().user;
+// Keep every open tab in the same session.
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === null || SESSION_KEYS.includes(event.key)) {
+      useAuthStore.getState().syncFromStorage();
+    }
+  });
+}
 
 export default useAuthStore;
-
-// Re-export the storage key constants for convenience.
-export { STORAGE_KEYS };

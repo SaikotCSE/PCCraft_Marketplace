@@ -1,0 +1,11 @@
+target-version = "py312"
+
+[lint]
+select = ["B", "C4", "DJ", "E4", "E7", "E9", "F", "I", "PERF", "PIE", "SIM", "UP"]
+ignore = [
+    "SIM102", "SIM108", # shorter isn't always clearer
+    "UP031", # "%s" % value is the style of this code base
+]
+
+[lint.isort]
+known-first-party = ["apps", "config"]

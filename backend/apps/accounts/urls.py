@@ -14,6 +14,8 @@ from apps.accounts.views import (
     CustomerRegisterView,
     LoginView,
     LogoutView,
+    PasswordResetConfirmView,
+    PasswordResetRequestView,
     ProfileView,
     ResendOTPView,
     TokenRefreshView,
@@ -49,6 +51,16 @@ urlpatterns: list = [
         "change-password/",
         ChangePasswordView.as_view(),
         name="change-password",
+    ),
+    path(
+        "password/reset/",
+        PasswordResetRequestView.as_view(),
+        name="password-reset",
+    ),
+    path(
+        "password/reset/confirm/",
+        PasswordResetConfirmView.as_view(),
+        name="password-reset-confirm",
     ),
     path(
         "token/refresh/",

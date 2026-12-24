@@ -1,62 +1,74 @@
-// Stepper — horizontal 4-step progress indicator.
+// Stepper — horizontal progress indicator.
 //
-// Shows numbered circles for each step, with the active step highlighted
-// in accent color, completed steps filled, and future steps muted. Renders
-// labels below each circle; collapses labels on narrow screens.
+//   steps        [{ title, subtitle? }]
+//   currentStep  counted from 1; past the last one means all done
+//
+// Every step gets the same width, with the circles on one line. On phones
+// there is no room for the labels, so the current step is named underneath.
 import { Check } from 'lucide-react';
 import { cn } from '@/utils/cn';
 
 export default function Stepper({ steps, currentStep }) {
+  const shown = Math.min(Math.max(currentStep, 1), steps.length);
+
   return (
     <nav aria-label="Progress" className="w-full">
-      <ol className="flex items-center justify-between gap-2">
+      <ol className="flex items-start">
         {steps.map((step, idx) => {
           const stepNum = idx + 1;
           const isCompleted = stepNum < currentStep;
           const isActive = stepNum === currentStep;
           return (
-            <li key={step.title} className="flex flex-1 items-center">
-              <div className="flex flex-col items-center">
-                <div
+            <li
+              key={step.title}
+              aria-current={isActive ? 'step' : undefined}
+              className="relative flex min-w-0 flex-1 flex-col items-center px-1"
+            >
+              {idx > 0 && (
+                <span
+                  aria-hidden="true"
                   className={cn(
-                    'grid h-9 w-9 place-items-center rounded-full border-2 text-sm font-semibold transition-colors',
-                    isCompleted && 'border-success bg-success text-primary-900',
-                    isActive && 'border-accent-500 bg-accent-500 text-primary-900',
-                    !isCompleted && !isActive && 'border-surface-300 bg-surface-100 text-text-secondary',
-                  )}
-                  aria-current={isActive ? 'step' : undefined}
-                >
-                  {isCompleted ? <Check className="h-4 w-4" /> : stepNum}
-                </div>
-                <div className="mt-2 hidden text-center sm:block">
-                  <p
-                    className={cn(
-                      'text-xs font-medium',
-                      isActive ? 'text-text-primary' : 'text-text-secondary',
-                    )}
-                  >
-                    {step.title}
-                  </p>
-                  {step.subtitle && (
-                    <p className="mt-0.5 text-[10px] uppercase tracking-wider text-text-secondary">
-                      {step.subtitle}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {idx < steps.length - 1 && (
-                <div
-                  className={cn(
-                    'mx-2 h-0.5 flex-1 transition-colors',
-                    stepNum < currentStep ? 'bg-success' : 'bg-surface-300',
+                    'absolute right-[calc(50%+1.5rem)] top-[17px] h-0.5 w-[calc(100%-3rem)] transition-colors',
+                    stepNum <= currentStep ? 'bg-success' : 'bg-surface-300',
                   )}
                 />
               )}
+              <span
+                className={cn(
+                  'grid h-9 w-9 place-items-center rounded-full border-2 text-sm font-semibold transition-colors',
+                  isCompleted && 'border-success bg-success text-primary-900',
+                  isActive && 'border-accent-500 bg-accent-500 text-white',
+                  !isCompleted && !isActive && 'border-surface-300 bg-surface-100 text-text-secondary',
+                )}
+              >
+                {isCompleted ? <Check className="h-4 w-4" aria-hidden="true" /> : stepNum}
+              </span>
+              <span className="mt-2 hidden text-center sm:block">
+                <span
+                  className={cn(
+                    'block text-xs font-medium',
+                    isActive ? 'text-text-primary' : 'text-text-secondary',
+                  )}
+                >
+                  {step.title}
+                </span>
+                {step.subtitle && (
+                  <span className="mt-0.5 block text-[10px] uppercase tracking-wider text-text-secondary">
+                    {step.subtitle}
+                  </span>
+                )}
+              </span>
             </li>
           );
         })}
       </ol>
+      <p className="mt-3 text-center text-sm sm:hidden">
+        <span className="font-medium text-text-primary">{steps[shown - 1].title}</span>
+        <span className="text-text-secondary">
+          {' '}
+          · step {shown} of {steps.length}
+        </span>
+      </p>
     </nav>
   );
 }

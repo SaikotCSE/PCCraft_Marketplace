@@ -1,10 +1,9 @@
 // WishlistPage — saved products in a responsive grid.
 //
-// Hydrates from the server on mount + auth changes. Anonymous users
-// see a friendly login CTA. Empty authenticated lists see the empty
-// state with a CTA to the catalog.
+// Visitors see what this browser remembers and are invited to sign in,
+// which moves those rows to their account (see useWishlistStore).
 import { useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { Heart } from 'lucide-react';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
@@ -19,40 +18,17 @@ const WishlistPage = () => {
   usePageTitle('Wishlist · PCCraft');
 
   const items = useWishlistStore((s) => s.items);
-  const productIds = useWishlistStore((s) => s.productIds);
   const isLoading = useWishlistStore((s) => s.isLoading);
   const fetch = useWishlistStore((s) => s.fetch);
   const error = useWishlistStore((s) => s.error);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const navigate = useNavigate();
 
   useEffect(() => {
-    if (isAuthenticated) fetch().catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAuthenticated]);
+    fetch().catch(() => {}); // shown through `error`
+  }, [fetch]);
 
-  if (!isAuthenticated) {
-    return (
-      <section className="mx-auto max-w-3xl px-4 py-16 sm:px-6 lg:px-8">
-        <EmptyState
-          icon={Heart}
-          title="Sign in to see your wishlist"
-          description="Save products you love and pick up where you left off on any device."
-          actionLabel="Log in"
-          onAction={() => {
-            window.location.assign(paths.login());
-          }}
-        />
-        <p className="mt-6 text-center text-sm text-text-secondary">
-          New here?{' '}
-          <Link to={paths.register()} className="text-accent-500 hover:text-accent-600">
-            Create an account
-          </Link>
-        </p>
-      </section>
-    );
-  }
-
-  const isEmpty = !isLoading && items.length === 0 && productIds.length === 0;
+  const isEmpty = !isLoading && items.length === 0;
 
   return (
     <section className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
@@ -62,8 +38,19 @@ const WishlistPage = () => {
             Your wishlist
           </h1>
           <p className="mt-1 text-sm text-text-secondary">
-            {productIds.length || items.length} saved product
-            {(productIds.length || items.length) === 1 ? '' : 's'}.
+            {items.length} saved product{items.length === 1 ? '' : 's'}.
+            {!isAuthenticated && items.length > 0 && (
+              <>
+                {' '}
+                <Link
+                  to={`${paths.login()}?next=${paths.wishlist()}`}
+                  className="text-accent-500 hover:text-accent-600"
+                >
+                  Sign in
+                </Link>{' '}
+                to keep them on every device.
+              </>
+            )}
           </p>
         </div>
         <Link
@@ -75,7 +62,7 @@ const WishlistPage = () => {
       </div>
 
       {error && (
-        <p className="mb-4 rounded-md border border-danger/30 bg-danger/10 px-4 py-2 text-sm text-danger">
+        <p className="mb-4 rounded-md border border-danger/30 bg-danger/10 px-4 py-2 text-sm text-danger-700">
           {error}
         </p>
       )}
@@ -97,14 +84,12 @@ const WishlistPage = () => {
           title="Nothing saved yet"
           description="Tap the heart icon on any product to save it for later."
           actionLabel="Find products you love"
-          onAction={() => {
-            window.location.assign(paths.products());
-          }}
+          onAction={() => navigate(paths.products())}
         />
       ) : (
         <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {items.map((item) => (
-            <li key={item.id || item.product?.id || item.product_id}>
+            <li key={item.id}>
               <WishlistCard item={item} />
             </li>
           ))}

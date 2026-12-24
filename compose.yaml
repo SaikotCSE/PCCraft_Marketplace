@@ -1,0 +1,117 @@
+# The whole shop on one server. docs/deployment.md explains the steps:
+#
+#   docker compose --env-file backend/.env up -d --build
+name: pccraft
+
+x-backend: &backend
+  build: ./backend
+  image: pccraft-backend
+  env_file: backend/.env
+  environment:
+    DJANGO_ENV: production
+    DJANGO_ALLOWED_HOSTS: ${SITE_ADDRESS:-localhost}
+    FRONTEND_URL: https://${SITE_ADDRESS:-localhost}
+    DJANGO_ADMIN_PATH: django-admin/
+    DB_HOST: db
+    DB_PORT: "5432"
+    REDIS_URL: redis://redis:6379/0
+    CACHE_URL: redis://redis:6379/1
+    CELERY_TASK_ALWAYS_EAGER: "False"
+    # Caddy is the one proxy in front.
+    NUM_PROXIES: "1"
+  volumes:
+    - media:/app/media
+    - private:/app/private
+    - static:/app/staticfiles
+  restart: unless-stopped
+
+x-after-setup: &after-setup
+  setup:
+    condition: service_completed_successfully
+
+services:
+  web:
+    build: ./frontend
+    image: pccraft-web
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - media:/srv/media:ro
+      - static:/srv/static:ro
+      - certificates:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    <<: *backend
+    depends_on: *after-setup
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+
+  worker:
+    <<: *backend
+    command: celery -A config worker -l info --concurrency 2
+    depends_on: *after-setup
+
+  beat:
+    <<: *backend
+    command: celery -A config beat -l info --schedule /tmp/celerybeat-schedule
+    depends_on: *after-setup
+
+  # Runs once at every start, before the others.
+  setup:
+    <<: *backend
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${DB_NAME:-pccraft}
+      POSTGRES_USER: ${DB_USER:-pccraft}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in backend/.env}
+    volumes:
+      - database:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - queue:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  database:
+  queue:
+  media:
+  private:
+  static:
+  certificates:

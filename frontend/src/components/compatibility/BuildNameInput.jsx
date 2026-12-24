@@ -95,7 +95,7 @@ const BuildNameInput = ({ className = '' }) => {
         type="button"
         onClick={cancel}
         aria-label="Cancel rename"
-        className="rounded-md p-1.5 text-text-secondary hover:bg-surface-100 hover:text-danger"
+        className="rounded-md p-1.5 text-text-secondary hover:bg-surface-100 hover:text-danger-700"
       >
         <X className="h-4 w-4" />
       </button>

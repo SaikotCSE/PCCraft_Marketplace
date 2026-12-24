@@ -86,7 +86,7 @@ class AdminCategoryCollectionView(APIView):
         )
         paginator = self.pagination_class()
         page = paginator.paginate_queryset(qs, request, view=self)
-        data = CategoryAdminListSerializer(page, many=True).data
+        data = CategoryAdminListSerializer(page, many=True, context={"request": request}).data
         return paginator.get_paginated_response(data)
 
     def post(self, request: Request) -> Response:
@@ -113,7 +113,7 @@ class AdminCategoryCollectionView(APIView):
             category.pk, request.user.pk,
         )
         return api_response(
-            data=CategoryAdminDetailSerializer(category).data,
+            data=CategoryAdminDetailSerializer(category, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -132,7 +132,7 @@ class AdminCategoryDetailView(APIView):
         except CategoryAdminServiceError as exc:
             return _service_error(exc)
         return api_response(
-            data=CategoryAdminDetailSerializer(category).data,
+            data=CategoryAdminDetailSerializer(category, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -165,7 +165,7 @@ class AdminCategoryDetailView(APIView):
             category.pk, request.user.pk,
         )
         return api_response(
-            data=CategoryAdminDetailSerializer(category).data,
+            data=CategoryAdminDetailSerializer(category, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 
@@ -211,7 +211,7 @@ class AdminCategoryRestoreView(APIView):
             category.pk, request.user.pk,
         )
         return api_response(
-            data=CategoryAdminDetailSerializer(category).data,
+            data=CategoryAdminDetailSerializer(category, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
 

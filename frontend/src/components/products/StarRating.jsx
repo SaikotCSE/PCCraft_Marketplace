@@ -29,6 +29,8 @@ const StarRating = ({
   const interactive = Boolean(onChange) && !readOnly;
   const [hover, setHover] = useState(null);
   const displayed = interactive && hover !== null ? hover : value;
+  // Read-only stars also sit inside links, where a button isn't allowed.
+  const Tag = interactive ? 'button' : 'span';
   const sizeCls = SIZE_CLASSES[size] || SIZE_CLASSES.md;
 
   return (
@@ -43,22 +45,17 @@ const StarRating = ({
         // Visual fill: 1 = full, 0 = empty, fractional via width.
         const fill = Math.max(0, Math.min(1, displayed - i));
         return (
-          <button
-            // eslint-disable-next-line react/no-array-index-key
+          <Tag
             key={i}
-            type="button"
-            disabled={!interactive}
-            tabIndex={interactive ? 0 : -1}
-            aria-label={`${starValue} star${starValue === 1 ? '' : 's'}`}
-            aria-pressed={interactive ? value === starValue : undefined}
-            role={interactive ? 'radio' : undefined}
-            aria-checked={interactive ? value === starValue : undefined}
-            onMouseEnter={() => interactive && setHover(starValue)}
-            onClick={() => {
-              if (!interactive) return;
-              // Click same star twice → deselect to 0
-              onChange(value === starValue ? 0 : starValue);
-            }}
+            {...(interactive && {
+              type: 'button',
+              role: 'radio',
+              'aria-checked': value === starValue,
+              'aria-label': `${starValue} star${starValue === 1 ? '' : 's'}`,
+              onMouseEnter: () => setHover(starValue),
+              // Clicking the same star twice clears the rating.
+              onClick: () => onChange(value === starValue ? 0 : starValue),
+            })}
             className={cn(
               'relative inline-flex p-0.5',
               interactive
@@ -85,7 +82,7 @@ const StarRating = ({
                 />
               </span>
             )}
-          </button>
+          </Tag>
         );
       })}
       {showValue && (

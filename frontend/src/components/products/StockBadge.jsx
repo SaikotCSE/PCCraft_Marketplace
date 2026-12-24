@@ -6,9 +6,9 @@
 import { STOCK_STATUS } from '@/utils/constants';
 
 const styles = {
-  IN_STOCK: 'bg-success/15 text-success',
-  LOW_STOCK: 'bg-warning/15 text-warning',
-  OUT_OF_STOCK: 'bg-danger/15 text-danger',
+  IN_STOCK: 'bg-success/15 text-success-700',
+  LOW_STOCK: 'bg-warning/15 text-warning-700',
+  OUT_OF_STOCK: 'bg-danger/15 text-danger-700',
 };
 
 const StockBadge = (props) => {
@@ -45,7 +45,7 @@ const StockBadge = (props) => {
 
   return (
     <span
-      className={`inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold ${cls} ${className}`}
+      className={`inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-semibold ${cls} ${className}`}
     >
       <span className="mr-1.5 inline-block h-1.5 w-1.5 rounded-full bg-current" />
       {label}

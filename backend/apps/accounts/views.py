@@ -10,7 +10,9 @@ Endpoints
 * ``POST   /api/v1/auth/register/vendor/``     ``VendorRegisterView``
 * ``POST   /api/v1/auth/login/``               ``LoginView``
 * ``POST   /api/v1/auth/logout/``              ``LogoutView``
-* ``POST   /api/v1/auth/token/refresh/``       ``TokenRefreshView``  (SimpleJWT built-in)
+* ``POST   /api/v1/auth/token/refresh/``       ``TokenRefreshView``
+* ``POST   /api/v1/auth/password/reset/``      ``PasswordResetRequestView``
+* ``POST   /api/v1/auth/password/reset/confirm/`` ``PasswordResetConfirmView``
 * ``POST   /api/v1/auth/verify-email/``        ``VerifyEmailView``
 * ``POST   /api/v1/auth/resend-otp/``          ``ResendOTPView``
 * ``GET    /api/v1/auth/profile/``             ``ProfileView``
@@ -23,18 +25,17 @@ import logging
 from typing import Any
 
 from django.contrib.auth import get_user_model
-from django.utils.translation import gettext_lazy as _
-
+from django.db.models import Count, Q
+from django.http import Http404
 from rest_framework import status
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.tokens import RefreshToken
-from rest_framework_simplejwt.exceptions import TokenError
 
-from apps.accounts.models import CustomUser, UserRole, VendorStatus
+from apps.accounts import session_cookie
+from apps.accounts.models import CustomUser, UserRole, VendorProfile, VendorStatus
 from apps.accounts.serializers import (
     AdminUserRoleChangeSerializer,
     AdminUserSerializer,
@@ -43,8 +44,9 @@ from apps.accounts.serializers import (
     ChangePasswordSerializer,
     CustomerRegisterSerializer,
     LoginSerializer,
+    PasswordResetConfirmSerializer,
+    PublicStoreSerializer,
     RequestOTPResendSerializer,
-    TokenResponseSerializer,
     UserProfileSerializer,
     VendorDocumentUploadSerializer,
     VendorProfileSerializer,
@@ -59,14 +61,18 @@ from apps.accounts.services import (
     VendorAdminService,
     VendorAdminServiceError,
 )
+from apps.accounts.tasks import notify_admins_new_vendor
+from apps.common.jobs import enqueue
 from apps.common.pagination import StandardResultsPagination
 from apps.common.permissions import IsAdmin, IsVendor
+from apps.common.request import client_ip
 from apps.common.response import api_response
 from apps.common.security import (
     AccountLockoutPolicy,
     LoginRateThrottle,
     OTPSendRateThrottle,
     OTPVerifyRateThrottle,
+    PasswordResetRateThrottle,
     RegisterRateThrottle,
     SecurityService,
 )
@@ -83,15 +89,27 @@ def _bad_request(code: str, message: str, fields: dict | None = None, status_cod
     return api_response(status=status_code, error=error)
 
 
+_AUTH_ERROR_STATUS = {
+    "unauthenticated": status.HTTP_401_UNAUTHORIZED,
+    "invalid_token": status.HTTP_401_UNAUTHORIZED,
+    "missing_token": status.HTTP_401_UNAUTHORIZED,
+    "account_disabled": status.HTTP_401_UNAUTHORIZED,
+    "role_mismatch": status.HTTP_403_FORBIDDEN,
+    "email_not_verified": status.HTTP_403_FORBIDDEN,
+    "resend_too_soon": status.HTTP_429_TOO_MANY_REQUESTS,
+}
+
+
+def _signed_in(tokens: dict[str, str], **data: Any) -> Response:
+    """Hand out a new session: in the body, and as a cookie for browsers."""
+    response = api_response(data={**data, **tokens})
+    session_cookie.write(response, tokens["refresh"])
+    return response
+
+
 def _service_error_to_response(exc: AuthServiceError) -> Response:
     """Translate an ``AuthServiceError`` into our envelope."""
-    status_code = (
-        status.HTTP_401_UNAUTHORIZED
-        if exc.code in {"unauthenticated", "invalid_token", "missing_token", "account_disabled"}
-        else status.HTTP_403_FORBIDDEN
-        if exc.code in {"role_mismatch", "email_not_verified"}
-        else status.HTTP_400_BAD_REQUEST
-    )
+    status_code = _AUTH_ERROR_STATUS.get(exc.code, status.HTTP_400_BAD_REQUEST)
     return _bad_request(exc.code, exc.message, fields=exc.fields or None, status_code=status_code)
 
 
@@ -141,9 +159,7 @@ class CustomerRegisterView(APIView):
             user.pk,
             not user.is_verified,
         )
-        # Email-verification gate (Module 1 hardening). The user is created
-        # with ``is_active=False`` and ``is_verified=False``; the OTP issued
-        # during register must be consumed before login is allowed.
+        # The OTP issued during register must be consumed before login.
         # ``requires_verification`` lets the frontend decide whether to
         # route to the standard "please sign in" page or flip into the
         # in-line verify-OTP step.
@@ -214,7 +230,7 @@ class VerifyEmailView(APIView):
 
     authentication_classes: list = []
     permission_classes = [AllowAny]
-    parser_classes = [JSONParser, FormParser]
+    parser_classes = [JSONParser]  # see session_cookie
     serializer_class = VerifyOTPSerializer
     throttle_classes = [OTPVerifyRateThrottle]
 
@@ -226,35 +242,19 @@ class VerifyEmailView(APIView):
                 "One or more fields failed validation.",
                 fields=serializer.errors,
             )
-        # Best-effort client IP for the audit field on the OTP row.
-        ip = None
-        try:
-            ip = request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip() or \
-                request.META.get("REMOTE_ADDR")
-        except Exception:  # pragma: no cover -- defensive
-            ip = None
-
         try:
             user, tokens = AuthService.verify_email(
                 email=serializer.validated_data["email"],
                 code=serializer.validated_data["code"],
-                ip_address=ip,
+                ip_address=client_ip(request),
             )
         except AuthServiceError as exc:
             return _service_error_to_response(exc)
 
-        body = {
-            "access": tokens["access"],
-            "refresh": tokens["refresh"],
-            "user": UserProfileSerializer(user).data,
-        }
-        # Re-use the login serializer just to validate the shape; we
-        # discard the instance because the response body is built above.
-        TokenResponseSerializer(body)
         logger.info(
             "views.verify_email ok user_id=%s role=%s", user.pk, user.role
         )
-        return api_response(data=body, status=status.HTTP_200_OK)
+        return _signed_in(tokens, user=UserProfileSerializer(user).data)
 
 
 class ResendOTPView(APIView):
@@ -294,11 +294,11 @@ class ResendOTPView(APIView):
                 email=serializer.validated_data["email"],
             )
         except AuthServiceError as exc:
-            # Map the security-sensitive "not_found" / "already_verified"
-            # to the same generic 200 so callers cannot enumerate.
+            # Hide "not_found" behind the same generic 200 so callers
+            # cannot enumerate accounts.
             # Genuine validation errors still propagate to keep the
             # "resend_too_soon" message visible to the user.
-            if exc.code in {"not_found", "already_verified"}:
+            if exc.code == "not_found":
                 logger.info(
                     "views.resend_otp silenced code=%s email=%s",
                     exc.code,
@@ -325,200 +325,95 @@ class LoginView(APIView):
     On success returns ``{access, refresh, user}`` so the frontend's
     ``useAuthStore.setAuth`` can be called directly.
 
-    Module 9 adds:
-      * ``LoginRateThrottle`` -- 5 attempts/min per (email, ip).
-      * ``AccountLockoutPolicy`` -- 5 failures → 15-min lockout.
-      * ``LoginAttempt`` row written on every attempt (success or
-        failure) -- surfaced on the admin "Login attempts" page.
+    Every attempt leaves a ``LoginAttempt`` row. Wrong passwords count
+    towards the lockout (5 failures lock the account for 15 minutes);
+    attempts while locked don't, or an attacker could keep the lock alive
+    forever. Neither do attempts where the password was right.
     """
 
     authentication_classes: list = []
     permission_classes = [AllowAny]
+    parser_classes = [JSONParser]  # see session_cookie
     serializer_class = LoginSerializer
     throttle_classes = [LoginRateThrottle]
 
     def post(self, request: Request) -> Response:
-        email_raw = (request.data.get("email") or "").strip().lower()
-
-        # Lockout check FIRST so we never even attempt to validate the
-        # password on a locked account. This is what blocks brute force
-        # attempts while still being cheap.
-        if email_raw:
-            try:
-                candidate = User.all_objects.get(email__iexact=email_raw)
-            except User.DoesNotExist:
-                candidate = None
-            if candidate is not None and AccountLockoutPolicy.is_locked(candidate):
-                SecurityService.record_login_attempt(
-                    email=email_raw,
-                    request=request,
-                    success=False,
-                    failure_reason="account_locked",
-                    user=candidate,
-                )
-                return _bad_request(
-                    "account_locked",
-                    "This account is temporarily locked due to repeated "
-                    "failed login attempts. Please try again in a few minutes.",
-                    status_code=status.HTTP_423_LOCKED,
-                )
-
         serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
-            # ``LoginSerializer`` uses ``simplejwt``'s ``self.fail()`` for
-            # both bad credentials ("no_active_account") and role-gate
-            # failures ("role_mismatch"). Both write under
-            # ``non_field_errors`` with a ``code`` attribute -- inspect
-            # the code to pick the right HTTP status.
-            non_field = serializer.errors.get("non_field_errors") or []
-            first_code = None
-            if isinstance(non_field, list) and non_field:
-                first_code = getattr(non_field[0], "code", None)
-            if first_code == "role_mismatch":
-                msg = (
-                    str(non_field[0]) if non_field else "Role mismatch."
-                )
-                # Bad role picks also count as a failed attempt against
-                # the account if the email resolves.
-                user_obj = None
-                if email_raw:
-                    try:
-                        user_obj = User.all_objects.get(email__iexact=email_raw)
-                    except User.DoesNotExist:
-                        user_obj = None
-                SecurityService.record_login_attempt(
-                    email=email_raw,
-                    request=request,
-                    success=False,
-                    failure_reason="role_mismatch",
-                    user=user_obj,
-                )
-                return _bad_request(
-                    "role_mismatch", msg,
-                    fields=serializer.errors,
-                    status_code=status.HTTP_403_FORBIDDEN,
-                )
-            if first_code == "email_not_verified":
-                # Module 1 hardening -- account exists & password is
-                # correct, but the user has not yet consumed the OTP
-                # emailed at signup. Frontend must route to the OTP
-                # step (and offer "resend code" / "use the same email
-                # to resend"). Re-registering with the same email is
-                # allowed -- the service layer upserts in place and
-                # issues a fresh code.
-                user_obj = None
-                if email_raw:
-                    try:
-                        user_obj = User.all_objects.get(email__iexact=email_raw)
-                    except User.DoesNotExist:
-                        user_obj = None
-                SecurityService.record_login_attempt(
-                    email=email_raw,
-                    request=request,
-                    success=False,
-                    failure_reason="email_not_verified",
-                    user=user_obj,
-                )
-                return _bad_request(
-                    "email_not_verified",
-                    str(non_field[0]) if non_field else (
-                        "Please verify your email before signing in."
-                    ),
-                    fields={"email": str(non_field[0])} if non_field else None,
-                    status_code=status.HTTP_403_FORBIDDEN,
-                )
-            if first_code == "no_active_account" or non_field:
-                msg = non_field[0] if non_field else "Invalid email or password."
-                # Resolve the user (if exists) so the lockout counter
-                # actually increments -- this is the brute-force hook.
-                lockout_user = None
-                if email_raw:
-                    try:
-                        lockout_user = User.all_objects.get(
-                            email__iexact=email_raw
-                        )
-                    except User.DoesNotExist:
-                        lockout_user = None
-                SecurityService.record_login_attempt(
-                    email=email_raw,
-                    request=request,
-                    success=False,
-                    failure_reason="bad_credentials",
-                    user=lockout_user,
-                )
-                return _bad_request(
-                    "unauthenticated",
-                    str(msg),
-                    fields=serializer.errors,
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                )
-            # Validation error on email/password format itself (not auth).
-            SecurityService.record_login_attempt(
-                email=email_raw,
-                request=request,
-                success=False,
-                failure_reason="validation_error",
-            )
             return _bad_request(
                 "validation_error",
                 "One or more fields failed validation.",
                 fields=serializer.errors,
             )
+        email = serializer.validated_data["email"].strip().lower()
+        candidate = User.all_objects.filter(email__iexact=email).first()
 
-        # ``LoginSerializer`` is a ``TokenObtainPairSerializer`` subclass;
-        # ``validate()`` returns the token dict and ``user`` lives on the
-        # serializer instance itself.
-        user = serializer.user
-        tokens = serializer.validated_data
-        body = {
-            "access": tokens["access"],
-            "refresh": tokens["refresh"],
-            "user": UserProfileSerializer(user).data,
-        }
-        TokenResponseSerializer(body)  # validates shape for OpenAPI
+        # Checked first, so a locked account never gets its password tested.
+        if AccountLockoutPolicy.is_locked(candidate):
+            SecurityService.record_login_attempt(
+                email=email,
+                request=request,
+                success=False,
+                failure_reason="account_locked",
+            )
+            return _bad_request(
+                "account_locked",
+                "This account is temporarily locked due to repeated "
+                "failed login attempts. Please try again in a few minutes.",
+                status_code=status.HTTP_423_LOCKED,
+            )
+
+        try:
+            user = AuthService.authenticate_login(
+                email, serializer.validated_data["password"], serializer.validated_data["role"],
+            )
+        except AuthServiceError as exc:
+            wrong_password = exc.code == "unauthenticated"
+            SecurityService.record_login_attempt(
+                email=email,
+                request=request,
+                success=False,
+                failure_reason="bad_credentials" if wrong_password else exc.code,
+                user=candidate if wrong_password else None,
+            )
+            return _service_error_to_response(exc)
+
+        tokens = AuthService.issue_tokens(user)
         SecurityService.record_login_attempt(
-            email=email_raw or user.email,
-            request=request,
-            success=True,
-            user=user,
+            email=email, request=request, success=True, user=user,
         )
         logger.info("views.login ok user_id=%s role=%s", user.pk, user.role)
-        return api_response(data=body, status=status.HTTP_200_OK)
+        return _signed_in(
+            tokens, user=UserProfileSerializer(user, context={"request": request}).data,
+        )
 
 
 class LogoutView(APIView):
-    """``POST /api/v1/auth/logout/`` -- blacklist the refresh token."""
+    """``POST /api/v1/auth/logout/`` -- end the session of the refresh token.
 
-    permission_classes = [IsAuthenticated]
+    The token comes from the body or the cookie. Holding it is proof enough:
+    asking for a valid access token as well would make logging out fail after
+    15 idle minutes and leave the refresh token usable. A session that is
+    over already is no error.
+    """
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    parser_classes = [JSONParser]  # see session_cookie
 
     def post(self, request: Request) -> Response:
-        refresh = request.data.get("refresh")
-        if not refresh:
-            return _bad_request(
-                "missing_token",
-                "Refresh token is required.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
-        try:
-            AuthService.blacklist_refresh(refresh)
-        except AuthServiceError as exc:
-            return _service_error_to_response(exc)
-        logger.info("views.logout ok user_id=%s", request.user.pk)
-        return api_response(
-            data={"message": "Signed out."},
-            status=status.HTTP_200_OK,
-        )
+        AuthService.end_session(request.data.get("refresh") or session_cookie.read(request))
+        response = api_response(data={"message": "Signed out."})
+        session_cookie.clear(response)
+        return response
 
 
 class ChangePasswordView(APIView):
     """``POST /api/v1/auth/change-password/`` -- authenticated.
 
     Body: ``{current_password, new_password, confirm_new_password}``.
-    On success the new password is hashed with Django's password hasher
-    and the row is saved. With SimpleJWT there are no Django sessions to
-    keep alive (JWT is self-contained), but we still call
-    ``update_session_auth_hash`` defensively so DRF's request.user and
-    any session-backed middleware see the new hash.
+    Every other device is signed out. The response carries a fresh token
+    pair so the caller stays signed in.
     """
 
     permission_classes = [IsAuthenticated]
@@ -535,70 +430,96 @@ class ChangePasswordView(APIView):
             )
 
         user = request.user
-        user.set_password(serializer.validated_data["new_password"])
-        user.save(update_fields=["password", "updated_at"])
-
-        # ``update_session_auth_hash`` only does work if the request has
-        # a session; JWT auth does not, but calling it is harmless and
-        # keeps the contract identical to Django's PasswordChangeView.
-        try:
-            from django.contrib.auth import update_session_auth_hash
-
-            update_session_auth_hash(request, user)
-        except Exception:  # pragma: no cover -- defensive
-            pass
-
+        AuthService.set_password(user, serializer.validated_data["new_password"])
         logger.info("views.change_password ok user_id=%s role=%s", user.pk, user.role)
-        return api_response(
-            data={"message": "Password updated successfully."},
-            status=status.HTTP_200_OK,
+        return _signed_in(
+            AuthService.issue_tokens(user), message="Password updated successfully.",
         )
+
+
+class PasswordResetRequestView(APIView):
+    """``POST /api/v1/auth/password/reset/`` -- public.
+
+    Body: ``{"email": "..."}``. Always answers 200 with the same message,
+    whether or not the account exists.
+    """
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    serializer_class = RequestOTPResendSerializer
+    throttle_classes = [PasswordResetRateThrottle]
+
+    def post(self, request: Request) -> Response:
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        AuthService.request_password_reset(email=serializer.validated_data["email"])
+        return api_response(
+            data={
+                "message": (
+                    "If that email has an account, a 6-digit reset code is on its way."
+                ),
+            },
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    """``POST /api/v1/auth/password/reset/confirm/`` -- public.
+
+    Body: ``{email, code, new_password, confirm_new_password}``.
+    """
+
+    authentication_classes: list = []
+    permission_classes = [AllowAny]
+    serializer_class = PasswordResetConfirmSerializer
+    throttle_classes = [OTPVerifyRateThrottle]
+
+    def post(self, request: Request) -> Response:
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            AuthService.reset_password(
+                email=data["email"],
+                code=data["code"],
+                new_password=data["new_password"],
+                ip_address=client_ip(request),
+            )
+        except AuthServiceError as exc:
+            return _service_error_to_response(exc)
+        return api_response(data={"message": "Password updated. You can sign in now."})
 
 
 class TokenRefreshView(APIView):
     """``POST /api/v1/auth/token/refresh/`` -- public.
 
-    We don't use SimpleJWT's built-in view so the envelope stays
-    consistent with the rest of the API.
+    Takes the refresh token from the body or from the cookie, and hands the
+    new one out the same way: a script must not get hold of the cookie's
+    token by asking for a new one.
     """
 
     authentication_classes: list = []
     permission_classes = [AllowAny]
+    parser_classes = [JSONParser]  # see session_cookie
 
     def post(self, request: Request) -> Response:
-        refresh = request.data.get("refresh")
-        if not refresh:
-            return _bad_request(
-                "missing_token",
-                "Refresh token is required.",
-                status_code=status.HTTP_400_BAD_REQUEST,
-            )
+        from_body = request.data.get("refresh")
+        token = from_body or session_cookie.read(request)
+        if not token:
+            return _bad_request("missing_token", "Refresh token is required.")
         try:
-            token = RefreshToken(refresh)
-            user_id = token.payload.get("user_id")
-            user = User.all_objects.get(pk=user_id) if user_id else None
-        except TokenError as exc:
-            return _bad_request(
-                "invalid_token",
-                "Refresh token is invalid or expired.",
-                status_code=status.HTTP_401_UNAUTHORIZED,
-            )
-        except User.DoesNotExist:
-            return _bad_request(
-                "invalid_token",
-                "Refresh token references an unknown user.",
-                status_code=status.HTTP_401_UNAUTHORIZED,
-            )
+            user, tokens = AuthService.refresh_session(str(token))
+        except AuthServiceError as exc:
+            response = _service_error_to_response(exc)
+            if not from_body:
+                session_cookie.clear(response)
+            return response
 
-        access = str(token.access_token)
-        new_refresh = str(token)
-        body = {
-            "access": access,
-            "refresh": new_refresh,
-            "user": UserProfileSerializer(user).data,
-        }
-        logger.info("views.token_refresh ok user_id=%s", user.pk)
-        return api_response(data=body, status=status.HTTP_200_OK)
+        profile = UserProfileSerializer(user, context={"request": request}).data
+        if from_body:
+            return api_response(data={**tokens, "user": profile})
+        response = api_response(data={"access": tokens["access"], "user": profile})
+        session_cookie.write(response, tokens["refresh"])
+        return response
 
 
 # ====================================================================
@@ -615,62 +536,64 @@ class ProfileView(APIView):
 
     permission_classes = [IsAuthenticated]
 
-    def _vendor_profile(self, user: CustomUser):
-        from apps.accounts.models import VendorProfile
-        profile = getattr(user, "vendor_profile", None)
-        if profile is None:
-            # Should be impossible thanks to the post_save signal, but
-            # the safety net keeps the API contract intact.
-            profile = VendorProfile.objects.create(user=user)
-        return profile
+    def _payload(self, request: Request) -> dict:
+        """Build the profile body for the caller's role.
+
+        Vendors get their store fields merged with the account fields, so
+        role and verification gates in the frontend never go stale. ``id``
+        stays the *user* id for every role; the store's is ``vendor_id``.
+        """
+        context = {"request": request}
+        data = dict(UserProfileSerializer(request.user, context=context).data)
+        if request.user.role == UserRole.VENDOR:
+            profile = AuthService.ensure_vendor_profile(request.user)
+            store = dict(VendorProfileSerializer(profile, context=context).data)
+            data = {**data, **store, "id": data["id"], "vendor_id": store["id"]}
+        return data
 
     def get(self, request: Request) -> Response:
-        user = request.user
-        if user.role == UserRole.VENDOR:
-            # VendorProfileSerializer only carries store/business fields;
-            # the frontend's auth store also needs the live User claims
-            # (`role`, `is_verified`, `email`, `is_active`) on every read
-            # so role/verification gates don't drift against the stale
-            # claims baked into the access token at login time. We merge
-            # both shapes here so the response is self-contained — the
-            # PATCH path below stays unaffected and only touches the
-            # vendor-side fields the vendor is allowed to edit.
-            vendor_data = VendorProfileSerializer(
-                self._vendor_profile(user), context={"request": request}
-            ).data
-            user_data = UserProfileSerializer(user, context={"request": request}).data
-            data = {**user_data, **vendor_data}
-        else:
-            data = UserProfileSerializer(user, context={"request": request}).data
-        return api_response(data=data, status=status.HTTP_200_OK)
+        return api_response(data=self._payload(request))
 
     def patch(self, request: Request) -> Response:
         user = request.user
+        context = {"request": request}
         if user.role == UserRole.VENDOR:
-            profile = self._vendor_profile(user)
+            profile = AuthService.ensure_vendor_profile(user)
             serializer = VendorProfileSerializer(
-                profile,
-                data=request.data,
-                partial=True,
-                context={"request": request},
+                profile, data=request.data, partial=True, context=context,
             )
         else:
             serializer = UserProfileSerializer(
-                user,
-                data=request.data,
-                partial=True,
-                context={"request": request},
+                user, data=request.data, partial=True, context=context,
             )
-
-        if not serializer.is_valid():
-            return _bad_request(
-                "validation_error",
-                "One or more fields failed validation.",
-                fields=serializer.errors,
-            )
+        serializer.is_valid(raise_exception=True)
         serializer.save()
         logger.info("views.profile_patch ok user_id=%s role=%s", user.pk, user.role)
-        return api_response(data=serializer.data, status=status.HTTP_200_OK)
+        return api_response(data=self._payload(request))
+
+
+# ====================================================================
+# Public storefront
+# ====================================================================
+class PublicStoreView(APIView):
+    """``GET /api/v1/vendors/<store_slug>/`` -- an approved vendor's store."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request: Request, store_slug: str) -> Response:
+        store = (
+            VendorProfile.public()
+            .filter(store_slug=store_slug)
+            .annotate(
+                product_count=Count(
+                    "products", filter=Q(products__status="ACTIVE", products__is_active=True),
+                ),
+            )
+            .first()
+        )
+        if store is None:
+            raise Http404
+        return api_response(data=PublicStoreSerializer(store, context={"request": request}).data)
 
 
 # ====================================================================
@@ -690,9 +613,7 @@ class VendorDocumentUploadView(APIView):
                 "One or more documents failed validation.",
                 fields=serializer.errors,
             )
-        from apps.accounts.models import VendorProfile, VendorStatus
-
-        profile = self._profile_for(request.user)
+        profile = AuthService.ensure_vendor_profile(request.user)
         updated_fields: list[str] = []
         for field in ("trade_license_doc", "nid_doc"):
             if field in serializer.validated_data:
@@ -703,7 +624,9 @@ class VendorDocumentUploadView(APIView):
             profile.status = VendorStatus.PENDING
             profile.rejection_reason = ""
             updated_fields += ["status", "rejection_reason"]
-        profile.save(update_fields=updated_fields or None)
+        profile.save(update_fields=[*updated_fields, "updated_at"])
+        if "status" in updated_fields:
+            enqueue(notify_admins_new_vendor, profile.pk)
         logger.info(
             "views.vendor_documents_upload ok profile_id=%s fields=%s",
             profile.pk,
@@ -714,28 +637,9 @@ class VendorDocumentUploadView(APIView):
             status=status.HTTP_200_OK,
         )
 
-    def _profile_for(self, user: CustomUser):
-        from apps.accounts.models import VendorProfile
-
-        try:
-            return user.vendor_profile
-        except VendorProfile.DoesNotExist:
-            return VendorProfile.objects.create(user=user)
-
-
 # ====================================================================
 # Module 9 — Admin user management
 # ====================================================================
-def _get_target_user(user_id: str) -> CustomUser:
-    """Resolve a user id from the URL. Raises ``UserAdminServiceError``."""
-    try:
-        return CustomUser.all_objects.get(pk=user_id)
-    except (CustomUser.DoesNotExist, ValueError):
-        raise UserAdminServiceError(
-            "not_found", "User not found.",
-        )
-
-
 class AdminUserListView(APIView):
     """``GET /api/v1/admin/users/`` -- filtered, paginated user list.
 
@@ -763,18 +667,10 @@ class _UserAdminActionView(APIView):
 
     permission_classes = [IsAuthenticated, IsAdmin]
 
-    def _target(self, request: Request, user_id: str) -> CustomUser:
-        try:
-            return _get_target_user(user_id)
-        except UserAdminServiceError as exc:
-            # Promote to a typed 404.
-            return None  # type: ignore[return-value]
-
-
 def _resolve_or_404(user_id: str) -> tuple[CustomUser | None, Response | None]:
     """Look up the target user; return ``(None, response)`` on 404."""
     try:
-        return _get_target_user(user_id), None
+        return UserAdminService.get_user(user_id), None
     except UserAdminServiceError as exc:
         return None, _admin_error_to_response(exc)
 
@@ -933,10 +829,6 @@ def _vendor_error_to_response(exc: VendorAdminServiceError) -> Response:
     )
 
 
-def _get_target_vendor(vendor_id: str):
-    return VendorAdminService.get_vendor(vendor_id)
-
-
 class AdminVendorListView(APIView):
     """``GET /api/v1/admin/vendors/`` -- paginated application list."""
 
@@ -988,6 +880,20 @@ class AdminVendorPendingView(APIView):
         if page is not None:
             return paginator.get_paginated_response(serializer.data)
         return api_response(data=serializer.data)
+
+
+class AdminVendorDetailView(APIView):
+    """``GET /api/v1/admin/vendors/{id}/`` -- one application."""
+
+    permission_classes = (IsAuthenticated, IsAdmin)
+
+    def get(self, request: Request, vendor_id: int) -> Response:
+        vendor = VendorAdminService.list_vendors().filter(pk=vendor_id).first()
+        if vendor is None:
+            raise Http404
+        return api_response(
+            data=AdminVendorApplicationSerializer(vendor, context={"request": request}).data,
+        )
 
 
 class AdminVendorApproveView(APIView):

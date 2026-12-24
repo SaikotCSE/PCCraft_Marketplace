@@ -31,8 +31,6 @@ For ``APIView`` subclasses prefer the ``@extend_schema`` decorator with
 """
 from __future__ import annotations
 
-from typing import Iterable, Tuple
-
 from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 
@@ -67,7 +65,7 @@ class SuccessEnvelopeSerializer(serializers.Serializer):
     error = ErrorEnvelopeSerializer(allow_null=True, required=False)
 
 
-def enveloped_responses(*pairs: Tuple[str, type[serializers.Serializer]]) -> dict:
+def enveloped_responses(*pairs: tuple[str, type[serializers.Serializer]]) -> dict:
     """Build a ``responses`` mapping from ``(status_code, serializer)`` pairs.
 
     Each ``"2xx"``/``"4xx"``/``"5xx"`` key maps to the serializer we
@@ -76,15 +74,13 @@ def enveloped_responses(*pairs: Tuple[str, type[serializers.Serializer]]) -> dic
     OpenAPI doc captures the error envelope shape consumers should expect.
     """
 
-    responses: dict = {}
-    for code, serializer in pairs:
-        responses[code] = serializer
+    responses: dict = dict(pairs)
     for err_code in ("400", "401", "403", "404", "409", "429", "500"):
         responses.setdefault(err_code, ErrorEnvelopeSerializer)
     return responses
 
 
-def enveloped_schema(*pairs: Tuple[str, type[serializers.Serializer]], **kwargs):
+def enveloped_schema(*pairs: tuple[str, type[serializers.Serializer]], **kwargs):
     """``@extend_schema`` preset for function-based views.
 
     Equivalent to ``@extend_schema(responses=enveloped_responses(*pairs),

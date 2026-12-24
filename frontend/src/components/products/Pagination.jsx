@@ -22,10 +22,10 @@ const Pagination = ({
   pageSizeOptions = [12, 24, 48],
   className = '',
 }) => {
-  const { page = 1, page_size = 12, total_pages = 1, total_count = 0 } = pagination;
+  const { page = 1, page_size = 12, total_pages = 1, total_items = 0 } = pagination;
   const window = buildWindow(page, total_pages);
-  const start = total_count === 0 ? 0 : (page - 1) * page_size + 1;
-  const end = Math.min(page * page_size, total_count);
+  const start = total_items === 0 ? 0 : (page - 1) * page_size + 1;
+  const end = Math.min(page * page_size, total_items);
 
   return (
     <div
@@ -33,7 +33,7 @@ const Pagination = ({
     >
       <p className="text-xs text-text-secondary">
         Showing <span className="font-semibold">{start}</span>–<span className="font-semibold">{end}</span> of{' '}
-        <span className="font-semibold">{total_count}</span>
+        <span className="font-semibold">{total_items}</span>
       </p>
 
       <div className="flex items-center gap-1">
@@ -106,7 +106,7 @@ const Pagination = ({
             onChange={(e) => onPageSizeChange(Number(e.target.value))}
             className="rounded-md border border-border bg-surface px-2 py-1 text-sm focus:border-accent-500 focus:outline-none"
           >
-            {pageSizeOptions.map((n) => (
+            {[...new Set([...pageSizeOptions, page_size])].sort((a, b) => a - b).map((n) => (
               <option key={n} value={n}>
                 {n}
               </option>

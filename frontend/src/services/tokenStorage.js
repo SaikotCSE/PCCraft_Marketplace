@@ -1,105 +1,36 @@
-// tokenStorage — thin localStorage wrapper for JWT pair + user record.
+// tokenStorage — the session as localStorage keeps it, shared by all tabs.
 //
-// SECURITY NOTE
-// ============
-// This module stores JWT access + refresh tokens in plain localStorage.
-// That is a deliberate trade-off for this app (single-tenant, B2C,
-// short token TTLs, refresh rotation on). The risks are:
-//   1. localStorage is readable by any JS running on the page (XSS).
-//   2. Tokens survive across tabs and browser restarts.
-// The mitigations we rely on:
-//   - CSP forbids inline scripts + untrusted origins.
-//   - refresh-token rotation (refresh is single-use).
-//   - 15-minute access TTL limits the blast radius if leaked.
-// If the spec ever requires HTTP-only cookie auth, swap this module's
-// implementation and nothing else changes.
+// Any script on the page can read localStorage. So it holds only the access
+// token, which runs out after 15 minutes, and the user record. The refresh
+// token, good for a week, is in an HttpOnly cookie that the browser sends to
+// the auth endpoints by itself (backend: apps/accounts/session_cookie.py).
 import { STORAGE_KEYS } from '@/utils/constants';
 
-const isBrowser = typeof window !== 'undefined' && typeof localStorage !== 'undefined';
-
-const safeGet = (key) => {
-  if (!isBrowser) return null;
+// Storage can be blocked or full; the session then lasts as long as the tab.
+const attempt = (action) => {
   try {
-    return localStorage.getItem(key);
+    return action();
   } catch {
     return null;
   }
 };
+const get = (key) => attempt(() => localStorage.getItem(key));
+const set = (key, value) =>
+  attempt(() => (value ? localStorage.setItem(key, value) : localStorage.removeItem(key)));
 
-const safeSet = (key, value) => {
-  if (!isBrowser) return;
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // quota exceeded / private mode — fall through silently
-  }
-};
-
-const safeRemove = (key) => {
-  if (!isBrowser) return;
-  try {
-    localStorage.removeItem(key);
-  } catch {
-    // ignore
-  }
-};
-
-const safeParse = (json, fallback) => {
-  if (!json) return fallback;
-  try {
-    return JSON.parse(json);
-  } catch {
-    return fallback;
-  }
-};
+// Earlier versions kept the refresh token here.
+set('pccraft.refresh_token', null);
 
 export const tokenStorage = {
-  read() {
-    return {
-      accessToken: safeGet(STORAGE_KEYS.ACCESS_TOKEN),
-      refreshToken: safeGet(STORAGE_KEYS.REFRESH_TOKEN),
-    };
-  },
+  readToken: () => get(STORAGE_KEYS.ACCESS_TOKEN),
+  writeToken: (token) => set(STORAGE_KEYS.ACCESS_TOKEN, token),
 
-  write({ accessToken, refreshToken }) {
-    if (accessToken !== undefined) safeSet(STORAGE_KEYS.ACCESS_TOKEN, accessToken);
-    if (refreshToken !== undefined) safeSet(STORAGE_KEYS.REFRESH_TOKEN, refreshToken);
-  },
+  readUser: () => attempt(() => JSON.parse(get(STORAGE_KEYS.USER))),
+  writeUser: (user) => set(STORAGE_KEYS.USER, user && JSON.stringify(user)),
 
   clear() {
-    safeRemove(STORAGE_KEYS.ACCESS_TOKEN);
-    safeRemove(STORAGE_KEYS.REFRESH_TOKEN);
-    safeRemove(STORAGE_KEYS.USER);
-  },
-
-  readUser() {
-    return safeParse(safeGet(STORAGE_KEYS.USER), null);
-  },
-
-  writeUser(user) {
-    if (user === null || user === undefined) {
-      safeRemove(STORAGE_KEYS.USER);
-      return;
-    }
-    safeSet(STORAGE_KEYS.USER, JSON.stringify(user));
-  },
-
-  /** Read the anonymous session key (separate from auth). */
-  readSessionKey() {
-    return safeGet(STORAGE_KEYS.SESSION_KEY);
-  },
-
-  /** Lazily create + persist an anonymous session key. */
-  ensureSessionKey() {
-    let key = safeGet(STORAGE_KEYS.SESSION_KEY);
-    if (!key) {
-      key =
-        typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `s-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      safeSet(STORAGE_KEYS.SESSION_KEY, key);
-    }
-    return key;
+    this.writeToken(null);
+    this.writeUser(null);
   },
 };
 

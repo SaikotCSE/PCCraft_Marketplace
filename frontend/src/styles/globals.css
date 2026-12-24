@@ -5,6 +5,8 @@
    ────────────────────────────────────────────────────────────── */
 
 @import "tailwindcss";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/space-grotesk";
 
 @theme {
   /* Chrome palette — sidebar, navbar, structural elements */
@@ -19,13 +21,16 @@
   --color-surface-300: #E2E8F0;   /* Borders, dividers */
 
   /* Accent / Action palette */
-  --color-accent-500: #6366F1;    /* Primary CTA, links, focus rings */
+  --color-accent-500: #5558EE;    /* Primary CTA, links, focus rings (white on it: 5.2:1) */
   --color-accent-400: #818CF8;    /* Hover on accent */
   --color-accent-300: #A5B4FC;    /* Disabled accent, subtle highlights */
+  --color-accent-200: #C7D2FE;    /* Borders on accent tints */
+  --color-accent-100: #E0E7FF;    /* Chips, hover on accent tints */
+  --color-accent-50:  #EEF2FF;    /* Faint accent background */
 
   /* Text tokens */
   --color-text-primary:   #0F172A; /* Main text on light surfaces */
-  --color-text-secondary: #64748B; /* Subtext, placeholders on light surfaces */
+  --color-text-secondary: #566579; /* Subtext, placeholders; 5.4:1 on surface-200 */
   --color-text-inverse:   #F1F5F9; /* Text on dark chrome (sidebar, navbar) */
 
   /* Semantic */
@@ -34,10 +39,15 @@
   --color-danger:  #EF4444;
   --color-info:    #38BDF8;
 
+  /* The same four for text and icons on light surfaces, where the bright
+     ones above are too pale to read (success-700 and danger-700 are below). */
+  --color-warning-700: #92400E;
+  --color-info-700:    #0369A1;
+
   /* Typography */
-  --font-sans:    "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-heading: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
-  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans:    "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-heading: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Space Grotesk Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono:    ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 
   /* ──────────────────────────────────────────────────────────────
@@ -79,7 +89,7 @@
   --color-ink-800: #1A1F28;
   --color-ink-700: #2A313C;
   --color-ink-500: #5B6472;
-  --color-ink-400: #7A8392;
+  --color-ink-400: #626C7B;
   --color-ink-300: #A6AEBB;
 
   /* Slate — warm-neutral surfaces, borders, page bg */
@@ -131,8 +141,8 @@
 
   /* Extended accent / primary steps for hover and pressed states.
      Same hue family, derived from the spec swatches (Indigo / Slate). */
-  --color-accent-600:    #4F46E5;   /* Pressed accent (Indigo-600) */
-  --color-accent-700:    #4338CA;   /* Deep accent (Indigo-700) */
+  --color-accent-600:    #4641DB;   /* Hover / pressed accent */
+  --color-accent-700:    #3B34BD;   /* Deep accent, text on accent tints */
   --color-primary-600:   #1E293B;   /* = primary-800, for hover on chrome */
   --color-primary-500:   #475569;   /* Slate-600, for muted chrome text */
 }
@@ -177,7 +187,11 @@ h1, h2, h3, h4, h5, h6 {
 /* ──────────────────────────────────────────────────────────────
    Animation primitives — used by the vendor dashboard's reveal
    micro-interactions (cards stagger in, low-stock rows slide).
-   All keyframes respect `prefers-reduced-motion`.
+   All of them respect `prefers-reduced-motion`.
+
+   They fill `backwards` only. An animation that keeps its last frame
+   counts as a transform for good, and that moves `position: fixed`
+   children and changes what lies on top.
    ────────────────────────────────────────────────────────────── */
 @keyframes pccraft-fade-up {
   from {
@@ -186,7 +200,7 @@ h1, h2, h3, h4, h5, h6 {
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
@@ -197,7 +211,26 @@ h1, h2, h3, h4, h5, h6 {
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
+  }
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet {
+  from {
+    transform: translateX(100%);
   }
 }
 
@@ -223,10 +256,19 @@ h1, h2, h3, h4, h5, h6 {
 
 @layer utilities {
   .animate-pccraft-fade-up {
-    animation: pccraft-fade-up 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: pccraft-fade-up 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
   .animate-pccraft-slide-in {
-    animation: pccraft-slide-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: pccraft-slide-in 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  .animate-pop {
+    animation: pop 180ms ease-out backwards;
+  }
+  .animate-fade {
+    animation: fade 150ms ease-out backwards;
+  }
+  .animate-sheet {
+    animation: sheet 220ms ease-out backwards;
   }
   .animate-pccraft-shimmer {
     background: linear-gradient(
@@ -251,11 +293,16 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-pccraft-fade-up,
-  .animate-pccraft-slide-in,
-  .animate-pccraft-shimmer,
-  .animate-pccraft-pulse-dot {
-    animation: none !important;
+  /* Only the spinner keeps turning: it shows that something is going on. */
+  *:not(.animate-spin),
+  ::before,
+  ::after {
+    animation-delay: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-delay: 0s !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
@@ -353,7 +400,7 @@ h1, h2, h3, h4, h5, h6 {
 
   /* Stagger fade-in for slot cards — keyframe defined above. */
   .pccraft-slot {
-    animation: pccraft-fade-up 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: pccraft-fade-up 360ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   /* Pulsing dot used on the "checking" loader. */

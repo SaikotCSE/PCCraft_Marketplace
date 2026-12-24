@@ -34,9 +34,14 @@ class ProductAdmin(admin.ModelAdmin):
     search_fields = ("name", "slug", "sku", "vendor__store_name")
     autocomplete_fields = ("brand", "category", "vendor")
     prepopulated_fields = {"slug": ("name",)}
+    list_select_related = ("vendor", "brand", "category")
     readonly_fields = ("id", "average_rating", "review_count", "total_sold",
                        "created_at", "updated_at")
     inlines = [ProductImageInline]
+
+    def get_queryset(self, request):
+        # The default manager would hide soft-deleted products.
+        return Product.all_objects.all()
 
     fieldsets = (
         ("Identity", {"fields": ("name", "slug", "brand", "category", "vendor")}),
@@ -67,7 +72,7 @@ class ProductAdmin(admin.ModelAdmin):
 
     @admin.display(description="Effective")
     def effective_price(self, obj: Product) -> str:
-        return format_html("%.2f" % obj.effective_price)
+        return "%.2f" % obj.effective_price
 
 
 @admin.register(ProductImage)

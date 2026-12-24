@@ -3,66 +3,14 @@
 // Pure CSS, no chart library. Used inside the Reviews tab on
 // ProductDetailPage; the vendor and admin pages don't render this.
 //
-// Backend response shape (apps.reviews.views.ProductReviewViewSet
-// .rating_breakdown) returns:
-//   {
-//     product_id: "<uuid>",
-//     total: <int>,
-//     average: <float>,
-//     breakdown: { "1": <count>, "2": ..., "5": <count> },
-//   }
-//
-// The legacy ReviewsList caller also passes `avg_rating` and
-// `verified_count` (older field names). We accept both shapes so
-// the component is resilient to renames.
-//
-// Props:
-//   breakdown  -- server shape (counts per star 1..5)  OR  pre-shaped
-//                 { 1: {count, pct, verified}, ..., 5: ... }
-//   avg        -- number | "average" | null    overall average
-//   total      -- number                       total reviews
-//   verified   -- number                       verified-purchase count
+// Props come from GET /products/<slug>/rating-breakdown/:
+//   breakdown  -- how many reviews gave each number of stars: { "1": 0, … "5": 3 }
+//   avg        -- average rating
+//   total      -- number of reviews
 import StarRating from './StarRating';
 import { cn } from '@/utils/cn';
 
-/**
- * Normalise the backend `breakdown` payload (raw counts) into the
- * `{ count, pct, verified }` shape the UI renders. Each star bucket
- * gets a percent relative to the total review count.
- */
-function normaliseBreakdown(raw, total) {
-  const out = {};
-  for (let s = 1; s <= 5; s += 1) {
-    const cell = raw?.[String(s)] ?? raw?.[s] ?? 0;
-    if (cell && typeof cell === 'object') {
-      // Already shaped
-      out[s] = {
-        count: Number(cell.count || 0),
-        pct: Number(cell.pct || 0),
-        verified: Number(cell.verified || 0),
-      };
-    } else {
-      const count = Number(cell || 0);
-      const pct = total > 0 ? (count / total) * 100 : 0;
-      out[s] = { count, pct, verified: 0 };
-    }
-  }
-  return out;
-}
-
-const RatingBreakdown = ({
-  breakdown = {},
-  avg = null,
-  total = 0,
-  verified = 0,
-  className = '',
-}) => {
-  // The view passes `average`; callers sometimes pass `avg_rating`.
-  const safeAvg = Number(
-    avg ?? (typeof arguments !== 'undefined' ? 0 : 0) ?? 0,
-  );
-  const normalised = normaliseBreakdown(breakdown, total);
-
+const RatingBreakdown = ({ breakdown = {}, avg = 0, total = 0, className = '' }) => {
   return (
     <div
       className={cn(
@@ -73,26 +21,18 @@ const RatingBreakdown = ({
       <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start sm:gap-8">
         <div className="flex flex-col items-center sm:items-start">
           <div className="text-5xl font-bold leading-none text-text-primary">
-            {total > 0 ? safeAvg.toFixed(1) : '—'}
+            {total > 0 ? avg.toFixed(1) : '—'}
           </div>
-          <StarRating value={safeAvg} size="md" readOnly ariaLabel="Average rating" />
+          <StarRating value={avg} size="md" readOnly ariaLabel={`Average rating ${avg.toFixed(1)} of 5`} />
           <p className="mt-2 text-xs text-text-secondary">
             Based on {total} review{total === 1 ? '' : 's'}
-            {verified > 0 && (
-              <>
-                {' '}·{' '}
-                <span className="font-medium text-success">
-                  {verified} verified purchase{verified === 1 ? '' : 's'}
-                </span>
-              </>
-            )}
           </p>
         </div>
 
         <div className="flex-1 space-y-2">
           {[5, 4, 3, 2, 1].map((star) => {
-            const cell = normalised[star] || { count: 0, pct: 0 };
-            const pct = Math.max(0, Math.min(100, Number(cell.pct || 0)));
+            const count = breakdown[star] ?? 0;
+            const pct = total > 0 ? (count / total) * 100 : 0;
             return (
               <div key={star} className="flex items-center gap-2 text-xs">
                 <span className="w-6 text-right font-medium text-text-secondary">
@@ -107,7 +47,7 @@ const RatingBreakdown = ({
                 </div>
                 <span className="w-12 text-text-secondary">{pct.toFixed(0)}%</span>
                 <span className="w-10 text-right text-text-secondary">
-                  {cell.count || 0}
+                  {count}
                 </span>
               </div>
             );

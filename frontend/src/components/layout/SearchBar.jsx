@@ -1,225 +1,179 @@
-// SearchBar — Module 11 — enhanced search input with live suggestions.
+// SearchBar — the search field, with suggestions below it.
 //
-// Per spec §11.1 (frontend):
-//   • `useDebounce(query, 300)` triggers suggestions fetch.
-//   • Dropdown below the input shows:
-//       - "Recent Searches" (from localStorage, max 5, with × to remove).
-//       - "Suggestions" (from API): product names + category names.
-//   • Click suggestion → navigate to /search?q=<suggestion>.
-//   • Press Enter or click the search icon → /search?q=<query>.
-//
-// The bar is uncontrolled-on-mount (initial value from props or URL) but
-// re-syncs when the `initialQuery` prop changes (e.g. landing on the
-// /search page with ?q= already set).
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// The focus stays in the field: the arrow keys move through the suggestions,
+// Enter opens the chosen one or else searches for what was typed, and Esc
+// closes the list. (The "combobox" pattern of the ARIA guide.)
+import { useEffect, useId, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, Clock, X, Loader2, Tag, Package } from 'lucide-react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { Clock, Package, Search, Tag, X } from 'lucide-react';
 
+import ProductImage from '@components/products/ProductImage';
 import { useDebounce } from '@hooks/useDebounce';
-import { useClickOutside } from '@hooks/useClickOutside';
 import { useLocalStorage } from '@hooks/useLocalStorage';
-import { searchService } from '@services/searchService';
 import { paths } from '@routes/routePaths';
-import { STORAGE_KEYS } from '@utils/constants';
+import { searchService } from '@services/searchService';
 import { cn } from '@utils/cn';
+import { STORAGE_KEYS } from '@utils/constants';
+import { formatPrice } from '@utils/formatters';
+import { mediaUrl } from '@utils/mediaUrl';
 
 const RECENT_MAX = 5;
-const MIN_QUERY_LEN = 2;
+const MIN_LENGTH = 2;
+const NONE = -1;
 
-const SearchBar = ({
-  initialQuery = '',
-  onSubmit,
-  size = 'md',
-  className = '',
-  autoFocus = false,
-}) => {
+/**
+ * @param {object} props
+ * @param {string} [props.inputId]       for a label or a keyboard shortcut
+ * @param {string} [props.initialQuery]  the words of the search on this page
+ * @param {() => void} [props.onDone]    called when the shopper goes somewhere
+ * @param {boolean} [props.autoFocus]
+ */
+const SearchBar = ({ inputId, initialQuery = '', onDone, autoFocus = false }) => {
   const navigate = useNavigate();
-  const [value, setValue] = useState(initialQuery);
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const [recents, setRecents] = useLocalStorage(STORAGE_KEYS.RECENT_SEARCHES, []);
-  const debounced = useDebounce(value, 300);
-  const [suggestions, setSuggestions] = useState({
-    products: [],
-    categories: [],
-  });
-  const [loading, setLoading] = useState(false);
-
-  const containerRef = useClickOutside(() => setOpen(false));
+  const listId = useId();
   const inputRef = useRef(null);
-  const reqIdRef = useRef(0);
+  const [value, setValue] = useState(initialQuery);
+  const [isOpen, setOpen] = useState(false);
+  const [active, setActive] = useState(NONE);
+  const [recents, setRecents] = useLocalStorage(STORAGE_KEYS.RECENT_SEARCHES, []);
 
-  // When the parent updates the initial query (e.g. URL changed), sync the
-  // input so the bar reflects the active search.
+  const typed = value.trim();
+  const query = useDebounce(typed, 250).toLowerCase();
+  const { data } = useQuery({
+    queryKey: ['search-suggestions', query],
+    queryFn: () => searchService.suggestions(query),
+    enabled: isOpen && query.length >= MIN_LENGTH,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+  const found = typed.length >= MIN_LENGTH ? data : undefined;
+
+  // Another search, in this field or elsewhere on the page.
+  useEffect(() => setValue(initialQuery), [initialQuery]);
+
+  // Nothing is chosen until an arrow key is used, so that Enter searches for
+  // what was typed.
+  useEffect(() => setActive(NONE), [value, data]);
+
   useEffect(() => {
-    setValue(initialQuery);
-  }, [initialQuery]);
+    document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [listId, active]);
 
-  // Live suggestions — only when the user has typed at least 2 chars.
-  useEffect(() => {
-    const q = (debounced || '').trim();
-    if (q.length < MIN_QUERY_LEN) {
-      setSuggestions({ products: [], categories: [] });
-      setLoading(false);
-      return undefined;
-    }
-    const myReq = ++reqIdRef.current;
-    setLoading(true);
-    searchService
-      .suggestions(q)
-      .then((data) => {
-        if (reqIdRef.current !== myReq) return;
-        setSuggestions({
-          products: Array.isArray(data?.products) ? data.products : [],
-          categories: Array.isArray(data?.categories) ? data.categories : [],
-        });
-      })
-      .catch(() => {
-        if (reqIdRef.current !== myReq) return;
-        setSuggestions({ products: [], categories: [] });
-      })
-      .finally(() => {
-        if (reqIdRef.current === myReq) setLoading(false);
-      });
-  }, [debounced]);
-
-  // Build a flat list of selectable items so ↑/↓ navigation is uniform:
-  //   recents → product suggestions → category suggestions
-  const items = useMemo(() => {
-    const list = [];
-    const safeRecents = Array.isArray(recents) ? recents.slice(0, RECENT_MAX) : [];
-    safeRecents.forEach((q) => list.push({ type: 'recent', query: q }));
-    suggestions.products.forEach((p) =>
-      list.push({ type: 'product', query: p.name, slug: p.slug })
-    );
-    suggestions.categories.forEach((c) =>
-      list.push({ type: 'category', query: c.name, slug: c.slug })
-    );
-    return list;
-  }, [recents, suggestions]);
-
-  // Reset the keyboard cursor whenever the menu contents change.
-  useEffect(() => {
-    setActiveIndex(items.length > 0 ? 0 : -1);
-  }, [items]);
-
-  const commit = useCallback(
-    (rawQuery) => {
-      const q = (rawQuery ?? value).trim();
-      if (!q) return;
-      // Persist into recent-searches (newest first, dedup, cap RECENT_MAX).
-      const next = [
-        q,
-        ...(Array.isArray(recents) ? recents.filter((r) => r !== q) : []),
-      ].slice(0, RECENT_MAX);
-      setRecents(next);
-      setOpen(false);
-      if (onSubmit) onSubmit(q);
-      else navigate(`${paths.search()}?q=${encodeURIComponent(q)}`);
-    },
-    [value, recents, setRecents, onSubmit, navigate]
-  );
-
-  const onItemSelect = useCallback(
-    (item) => {
-      if (!item) return;
-      if (item.type === 'product' && item.slug) {
-        setOpen(false);
-        navigate(paths.productDetail(item.slug));
-        return;
-      }
-      if (item.type === 'category' && item.slug) {
-        setOpen(false);
-        navigate(`${paths.products()}?category=${encodeURIComponent(item.slug)}`);
-        return;
-      }
-      commit(item.query);
-    },
-    [commit, navigate]
-  );
-
-  const removeRecent = (q, e) => {
-    e?.stopPropagation?.();
-    setRecents((prev) => (Array.isArray(prev) ? prev.filter((r) => r !== q) : []));
+  const go = (to) => {
+    setOpen(false);
+    onDone?.();
+    navigate(to);
+  };
+  const search = (words) => {
+    if (!words) return;
+    setValue(words);
+    setRecents([words, ...recents.filter((recent) => recent !== words)].slice(0, RECENT_MAX));
+    go(`${paths.search()}?q=${encodeURIComponent(words)}`);
+  };
+  const open = (to) => {
+    setValue('');
+    go(to);
   };
 
-  const onKeyDown = (e) => {
-    if (e.key === 'Escape') {
+  const groups = [
+    {
+      title: 'Recent searches',
+      icon: Clock,
+      items: recents
+        .filter((words) => words !== typed && words.toLowerCase().includes(typed.toLowerCase()))
+        .slice(0, typed ? 2 : RECENT_MAX)
+        .map((words) => ({
+          key: words,
+          name: words,
+          onSelect: () => search(words),
+          onRemove: () => setRecents(recents.filter((recent) => recent !== words)),
+        })),
+    },
+    {
+      title: 'Products',
+      icon: Package,
+      items: (found?.products ?? []).map((product) => ({
+        key: product.id,
+        name: product.name,
+        product,
+        onSelect: () => open(paths.productDetail(product.slug)),
+      })),
+    },
+    {
+      title: 'Categories',
+      icon: Tag,
+      items: (found?.categories ?? []).map((category) => ({
+        key: category.id,
+        name: category.name,
+        onSelect: () => open(`${paths.products()}?category=${encodeURIComponent(category.slug)}`),
+      })),
+    },
+  ].filter((group) => group.items.length > 0);
+  const options = groups.flatMap((group) => group.items);
+
+  const isListShown = isOpen && options.length > 0;
+  const isNothingFound = isOpen && found && options.length === 0 && query === typed.toLowerCase();
+
+  const onKeyDown = (event) => {
+    if (event.key === 'Escape' && isListShown) {
+      event.preventDefault(); // the browser would empty the field
       setOpen(false);
-      inputRef.current?.blur();
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (items.length === 0) return;
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
       setOpen(true);
-      setActiveIndex((i) => (i + 1) % items.length);
-      return;
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (items.length === 0) return;
-      setOpen(true);
-      setActiveIndex((i) => (i <= 0 ? items.length - 1 : i - 1));
-      return;
-    }
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (open && activeIndex >= 0 && items[activeIndex]) {
-        onItemSelect(items[activeIndex]);
-      } else {
-        commit();
-      }
+      // From the last one on to the field, and around again.
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const places = options.length + 1;
+      setActive((current) => ((current + 1 + step + places) % places) - 1);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      if (isListShown && options[active]) options[active].onSelect();
+      else search(typed);
     }
   };
-
-  const sizeClasses =
-    size === 'sm'
-      ? 'h-9 text-sm'
-      : size === 'lg'
-        ? 'h-12 text-base'
-        : 'h-10 text-sm';
-
-  const showDropdown =
-    open &&
-    (loading ||
-      (Array.isArray(recents) && recents.length > 0) ||
-      suggestions.products.length > 0 ||
-      suggestions.categories.length > 0);
 
   return (
-    <div ref={containerRef} className={cn('relative w-full', className)}>
+    <div
+      className="relative w-full"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+    >
       <form
         role="search"
-        onSubmit={(e) => {
-          e.preventDefault();
-          commit();
+        aria-label="Site"
+        onSubmit={(event) => {
+          event.preventDefault();
+          search(typed);
         }}
-        className={cn(
-          'flex items-center gap-2 rounded-md border border-primary-900/10 bg-surface-50 pl-3 pr-1 text-text-primary focus-within:border-accent-400',
-          sizeClasses
-        )}
+        className="flex h-10 items-center gap-2 rounded-md border border-primary-900/10 bg-surface-50 pl-3 pr-1 text-sm text-text-primary focus-within:border-accent-400 focus-within:ring-2 focus-within:ring-accent-400/50"
       >
         <Search className="h-4 w-4 shrink-0 text-text-secondary" aria-hidden="true" />
         <input
+          id={inputId}
           ref={inputRef}
           type="search"
           value={value}
           autoFocus={autoFocus}
           autoComplete="off"
           spellCheck="false"
+          enterKeyHint="search"
           placeholder="Search products, categories, brands…"
+          role="combobox"
           aria-label="Search PCCraft"
           aria-autocomplete="list"
-          aria-expanded={showDropdown}
-          aria-controls="navbar-search-listbox"
-          onChange={(e) => {
-            setValue(e.target.value);
+          aria-expanded={isListShown}
+          aria-controls={isListShown ? listId : undefined}
+          aria-activedescendant={isListShown && options[active] ? `${listId}-${active}` : undefined}
+          onChange={(event) => {
+            setValue(event.target.value);
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
+          onClick={() => setOpen(true)}
           onKeyDown={onKeyDown}
-          className="h-full w-full bg-transparent text-text-primary placeholder:text-text-secondary focus:outline-none"
+          className="h-full w-full min-w-0 bg-transparent text-text-primary placeholder:text-text-secondary focus:outline-none [&::-webkit-search-cancel-button]:hidden"
         />
         {value && (
           <button
@@ -227,169 +181,115 @@ const SearchBar = ({
             aria-label="Clear search"
             onClick={() => {
               setValue('');
-              inputRef.current?.focus();
+              inputRef.current.focus();
             }}
-            className="grid h-6 w-6 place-items-center rounded text-text-secondary hover:bg-surface-200"
+            className="grid h-6 w-6 shrink-0 place-items-center rounded text-text-secondary hover:bg-surface-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         )}
         <button
           type="submit"
-          aria-label="Submit search"
-          className="grid h-8 place-items-center rounded bg-accent-500 px-3 text-xs font-semibold uppercase tracking-wide text-primary-900 transition hover:bg-accent-400"
+          aria-label="Search"
+          className="grid h-8 shrink-0 place-items-center rounded bg-accent-500 px-3 text-xs font-semibold uppercase tracking-wide text-white transition hover:bg-accent-600"
         >
           <span className="hidden sm:inline">Search</span>
           <Search className="h-4 w-4 sm:hidden" aria-hidden="true" />
         </button>
       </form>
 
-      {showDropdown && (
+      <p role="status" className="sr-only">
+        {isListShown && typed ? `${options.length} suggestions, use the arrow keys` : ''}
+      </p>
+
+      {(isListShown || isNothingFound) && (
         <div
-          id="navbar-search-listbox"
-          role="listbox"
-          className="absolute left-0 right-0 z-50 mt-1 max-h-[70vh] overflow-y-auto rounded-md border border-border bg-surface shadow-xl"
+          // Keeps the focus in the field while something here is clicked.
+          onMouseDown={(event) => event.preventDefault()}
+          className="absolute inset-x-0 z-50 mt-1 max-h-[70vh] overflow-y-auto rounded-md border border-border bg-surface text-sm text-text-primary shadow-xl"
         >
-          {loading && items.length === 0 && (
-            <div className="flex items-center gap-2 px-3 py-3 text-sm text-text-secondary">
-              <Loader2 className="h-4 w-4 animate-spin" /> Searching…
+          {isListShown ? (
+            <div id={listId} role="listbox" aria-label="Suggestions">
+              {groups.map((group) => (
+                <div key={group.title} role="group" aria-label={group.title}>
+                  <p
+                    aria-hidden="true"
+                    className="flex items-center gap-1.5 border-b border-surface-200 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-text-secondary"
+                  >
+                    <group.icon className="h-3.5 w-3.5" /> {group.title}
+                  </p>
+                  {group.items.map((item) => (
+                    <Suggestion
+                      key={item.key}
+                      id={`${listId}-${options.indexOf(item)}`}
+                      isActive={options[active] === item}
+                      icon={group.icon}
+                      item={item}
+                    />
+                  ))}
+                </div>
+              ))}
             </div>
+          ) : (
+            <p className="px-3 py-4 text-text-secondary">
+              No suggestions for “<span className="break-words font-semibold text-text-primary">{typed}</span>”.
+              Press Enter to search anyway.
+            </p>
           )}
-
-          {Array.isArray(recents) && recents.length > 0 && (
-            <div>
-              <div className="flex items-center justify-between border-b border-surface-200 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
-                <span className="flex items-center gap-1.5">
-                  <Clock className="h-3.5 w-3.5" /> Recent
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setRecents([])}
-                  className="text-[11px] font-medium normal-case text-text-secondary hover:text-danger"
-                >
-                  Clear all
-                </button>
-              </div>
-              <ul>
-                {recents.slice(0, RECENT_MAX).map((q) => {
-                  const itemIndex = items.findIndex(
-                    (i) => i.type === 'recent' && i.query === q
-                  );
-                  return (
-                    <li key={`recent-${q}`}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={activeIndex === itemIndex}
-                        onMouseEnter={() => setActiveIndex(itemIndex)}
-                        onClick={() => onItemSelect({ type: 'recent', query: q })}
-                        className={cn(
-                          'flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-surface-100',
-                          activeIndex === itemIndex && 'bg-surface-100'
-                        )}
-                      >
-                        <span className="flex items-center gap-2 text-text-primary">
-                          <Clock className="h-3.5 w-3.5 text-text-secondary" />
-                          {q}
-                        </span>
-                        <span
-                          role="button"
-                          tabIndex={-1}
-                          aria-label={`Remove ${q} from recent searches`}
-                          onClick={(e) => removeRecent(q, e)}
-                          className="grid h-6 w-6 place-items-center rounded text-text-secondary hover:bg-surface-200 hover:text-danger"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-
-          {suggestions.products.length > 0 && (
-            <div>
-              <div className="flex items-center gap-1.5 border-b border-surface-200 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
-                <Package className="h-3.5 w-3.5" /> Products
-              </div>
-              <ul>
-                {suggestions.products.map((p) => {
-                  const itemIndex = items.findIndex(
-                    (i) => i.type === 'product' && i.slug === p.slug
-                  );
-                  return (
-                    <li key={`prod-${p.id || p.slug}`}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={activeIndex === itemIndex}
-                        onMouseEnter={() => setActiveIndex(itemIndex)}
-                        onClick={() =>
-                          onItemSelect({ type: 'product', query: p.name, slug: p.slug })
-                        }
-                        className={cn(
-                          'flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-100',
-                          activeIndex === itemIndex && 'bg-surface-100'
-                        )}
-                      >
-                        <Package className="h-3.5 w-3.5 text-text-secondary" />
-                        <span className="truncate text-text-primary">{p.name}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-
-          {suggestions.categories.length > 0 && (
-            <div>
-              <div className="flex items-center gap-1.5 border-b border-surface-200 px-3 py-2 text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
-                <Tag className="h-3.5 w-3.5" /> Categories
-              </div>
-              <ul>
-                {suggestions.categories.map((c) => {
-                  const itemIndex = items.findIndex(
-                    (i) => i.type === 'category' && i.slug === c.slug
-                  );
-                  return (
-                    <li key={`cat-${c.id || c.slug}`}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={activeIndex === itemIndex}
-                        onMouseEnter={() => setActiveIndex(itemIndex)}
-                        onClick={() =>
-                          onItemSelect({ type: 'category', query: c.name, slug: c.slug })
-                        }
-                        className={cn(
-                          'flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-surface-100',
-                          activeIndex === itemIndex && 'bg-surface-100'
-                        )}
-                      >
-                        <Tag className="h-3.5 w-3.5 text-text-secondary" />
-                        <span className="truncate text-text-primary">{c.name}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-
-          {value.trim() && !loading && items.length === 0 && (
-            <div className="px-3 py-4 text-sm text-text-secondary">
-              No matches for <span className="font-semibold text-text-primary">{value}</span>.
-              Press <span className="rounded bg-surface-200 px-1.5 py-0.5 text-xs">Enter</span> to
-              search anyway.
-            </div>
+          {!typed && recents.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setRecents([])}
+              className="w-full border-t border-surface-200 px-3 py-2 text-left text-xs font-medium text-text-secondary hover:bg-surface-100 hover:text-danger-700"
+            >
+              Clear recent searches
+            </button>
           )}
         </div>
       )}
     </div>
   );
 };
+
+const Suggestion = ({ id, isActive, icon: Icon, item: { name, product, onSelect, onRemove } }) => (
+  <div
+    id={id}
+    role="option"
+    aria-selected={isActive}
+    onClick={onSelect}
+    className={cn(
+      'flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-surface-100',
+      isActive && 'bg-accent-50 hover:bg-accent-50',
+    )}
+  >
+    {product ? (
+      <ProductImage
+        src={mediaUrl(product.image)}
+        category={{ slug: product.category }}
+        className="h-10 w-10 shrink-0 rounded-md object-cover"
+      />
+    ) : (
+      <Icon className="h-3.5 w-3.5 shrink-0 text-text-secondary" aria-hidden="true" />
+    )}
+    <span className="min-w-0 flex-1 truncate">{name}</span>
+    {product && (
+      <span className="shrink-0 font-semibold text-accent-600">{formatPrice(product.price)}</span>
+    )}
+    {onRemove && (
+      // For the mouse; "Clear recent searches" does it for everyone.
+      <span
+        aria-hidden="true"
+        title="Remove"
+        onClick={(event) => {
+          event.stopPropagation();
+          onRemove();
+        }}
+        className="grid h-6 w-6 shrink-0 place-items-center rounded text-text-secondary hover:bg-surface-200 hover:text-danger-700"
+      >
+        <X className="h-3.5 w-3.5" />
+      </span>
+    )}
+  </div>
+);
 
 export default SearchBar;

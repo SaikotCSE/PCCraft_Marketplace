@@ -1,125 +1,45 @@
-// AdminOrdersPage — Module 9 platform-wide order moderation.
-//
-// Spec §2.9:
-//   - Filterable table: search (order_number), status filter, date range
-//   - Table: order_number, customer (from shipping_address.full_name),
-//     item_count, total, status, payment_status, created_at
-//   - Click row → detail modal with full line items + shipping block
-//
-// OrderSerializer fields (verified against backend):
-//   id, order_number, status, payment_status, payment_method, subtotal,
-//   shipping_fee, tax, discount, total, notes, tracking_number,
-//   shipping_address (dict snapshot), items[], item_count, can_cancel,
-//   cancelled_at, confirmed_at, shipped_at, delivered_at, created_at,
-//   updated_at.
-//
-// OrderItemSerializer fields:
-//   id, product_id, product_slug, product_name_snapshot, primary_image_url,
-//   vendor_id, vendor_name, unit_price, discount_snapshot, quantity,
-//   line_total, item_status, shipped_at, delivered_at, can_return,
-//   days_to_return_close, return_request_id, created_at.
-//
-// NOTE: there is NO `customer` field — we display `shipping_address.full_name`.
-import { useEffect, useMemo, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  Calendar,
-  ChevronLeft,
-  ChevronRight,
-  ExternalLink,
-  Filter,
-  Loader2,
-  Package,
-  Search,
-  Truck,
-  X,
-} from 'lucide-react';
+// AdminOrdersPage — every order on the platform (read-only), with filters
+// and a dialog for the details.
+import { useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { Loader2, Package, Truck, X } from 'lucide-react';
 
-import { usePageTitle } from '@/hooks/usePageTitle';
 import EmptyState from '@components/common/EmptyState';
+import ErrorState from '@components/common/ErrorState';
 import Modal from '@components/common/Modal';
 import Skeleton from '@components/common/Skeleton';
-import StatusBadge from '@components/common/StatusBadge';
+import StatusBadge, { humanise } from '@components/common/StatusBadge';
+import { DateField, SearchField, SortToggle } from '@components/common/TableFilters';
+import AddressBlock from '@components/orders/AddressBlock';
+import Pagination from '@components/products/Pagination';
+import { usePageTitle } from '@hooks/usePageTitle';
+import { useTableFilters } from '@hooks/useTableFilters';
 import { adminService } from '@services/adminService';
-import { cn } from '@/utils/cn';
-import { formatPrice, formatDate, formatDateTime } from '@/utils/formatters';
+import { cn } from '@utils/cn';
+import { ORDER_STATUSES } from '@utils/constants';
+import { formatDateTime, formatPrice } from '@utils/formatters';
+import { orderStatusLabel } from '@utils/orders';
+import { paymentMethod } from '@utils/paymentMethods';
+import ProductImage from '@components/products/ProductImage';
 
-const PAGE_SIZE = 20;
-
-// Filter options (from backend OrderStatus enum).
-const STATUS_FILTERS = [
+const STATUS_OPTIONS = [
   { value: '', label: 'All statuses' },
-  'PENDING',
-  'CONFIRMED',
-  'PROCESSING',
-  'OUT_FOR_DELIVERY',
-  'SHIPPED',
-  'DELIVERED',
-  'CANCELLED',
-  'FAILED',
-  'REFUNDED',
-  'RETURN_REQUESTED',
-  'RETURNED',
-].map((v) => (typeof v === 'string' ? { value: v, label: humanise(v) } : v));
-
-function humanise(raw) {
-  return String(raw || '')
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
+  ...Object.values(ORDER_STATUSES).map((value) => ({ value, label: humanise(value) })),
+];
 
 // ---------- page ------------------------------------------------------
 
 const AdminOrdersPage = () => {
   usePageTitle('Orders · Admin · PCCraft');
-  const queryClient = useQueryClient();
-
-  const [search, setSearch] = useState('');
-  const [status, setStatus] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [page, setPage] = useState(1);
-
-  const [appliedSearch, setAppliedSearch] = useState('');
-  useEffect(() => {
-    const t = setTimeout(() => setAppliedSearch(search.trim()), 300);
-    return () => clearTimeout(t);
-  }, [search]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [appliedSearch, status, dateFrom, dateTo]);
-
+  const { filters, set, setPage, clear, isFiltered, params } = useTableFilters();
   const [detailOrder, setDetailOrder] = useState(null);
 
-  const filters = useMemo(
-    () => ({
-      search: appliedSearch || undefined,
-      status: status || undefined,
-      date_from: dateFrom || undefined,
-      date_to: dateTo || undefined,
-      page,
-      page_size: PAGE_SIZE,
-    }),
-    [appliedSearch, status, dateFrom, dateTo, page],
-  );
-
-  const query = useQuery({
-    queryKey: ['admin', 'orders', filters],
-    queryFn: () => adminService.listOrders(filters),
-    keepPreviousData: true,
+  const { data, isPending, isError, refetch } = useQuery({
+    queryKey: ['admin', 'orders', params],
+    queryFn: () => adminService.listOrders(params),
+    placeholderData: keepPreviousData,
   });
-
-  const results = Array.isArray(query.data?.data)
-    ? query.data.data
-    : Array.isArray(query.data)
-    ? query.data
-    : [];
-  const pagination = query.data?.meta?.pagination || {};
-  const totalCount = pagination.total_items ?? results.length;
-  const totalPages =
-    pagination.total_pages ?? Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const results = data?.results ?? [];
 
   return (
     <div className="space-y-5">
@@ -128,73 +48,60 @@ const AdminOrdersPage = () => {
           Orders
         </h1>
         <p className="mt-1 text-sm text-text-secondary">
-          Monitor and moderate every order on the platform ·{' '}
-          {totalCount.toLocaleString()} total
+          Every order on the platform
+          {data ? ` · ${data.pagination.total_items.toLocaleString()} found` : ''}
         </p>
       </header>
 
       {/* ----- filter bar ----------------------------------------- */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          setAppliedSearch(search.trim());
-        }}
-        className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3"
-      >
-        <div className="relative min-w-[220px] flex-1">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-text-secondary" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by order number…"
-            className="w-full rounded-md border border-border bg-surface py-1.5 pl-8 pr-3 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-          />
-        </div>
-        <div className="flex items-center gap-1.5 text-xs text-text-secondary">
-          <Filter className="h-3.5 w-3.5" />
-          <span>Filter</span>
-        </div>
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3">
+        <SearchField
+          value={filters.search}
+          onChange={(search) => set({ search })}
+          placeholder="Search order number or customer email…"
+        />
         <select
-          value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          aria-label="Status"
+          value={filters.status}
+          onChange={(e) => set({ status: e.target.value })}
           className="rounded-md border border-border bg-surface py-1.5 pl-2 pr-7 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
         >
-          {STATUS_FILTERS.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
+          {STATUS_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
             </option>
           ))}
         </select>
-        <DateField label="From" value={dateFrom} onChange={setDateFrom} />
-        <DateField label="To" value={dateTo} onChange={setDateTo} />
-        {(status || dateFrom || dateTo) && (
+        <DateField label="From" value={filters.dateFrom} onChange={(dateFrom) => set({ dateFrom })} />
+        <DateField label="To" value={filters.dateTo} onChange={(dateTo) => set({ dateTo })} />
+        <SortToggle
+          oldestFirst={filters.oldestFirst}
+          onChange={(oldestFirst) => set({ oldestFirst })}
+        />
+        {isFiltered && (
           <button
             type="button"
-            onClick={() => {
-              setStatus('');
-              setDateFrom('');
-              setDateTo('');
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-text-secondary hover:bg-surface-100"
+            onClick={clear}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-100"
           >
             <X className="h-3 w-3" /> Clear
           </button>
         )}
-      </form>
+      </div>
 
       {/* ----- table ---------------------------------------------- */}
       <div className="overflow-hidden rounded-xl border border-surface-200 bg-surface shadow-sm">
-        {query.isLoading ? (
+        {isPending ? (
           <div className="space-y-2 p-4">
             {Array.from({ length: 8 }).map((_, i) => (
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
+        ) : isError ? (
+          <ErrorState title="Could not load the orders" onRetry={refetch} />
         ) : results.length === 0 ? (
           <EmptyState
-            title="No orders match your filters"
-            description="Try clearing the search box or changing the status/date filters."
+            title={isFiltered ? 'No orders match your filters' : 'No orders yet'}
             className="border-0 bg-transparent py-12"
           />
         ) : (
@@ -213,28 +120,31 @@ const AdminOrdersPage = () => {
               </thead>
               <tbody>
                 {results.map((o) => {
-                  const customer =
-                    o.shipping_address?.full_name || 'Unknown customer';
                   return (
                     <tr
                       key={o.order_number}
                       onClick={() => setDetailOrder(o.order_number)}
                       className="cursor-pointer border-b border-surface-100 last:border-0 hover:bg-surface-50/60"
                     >
-                      <td className="px-4 py-2.5 font-mono text-xs text-text-primary">
-                        {o.order_number}
+                      <td className="px-4 py-2.5">
+                        <button
+                          type="button"
+                          className="whitespace-nowrap font-mono text-xs text-text-primary hover:text-accent-600 hover:underline"
+                        >
+                          {o.order_number}
+                        </button>
                       </td>
                       <td className="px-4 py-2.5 text-text-secondary">
-                        {customer}
+                        {o.shipping_address?.full_name}
                       </td>
                       <td className="px-4 py-2.5 text-text-secondary">
-                        {o.item_count ?? o.items?.length ?? 0}
+                        {o.item_count}
                       </td>
                       <td className="px-4 py-2.5 text-right font-medium text-text-primary">
                         {formatPrice(o.total)}
                       </td>
                       <td className="px-4 py-2.5">
-                        <StatusBadge status={o.status} size="sm" />
+                        <StatusBadge status={o.status} label={orderStatusLabel(o)} size="sm" />
                       </td>
                       <td className="px-4 py-2.5 text-text-secondary">
                         {humanise(o.payment_status)}
@@ -249,41 +159,15 @@ const AdminOrdersPage = () => {
             </table>
           </div>
         )}
-
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between border-t border-surface-200 bg-surface-50 px-4 py-2.5 text-xs text-text-secondary">
-            <span>
-              Page {page} of {totalPages} · {totalCount.toLocaleString()} orders
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={page <= 1}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" /> Prev
-              </button>
-              <button
-                type="button"
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={page >= totalPages}
-                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Next <ChevronRight className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
       </div>
+      {data?.pagination.total_pages > 1 && (
+        <Pagination pagination={data.pagination} onPageChange={setPage} />
+      )}
 
       {detailOrder && (
         <OrderDetailModal
           orderNumber={detailOrder}
-          onClose={() => {
-            setDetailOrder(null);
-            queryClient.invalidateQueries({ queryKey: ['admin', 'orders'] });
-          }}
+          onClose={() => setDetailOrder(null)}
         />
       )}
     </div>
@@ -291,19 +175,6 @@ const AdminOrdersPage = () => {
 };
 
 // ---------- sub-components --------------------------------------------
-
-const DateField = ({ label, value, onChange }) => (
-  <label className="flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-xs text-text-secondary">
-    <Calendar className="h-3.5 w-3.5" />
-    <span>{label}</span>
-    <input
-      type="date"
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="border-0 bg-transparent p-0 text-xs text-text-primary focus:outline-none focus:ring-0"
-    />
-  </label>
-);
 
 const OrderDetailModal = ({ orderNumber, onClose }) => {
   const query = useQuery({
@@ -329,7 +200,7 @@ const OrderDetailModal = ({ orderNumber, onClose }) => {
           className="border-0 bg-transparent py-10"
         />
       ) : (
-        <OrderDetail order={query.data?.data || query.data} />
+        <OrderDetail order={query.data} />
       )}
     </Modal>
   );
@@ -337,7 +208,6 @@ const OrderDetailModal = ({ orderNumber, onClose }) => {
 
 const OrderDetail = ({ order }) => {
   if (!order) return null;
-  const addr = order.shipping_address || {};
   const items = order.items || [];
 
   return (
@@ -363,9 +233,10 @@ const OrderDetail = ({ order }) => {
           )}
         </Detail>
         <Detail label="Payment method">
-          {order.payment_method
-            ? humanise(order.payment_method)
-            : '—'}
+          {paymentMethod(order).label}
+          {order.payment_trx_id && (
+            <span className="block font-mono text-xs">{order.payment_trx_id}</span>
+          )}
         </Detail>
       </section>
 
@@ -374,22 +245,7 @@ const OrderDetail = ({ order }) => {
           Shipping address
         </h3>
         <div className="mt-2 rounded-lg border border-surface-200 bg-surface-50 p-4 text-sm">
-          <p className="font-medium text-text-primary">
-            {addr.full_name || '—'}
-          </p>
-          {addr.phone && (
-            <p className="text-xs text-text-secondary">{addr.phone}</p>
-          )}
-          <p className="mt-1 text-text-secondary">
-            {addr.address_line1}
-            {addr.address_line2 ? `, ${addr.address_line2}` : ''}
-          </p>
-          <p className="text-text-secondary">
-            {[addr.city, addr.state, addr.postal_code]
-              .filter(Boolean)
-              .join(', ')}
-            {addr.country ? ` · ${addr.country}` : ''}
-          </p>
+          <AddressBlock address={order.shipping_address} />
         </div>
       </section>
 
@@ -400,17 +256,10 @@ const OrderDetail = ({ order }) => {
         <ul className="mt-2 divide-y divide-surface-200 rounded-lg border border-surface-200 bg-surface">
           {items.map((it) => (
             <li key={it.id} className="flex flex-wrap items-start gap-3 p-3">
-              {it.primary_image_url ? (
-                <img
-                  src={it.primary_image_url}
-                  alt=""
-                  className="h-14 w-14 flex-none rounded-md border border-surface-200 object-cover"
-                />
-              ) : (
-                <div className="flex h-14 w-14 flex-none items-center justify-center rounded-md border border-dashed border-surface-300 bg-surface-50 text-xs text-text-secondary">
-                  ?
-                </div>
-              )}
+              <ProductImage
+                src={it.primary_image_url}
+                className="h-14 w-14 flex-none rounded-md border border-surface-200 object-cover"
+              />
               <div className="min-w-0 flex-1">
                 <p className="font-medium text-text-primary">
                   {it.product_name_snapshot || 'Product'}
@@ -459,6 +308,9 @@ const OrderDetail = ({ order }) => {
           )}
           <div className="my-1 border-t border-surface-200" />
           <Row label="Total" value={formatPrice(order.total)} bold />
+          {Number(order.refunded_amount) > 0 && (
+            <Row label="Refunded" value={formatPrice(order.refunded_amount)} />
+          )}
         </dl>
       </section>
 

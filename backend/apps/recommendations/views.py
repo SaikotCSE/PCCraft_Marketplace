@@ -16,21 +16,25 @@ state from a single fetch.
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable
+import uuid
+from collections.abc import Iterable
+from typing import Any
 
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
+from rest_framework.exceptions import NotFound
 from rest_framework.request import Request
 
 from apps.categories.models import Category
 from apps.common.response import api_response
-from apps.products.models import Product, ProductStatus
+from apps.products.models import Product
 from apps.products.serializers import ProductListSerializer
 from apps.recommendations.services import ProductViewService
 from apps.recommendations.strategies import (
-    CoOccurrenceStrategy,
     ContentBasedStrategy,
+    CoOccurrenceStrategy,
     PersonalizedStrategy,
     RecentlyViewedStrategy,
     TrendingStrategy,
@@ -45,26 +49,18 @@ MAX_LIMIT = 50
 # ---------------------------------------------------------------------------
 # Hydration helper
 # ---------------------------------------------------------------------------
-def _hydrate(product_ids: Iterable[Any], *, slug_map: dict[str, Any] | None = None) -> list[dict]:
-    """Resolve product IDs to serialized payloads in ranking order.
-
-    ``slug_map`` is a pre-computed {slug: product_id} dict so the slug-based
-    endpoints can resolve without an extra DB hit when the slug is provided.
-    """
-    ids = [pid for pid in product_ids if pid is not None]
-    if not ids:
-        return []
-    qs = (
-        Product.objects
-        .filter(
-            pk__in=ids,
-            is_active=True,
-            status=ProductStatus.ACTIVE,
-        )
-    )
-    by_id = {str(p.pk): p for p in qs}
-    ordered = [by_id[str(pid)] for pid in ids if str(pid) in by_id]
-    return ProductListSerializer(ordered, many=True).data
+def _respond(request: Request, source: str, product_ids: Iterable[Any]):
+    """Turn ranked ids into product cards, dropping what is no longer on sale."""
+    ids = [str(pid) for pid in product_ids]
+    products = {
+        str(p.pk): p for p in Product.objects.public().for_cards().filter(pk__in=ids)
+    }
+    results = ProductListSerializer(
+        [products[pid] for pid in ids if pid in products],
+        many=True,
+        context={"request": request},
+    ).data
+    return api_response(data={"count": len(results), "source": source, "results": results})
 
 
 def _limit_from_request(request: Request, default: int = DEFAULT_LIMIT) -> int:
@@ -97,26 +93,19 @@ def trending(request: Request):
     cat_raw = request.query_params.get("category")
     category_id: str | None = None
     if cat_raw:
-        # 1. Try direct UUID match (forward-compatible, e.g. admin tooling).
         try:
-            if Category.objects.filter(pk=cat_raw, is_active=True).exists():
-                category_id = cat_raw
-        except (TypeError, ValueError):
-            pass
-        # 2. Fall back to slug lookup (what the frontend actually sends).
-        if not category_id:
-            cat = Category.objects.filter(slug=cat_raw, is_active=True).only("id").first()
-            if cat is not None:
-                category_id = str(cat.id)
+            lookup = Q(pk=uuid.UUID(cat_raw))
+        except ValueError:
+            lookup = Q(slug=cat_raw)
+        category = Category.objects.filter(lookup).only("id").first()
+        if category is None:
+            raise NotFound("Category not found.")
+        category_id = str(category.pk)
     ids = TrendingStrategy().get_recommendations(
         context={"category_id": category_id},
         limit=limit,
     )
-    return api_response(data={
-        "count": len(ids),
-        "source": "trending",
-        "results": _hydrate(ids),
-    })
+    return _respond(request, "trending", ids)
 
 
 # ---------------------------------------------------------------------------
@@ -131,11 +120,7 @@ def personalized(request: Request):
         context={"user_id": request.user.id},
         limit=limit,
     )
-    return api_response(data={
-        "count": len(ids),
-        "source": "personalized",
-        "results": _hydrate(ids),
-    })
+    return _respond(request, "personalized", ids)
 
 
 # ---------------------------------------------------------------------------
@@ -154,21 +139,11 @@ def recently_viewed(request: Request):
         context["session_key"] = (
             request.headers.get("X-Session-Key", "") or ""
         )
-    if not context:
-        return api_response(data={
-            "count": 0,
-            "source": "recently-viewed",
-            "results": [],
-        })
     ids = RecentlyViewedStrategy().get_recommendations(
         context=context,
         limit=limit,
     )
-    return api_response(data={
-        "count": len(ids),
-        "source": "recently-viewed",
-        "results": _hydrate(ids),
-    })
+    return _respond(request, "recently-viewed", ids)
 
 
 # ---------------------------------------------------------------------------
@@ -179,18 +154,12 @@ def recently_viewed(request: Request):
 def similar_products(request: Request, slug: str):
     """Content-based recommendations for the given product slug."""
     limit = _limit_from_request(request)
-    product = get_object_or_404(
-        Product, slug=slug, is_active=True, status=ProductStatus.ACTIVE,
-    )
+    product = get_object_or_404(Product.objects.public(), slug=slug)
     ids = ContentBasedStrategy().get_recommendations(
         context={"product_id": product.id},
         limit=limit,
     )
-    return api_response(data={
-        "count": len(ids),
-        "source": "similar",
-        "results": _hydrate(ids),
-    })
+    return _respond(request, "similar", ids)
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +171,8 @@ def frequently_bought_together(request: Request, slug: str):
     """Frequently-Bought-Together for the given product slug.
 
     The :class:`CoOccurrenceStrategy` itself implements the 3-tier
-    fallback (manual rules → order co-occurrence → category top
-    sellers) so this endpoint just relays the ranked product IDs.
+    fallback (manual rules → order co-occurrence → best sellers that
+    go with the product) so this endpoint just relays the ranked IDs.
 
     ``source`` is reported as ``"frequently-bought-together"`` for
     backward compatibility with the React client; the breakdown of
@@ -211,18 +180,12 @@ def frequently_bought_together(request: Request, slug: str):
     to the API -- it's an internal optimisation detail.
     """
     limit = _limit_from_request(request)
-    product = get_object_or_404(
-        Product, slug=slug, is_active=True, status=ProductStatus.ACTIVE,
-    )
+    product = get_object_or_404(Product.objects.public(), slug=slug)
     ids = CoOccurrenceStrategy().get_recommendations(
         context={"product_id": product.id},
         limit=limit,
     )
-    return api_response(data={
-        "count": len(ids),
-        "source": "frequently-bought-together",
-        "results": _hydrate(ids),
-    })
+    return _respond(request, "frequently-bought-together", ids)
 
 
 # ---------------------------------------------------------------------------
@@ -235,30 +198,24 @@ def track_view_for_product(
     *,
     slug: str,
     session_key: str = "",
-    ip_address: str = "",
 ):
     """Persist a ProductView for the given product slug.
 
     Returns ``202 Accepted`` since this is fire-and-forget telemetry --
     the client does not need to wait for a payload beyond an ack.
     """
-    product = get_object_or_404(
-        Product, slug=slug, is_active=True, status=ProductStatus.ACTIVE,
-    )
+    product = get_object_or_404(Product.objects.public(), slug=slug)
     user = request.user if request.user.is_authenticated else None
     session_key = session_key or request.headers.get("X-Session-Key", "")
     row = ProductViewService.track_view(
         product=product,
         user=user,
         session_key=session_key,
-        ip_address=ip_address,
     )
     return api_response(
         data={
-            "tracked": True,
-            "id": str(row.id),
-            "product": str(row.product_id),
-            "viewed_at": row.viewed_at.isoformat(),
+            "tracked": row is not None,
+            "product": str(product.pk),
         },
         status=status.HTTP_202_ACCEPTED,
     )

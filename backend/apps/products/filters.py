@@ -1,13 +1,14 @@
 """django-filter integration for products.
 
-We annotate the queryset with ``effective_price_db`` so that
-``min_price``/``max_price`` filters and ``?ordering=price`` can target
-a single computed column rather than wrestling with Python properties.
+Prices are filtered and sorted on ``effective_price_db`` (see
+``ProductQuerySet.with_effective_price``), so shoppers get results for the
+price they would actually pay.
 """
 from __future__ import annotations
 
-from django.db.models import Case, F, FloatField, IntegerField, Q, Value, When
-from django.utils import timezone
+from uuid import UUID
+
+from django.db.models import F
 from django_filters import (
     BaseInFilter,
     BooleanFilter,
@@ -16,107 +17,97 @@ from django_filters import (
     NumberFilter,
     OrderingFilter,
 )
+from rest_framework.exceptions import ValidationError
 
+from apps.categories.models import Category
+from apps.compatibility.services import CompatibilityService
+from apps.products.facets import spec_filters
 from apps.products.models import Product
-
-
-def _annotate_effective_price(qs):
-    now = timezone.now()
-    return qs.annotate(
-        effective_price_db=Case(
-            When(
-                Q(discounted_price__isnull=False)
-                & (
-                    Q(discount_start__isnull=True, discount_end__isnull=True)
-                    | Q(discount_start__lte=now, discount_end__gte=now)
-                    | Q(discount_start__lte=now, discount_end__isnull=True)
-                    | Q(discount_start__isnull=True, discount_end__gte=now)
-                ),
-                then=F("discounted_price"),
-            ),
-            default=F("base_price"),
-            output_field=IntegerField(),
-        ),
-        discount_percent_db=Case(
-            When(
-                Q(discounted_price__isnull=False) & Q(base_price__gt=0),
-                then=(
-                    (F("base_price") - F("discounted_price"))
-                    * 100.0
-                    / F("base_price")
-                ),
-            ),
-            default=Value(0.0),
-            output_field=FloatField(),
-        ),
-    )
+from apps.products.services import ProductSearchService
 
 
 class CharInFilter(BaseInFilter, CharFilter):
     """Comma-separated list of strings (e.g. brand slugs)."""
 
-    pass
+
+
+class ProductOrderingFilter(OrderingFilter):
+    """Adds ``relevance``, which only means something next to ``search``."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.extra["choices"] = [("relevance", "Best match"), *self.extra["choices"]]
+
+    def filter(self, qs, value):
+        if value and "relevance" in value:
+            # ``filter_search`` has put the best matches first already.
+            return qs
+        return super().filter(qs, value)
 
 
 class ProductFilter(FilterSet):
-    """Public catalog filter.
+    """Filters of the public catalogue and of ``/api/v1/search/``.
 
     * ``category`` — root or leaf slug; includes descendants.
     * ``brand``    — comma-separated list of brand slugs.
     * ``min_price``/``max_price`` — applied to the discounted price when
       the window is active, else the base price.
+    * ``min_rating`` — average review score, 1 to 5.
     * ``in_stock`` — boolean; matches ``stock_quantity > 0``.
     * ``featured`` — boolean; ``is_featured=True``.
+    * ``vendor``   — vendor id.
+    * ``search``   — words to look for; best matches first, unless
+      ``ordering`` says otherwise.
     * ``is_featured`` is admin-set; ``featured=1`` is exposed publicly.
+    * ``fits``     — comma-separated product ids of a PC build; hides parts
+      that clash with them. Needs a ``category``.
+    * ``spec__<key>`` — see :mod:`apps.products.facets`.
     """
 
     category = CharInFilter(method="filter_category")
     brand = CharInFilter(method="filter_brand")
     min_price = NumberFilter(method="filter_min_price")
     max_price = NumberFilter(method="filter_max_price")
+    min_rating = NumberFilter(field_name="average_rating", lookup_expr="gte")
     in_stock = BooleanFilter(method="filter_in_stock")
     featured = BooleanFilter(method="filter_featured")
     on_sale = BooleanFilter(method="filter_on_sale")
-    search = CharInFilter(method="filter_search")
+    vendor = NumberFilter(field_name="vendor_id")
+    fits = CharInFilter(method="filter_fits")
+    search = CharFilter(method="filter_search")
 
-    ordering = OrderingFilter(
+    ordering = ProductOrderingFilter(
         fields=(
             ("effective_price_db", "price"),
-            ("-effective_price_db", "-price"),
             ("created_at", "created_at"),
-            ("-created_at", "-created_at"),
             ("average_rating", "avg_rating"),
-            ("-average_rating", "-avg_rating"),
+            ("total_sold", "popularity"),
             ("discount_percent_db", "discount_percent"),
-            ("-discount_percent_db", "-discount_percent"),
             ("name", "name"),
         ),
     )
 
     class Meta:
         model = Product
-        fields = ("category", "brand", "min_price", "max_price",
-                  "in_stock", "featured", "on_sale", "search", "ordering")
+        fields = ("category", "brand", "min_price", "max_price", "min_rating",
+                  "in_stock", "featured", "on_sale", "vendor", "fits", "search", "ordering")
 
     # ------------------------------------------------------------------
     # Filter implementations
     # ------------------------------------------------------------------
     def filter_queryset(self, queryset):
-        # Apply price / ordering annotation up-front.
-        qs = _annotate_effective_price(queryset)
-        return super().filter_queryset(qs)
+        queryset = super().filter_queryset(queryset.with_effective_price())
+        for spec_filter in spec_filters(self.data):
+            if spec_filter.is_active:
+                queryset = spec_filter.apply(queryset)
+        # Last, because it checks the products that are left one by one.
+        parts = self.form.cleaned_data.get("fits")
+        if parts and self.form.cleaned_data.get("category"):
+            queryset = CompatibilityService.exclude_misfits(queryset, parts)
+        return queryset
 
     def filter_category(self, queryset, name, value):
-        from apps.categories.models import Category
-        slugs = list(value)
-        categories = list(Category.objects.filter(slug__in=slugs))
-        if not categories:
-            return queryset.none()
-        ids = set()
-        for cat in categories:
-            ids.add(cat.pk)
-            ids.update(cat.get_descendants().values_list("pk", flat=True))
-        return queryset.filter(category_id__in=ids)
+        return queryset.filter(category_id__in=Category.ids_with_children(value))
 
     def filter_brand(self, queryset, name, value):
         return queryset.filter(brand__slug__in=list(value))
@@ -138,31 +129,24 @@ class ProductFilter(FilterSet):
         return queryset.filter(is_featured=False)
 
     def filter_on_sale(self, queryset, name, value):
-        """True iff a discount window is active and the sale price is
-        strictly below the base price (so we never show items whose
-        ``discounted_price`` is null or equal to ``base_price``).
-        """
+        """True iff the product sells below its list price right now."""
         if not value:
             return queryset
-        now = timezone.now()
-        active_window = (
-            Q(discount_start__isnull=True, discount_end__isnull=True)
-            | Q(discount_start__lte=now, discount_end__gte=now)
-            | Q(discount_start__lte=now, discount_end__isnull=True)
-            | Q(discount_start__isnull=True, discount_end__gte=now)
-        )
-        return queryset.filter(
-            active_window,
-            discounted_price__isnull=False,
-            base_price__gt=F("discounted_price"),
-        )
+        return queryset.filter(effective_price_db__lt=F("base_price"))
+
+    def filter_fits(self, queryset, name, value):
+        for part in value:
+            try:
+                UUID(part)
+            except ValueError:
+                raise ValidationError({name: ["Use product ids, separated by commas."]}) from None
+        return queryset  # filter_queryset() applies it
 
     def filter_search(self, queryset, name, value):
-        term = (value or "").strip()
+        # PostgreSQL can't store NUL characters, so nothing contains one.
+        term = value.replace("\x00", "").strip()
         if not term:
             return queryset
-        return queryset.filter(
-            Q(name__icontains=term)
-            | Q(short_description__icontains=term)
-            | Q(sku__icontains=term)
+        return ProductSearchService.match(queryset, term).order_by(
+            "-_rank", "-total_sold", "pk",
         )

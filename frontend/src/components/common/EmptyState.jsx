@@ -18,9 +18,9 @@ const EmptyState = ({
     <div className="flex h-14 w-14 items-center justify-center rounded-full bg-surface-100 text-text-secondary">
       <Icon className="h-7 w-7" aria-hidden="true" />
     </div>
-    <h3 className="mt-4 font-heading text-lg font-semibold text-text-primary">
+    <h2 className="mt-4 font-heading text-lg font-semibold text-text-primary">
       {title}
-    </h3>
+    </h2>
     {description && (
       <p className="mt-2 max-w-md text-sm text-text-secondary">{description}</p>
     )}
@@ -28,7 +28,7 @@ const EmptyState = ({
       <button
         type="button"
         onClick={onAction}
-        className="mt-6 rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent-400"
+        className="mt-6 rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent-600"
       >
         {actionLabel}
       </button>

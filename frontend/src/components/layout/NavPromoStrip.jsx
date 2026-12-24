@@ -1,112 +1,56 @@
 // NavPromoStrip — the slim "moving news" banner under the navbar.
 //
 // Three lanes, balanced width on lg+:
-//   1. Newest Deals   — live discount pills (auto-rotates every 4.5s)
-//   2. Ticker         — free shipping / promo code / sale announcements
+//   1. Deals          — products on sale now (auto-rotates every 4.5s)
+//   2. Ticker         — what the shop offers
 //                       (auto-rotates every 4s, marquee-style fade)
-//   3. Trust stats    — verified vendors, fast delivery, easy returns
+//   3. Trust stats    — verified vendors, payment, returns
 //
 // Hidden on small screens — the mobile search drawer handles that
 // real estate instead.
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { Tag, Truck, BadgeCheck, Sparkles } from 'lucide-react';
 
 import { productService } from '@services/productService';
 import { paths } from '@routes/routePaths';
+import { FLAT_SHIPPING_FEE } from '@utils/constants';
+import { formatPrice } from '@utils/formatters';
 
+// Only promise what the shop really does: these mirror the shipping fee,
+// the return window and the vendor review in the backend.
 const TICKER_MESSAGES = [
-  {
-    icon: Truck,
-    text: 'Free shipping on orders over ৳5,000',
-    tone: 'text-info',
-  },
+  { icon: Truck, text: `Flat ৳${FLAT_SHIPPING_FEE} delivery on every order`, tone: 'text-info' },
   {
     icon: Sparkles,
-    text: '10% off first order — code PCCRAFT10',
-    tone: 'text-accent-400',
-  },
-  {
-    icon: Tag,
-    text: 'Bundle deals: save up to 15% on CPU + motherboard',
-    tone: 'text-success',
-  },
-  {
-    icon: Sparkles,
-    text: 'Build your PC and skip compatibility errors',
+    text: 'Build your PC and check that the parts fit together',
     tone: 'text-warning',
   },
-  {
-    icon: Truck,
-    text: 'Same-day dispatch from verified vendors',
-    tone: 'text-info',
-  },
+  { icon: Tag, text: 'Pay cash on delivery', tone: 'text-success' },
 ];
 
 const TRUST_STATS = [
   { icon: BadgeCheck, label: 'Verified vendors', sub: 'Trade-licensed' },
-  { icon: Truck, label: 'Fast delivery', sub: 'Same-day dispatch' },
+  { icon: Truck, label: 'Cash on delivery', sub: 'On every order' },
   { icon: Tag, label: 'Easy returns', sub: '7-day window' },
 ];
 
-// Discount % helper — same formula as backend discount_percent().
-const discountPercent = (p) => {
-  if (!p) return 0;
-  const base = Number(p.base_price ?? p.price ?? 0);
-  const sale = Number(p.discounted_price ?? 0);
-  if (!base || !sale || sale >= base) return 0;
-  return Math.round(((base - sale) / base) * 100);
-};
-
-const formatPrice = (p) => {
-  if (!p) return '';
-  const sale = Number(p.discounted_price);
-  if (sale && Number(p.base_price ?? p.price ?? 0) > sale) {
-    return `৳${sale.toLocaleString('en-IN')}`;
-  }
-  const price = Number(p.base_price ?? p.price ?? 0);
-  return `৳${price.toLocaleString('en-IN')}`;
-};
-
 const NavPromoStrip = () => {
-  const [deals, setDeals] = useState([]);
+  const { data } = useQuery({
+    queryKey: ['products', 'navbar-deals'],
+    queryFn: () =>
+      productService.list({
+        on_sale: true,
+        in_stock: true,
+        ordering: '-discount_percent',
+        page_size: 5,
+      }),
+    staleTime: 5 * 60_000,
+  });
+  const deals = data?.results ?? [];
   const [tickerIndex, setTickerIndex] = useState(0);
   const [dealIndex, setDealIndex] = useState(0);
-
-  // Live deals feed — newest with the highest discount first. If the
-  // backend doesn't expose a discount filter we still get fresh items
-  // via `-created_at` ordering.
-  useEffect(() => {
-    let mounted = true;
-    productService
-      .list({
-        ordering: '-created_at',
-        page_size: 8,
-        in_stock: true,
-      })
-      .then((data) => {
-        if (!mounted) return;
-        const list = Array.isArray(data?.results)
-          ? data.results
-          : Array.isArray(data)
-            ? data
-            : [];
-        const withDiscount = list
-          .map((p) => ({ p, pct: discountPercent(p) }))
-          .filter((x) => x.pct > 0)
-          .sort((a, b) => b.pct - a.pct)
-          .slice(0, 5)
-          .map((x) => x.p);
-        setDeals(withDiscount);
-      })
-      .catch(() => {
-        if (!mounted) return;
-        setDeals([]);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, []);
 
   // Tick the rotating chips.
   useEffect(() => {
@@ -124,47 +68,37 @@ const NavPromoStrip = () => {
     return () => clearInterval(id);
   }, []);
 
-  const activeDeal = deals[dealIndex];
-  const activeTicker = TICKER_MESSAGES[tickerIndex];
-
-  const dealBadge = useMemo(
-    () => (activeDeal ? `${discountPercent(activeDeal)}% OFF` : ''),
-    [activeDeal]
-  );
+  const activeDeal = deals[dealIndex % deals.length];
 
   return (
     <div className="hidden border-t border-accent-500/10 bg-gradient-to-r from-primary-900/80 via-primary-800/70 to-primary-900/80 md:block">
       <div className="mx-auto flex h-10 max-w-7xl items-center gap-4 px-4 sm:px-6 lg:px-8">
-        {/* Lane 1 — Newest Deals chip */}
+        {/* Lane 1 — deals, while there are any */}
+        {activeDeal && (
         <div className="flex flex-shrink-0 items-center gap-2">
           <Link
-            to={`${paths.products()}?ordering=-created_at&in_stock=1`}
-            className="inline-flex items-center gap-1.5 rounded-full bg-accent-500 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-primary-900 shadow-sm shadow-accent-500/30 transition hover:bg-accent-400"
+            to={`${paths.products()}?on_sale=true&in_stock=true`}
+            className="inline-flex items-center gap-1.5 rounded-full bg-accent-500 px-2.5 py-1 text-[11px] font-bold uppercase tracking-wider text-white shadow-sm shadow-accent-500/30 transition hover:bg-accent-600"
           >
             <Tag className="h-3 w-3" />
-            Newest deals
+            Deals
           </Link>
 
-          {activeDeal ? (
             <Link
-              key={activeDeal.id ?? activeDeal.slug ?? dealIndex}
-              to={`/products/${activeDeal.slug ?? activeDeal.id}/`}
+              key={activeDeal.id}
+              to={paths.productDetail(activeDeal.slug)}
               className="flex max-w-[260px] items-center gap-1.5 truncate text-xs text-text-inverse/80 transition hover:text-accent-300"
             >
               <span className="truncate font-medium">{activeDeal.name}</span>
-              <span className="rounded-full bg-danger/90 px-1.5 py-0.5 text-[10px] font-bold text-text-inverse">
-                {dealBadge}
+              <span className="rounded-full bg-danger-700 px-1.5 py-0.5 text-[10px] font-bold text-text-inverse">
+                {activeDeal.discount_percent}% OFF
               </span>
               <span className="hidden text-[11px] text-text-inverse/60 sm:inline">
-                {formatPrice(activeDeal)}
+                {formatPrice(activeDeal.effective_price)}
               </span>
             </Link>
-          ) : (
-            <span className="text-[11px] text-text-inverse/50">
-              Fresh drops updated daily
-            </span>
-          )}
         </div>
+        )}
 
         {/* Lane 2 — Ticker (rotating message) */}
         <div className="relative hidden h-6 flex-1 items-center overflow-hidden text-xs lg:flex">
@@ -180,8 +114,8 @@ const NavPromoStrip = () => {
                     : '-translate-y-2 opacity-0'
                 } ${m.tone}`}
               >
-                <Icon className="h-3.5 w-3.5" />
-                <span className="font-medium">{m.text}</span>
+                <Icon className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate font-medium">{m.text}</span>
               </span>
             );
           })}
@@ -197,7 +131,7 @@ const NavPromoStrip = () => {
                 <span className="font-medium text-text-inverse/80">
                   {s.label}
                 </span>
-                <span className="text-text-inverse/50">· {s.sub}</span>
+                <span className="text-text-inverse/65">· {s.sub}</span>
               </span>
             );
           })}

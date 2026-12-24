@@ -74,7 +74,6 @@ class ErrorBoundary extends Component {
       children,
       fallbackTitle = 'Something went wrong',
       fallbackDescription,
-      showReload = true,
       // Scope 'page' = inside withSuspense (default), 'app' = top-level
       // around the router. Slight UX difference: 'app' emphasizes
       // reload because there is no parent chrome to fall back on.

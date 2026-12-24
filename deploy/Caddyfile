@@ -1,0 +1,74 @@
+# The public web server: the website, uploaded pictures, and the API behind it.
+#
+# Give it a domain name in SITE_ADDRESS, and it gets and renews the HTTPS
+# certificate by itself. "localhost" works too, with a certificate that only
+# this computer trusts.
+
+{$SITE_ADDRESS:localhost} {
+	encode zstd gzip
+	log
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=()"
+		-Server
+	}
+
+	# `route` keeps this order.
+	route {
+		# Django: the API, its docs and admin, the sitemap and preview cards.
+		@django path /api/* /django-admin/* /robots.txt /sitemap*.xml /share/*
+		handle @django {
+			request_body {
+				max_size 80MB
+			}
+			reverse_proxy {$API_ADDRESS:api:8000}
+		}
+
+		# Styles and scripts of Django's own pages.
+		handle_path /static/* {
+			root {$STATIC_DIR:/srv/static}
+			header Cache-Control "public, max-age=86400"
+			file_server
+		}
+
+		# Every upload gets a name of its own, so a picture never changes.
+		handle_path /media/* {
+			root {$MEDIA_DIR:/srv/media}
+			header Cache-Control "public, max-age=31536000, immutable"
+			header Content-Security-Policy "default-src 'none'; sandbox"
+			file_server
+		}
+
+		root {$SITE_DIR:/srv/site}
+
+		# Built files carry a fingerprint of their content in the name.
+		handle /assets/* {
+			header Cache-Control "public, max-age=31536000, immutable"
+			file_server
+		}
+
+		# Programs that make link previews don't run JavaScript. They get the
+		# page as a card from Django, see backend/apps/seo/views.py.
+		@preview {
+			header_regexp User-Agent (?i)facebookexternalhit|facebot|whatsapp|twitterbot|telegrambot|linkedinbot|slackbot|discordbot|pinterestbot|skypeuripreview|viber
+			not file
+		}
+		handle @preview {
+			rewrite * /share{uri}
+			reverse_proxy {$API_ADDRESS:api:8000}
+		}
+
+		# Everything else is a file of the website, or one of its pages.
+		handle {
+			header Cache-Control "no-cache"
+			# Pictures may come from anywhere: brand logos, a CDN for uploads.
+			header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+			try_files {path} /index.html
+			file_server
+		}
+	}
+}

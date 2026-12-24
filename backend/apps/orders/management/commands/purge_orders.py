@@ -1,8 +1,8 @@
 """``python manage.py purge_orders`` -- wipe the Order table.
 
 Module 4 dev cleanup. Removes every ``Order`` row in the database; the
-``OrderItem``/``OrderStatusHistory``/``ReturnRequest`` rows cascade via
-FK so this is a single delete call.
+``OrderItem`` and ``ReturnRequest`` rows cascade, so this is a single delete
+call.
 
 This is intentionally destructive: there is no soft-delete, no
 archive, no "are-you-really-sure" undo. Use it to reset dev/test
@@ -20,13 +20,13 @@ from __future__ import annotations
 
 from django.core.management.base import BaseCommand, CommandError
 
-from apps.orders.models import Order
+from apps.orders.models import Order, OrderStatus
 
 
 class Command(BaseCommand):
     help = (
-        "Delete every Order row (and cascading OrderItem / history / "
-        "ReturnRequest). Intended for dev/test resets."
+        "Delete every Order row (and cascading OrderItem / ReturnRequest). "
+        "Intended for dev/test resets."
     )
 
     def add_arguments(self, parser) -> None:
@@ -46,10 +46,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts) -> None:
         qs = (
-            Order.objects.filter(status__in=["RETURNED", "DELIVERED",
-                                             "SHIPPED", "OUT_FOR_DELIVERY",
-                                             "PROCESSING", "CONFIRMED",
-                                             "PENDING_PAYMENT"])
+            Order.objects.exclude(status=OrderStatus.CANCELLED)
             if opts.get("keep_cancelled")
             else Order.objects.all()
         )
@@ -76,7 +73,7 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS(
             f"Purged {deleted} row(s) across Order / OrderItem / "
-            f"OrderStatusHistory / ReturnRequest."
+            f"ReturnRequest."
         ))
         if numbers:
             preview = ", ".join(numbers[:5])

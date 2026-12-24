@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
+from pathlib import Path
 
 from django.contrib.auth.models import (
     AbstractBaseUser,
@@ -29,7 +30,9 @@ from django.utils import timezone
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
+from apps.common.images import WebImageField
 from apps.common.models import TimeStampedModel
+from apps.common.storage import private_storage
 from apps.common.validators import (
     BDPhoneValidator,
     FileMimeTypeValidator,
@@ -106,6 +109,8 @@ class CustomUserManager(BaseUserManager):
         extra_fields.setdefault("is_staff", True)
         extra_fields.setdefault("is_superuser", True)
         extra_fields.setdefault("role", UserRole.ADMIN)
+        # Whoever runs ``createsuperuser`` does not get an OTP email.
+        extra_fields.setdefault("is_verified", True)
         if extra_fields.get("is_staff") is not True:
             raise ValueError("Superuser must have is_staff=True.")
         if extra_fields.get("is_superuser") is not True:
@@ -146,9 +151,10 @@ class CustomUser(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
         blank=True,
         default="",
     )
-    avatar = models.ImageField(
+    avatar = WebImageField(
         _("avatar"),
         upload_to="profiles/avatars/%Y/%m/",
+        max_side=512,
         null=True,
         blank=True,
         validators=[ImageValidator(max_size_mb=5)],
@@ -202,6 +208,22 @@ class CustomUser(AbstractBaseUser, PermissionsMixin, TimeStampedModel):
     def is_admin_role(self):
         return self.role == UserRole.ADMIN
 
+    @property
+    def can_restart_signup(self) -> bool:
+        """True while this row is only a half-finished customer sign-up.
+
+        Posting the sign-up form again then replaces the password and sends
+        a new code. That must never be possible for staff, vendors or
+        suspended accounts: it would hand the account to whoever posts it.
+        """
+        return (
+            self.role == UserRole.CUSTOMER
+            and self.is_active
+            and not self.is_verified
+            and not self.is_staff
+            and not self.is_superuser
+        )
+
     def clean(self):
         super().clean()
         if self.date_of_birth and self.date_of_birth > date.today():
@@ -254,20 +276,28 @@ class CustomerProfile(TimeStampedModel):
 # ====================================================================
 # VendorProfile
 # ====================================================================
+def _random_name(filename: str) -> str:
+    """Swap the uploaded name for a random one, keeping the extension.
+
+    Two stores uploading ``logo.png`` must not end up competing for it.
+    """
+    return "%s%s" % (uuid.uuid4().hex, Path(filename).suffix.lower())
+
+
 def _trade_license_path(instance, filename):
-    return "documents/trade_licenses/%s/%s" % (timezone.now().strftime("%Y/%m"), filename)
+    return "documents/trade_licenses/%s/%s" % (timezone.now().strftime("%Y/%m"), _random_name(filename))
 
 
 def _nid_path(instance, filename):
-    return "documents/nid_docs/%s/%s" % (timezone.now().strftime("%Y/%m"), filename)
+    return "documents/nid_docs/%s/%s" % (timezone.now().strftime("%Y/%m"), _random_name(filename))
 
 
 def _store_logo_path(instance, filename):
-    return "stores/logos/%s" % filename
+    return "stores/logos/%s" % _random_name(filename)
 
 
 def _store_banner_path(instance, filename):
-    return "stores/banners/%s" % filename
+    return "stores/banners/%s" % _random_name(filename)
 
 
 _DOCUMENT_VALIDATORS = [
@@ -308,12 +338,14 @@ class VendorProfile(TimeStampedModel):
     trade_license_doc = models.FileField(
         _("trade license document"),
         upload_to=_trade_license_path,
+        storage=private_storage,
         validators=_DOCUMENT_VALIDATORS,
     )
     nid_number = models.CharField(_("NID number"), max_length=40)
     nid_doc = models.FileField(
         _("NID document"),
         upload_to=_nid_path,
+        storage=private_storage,
         validators=_DOCUMENT_VALIDATORS,
     )
 
@@ -352,14 +384,16 @@ class VendorProfile(TimeStampedModel):
     )
     store_description = models.TextField(blank=True)
     store_contact_email = models.EmailField(_("store contact email"), blank=True)
-    store_logo = models.ImageField(
+    store_logo = WebImageField(
         upload_to=_store_logo_path,
+        max_side=512,
         null=True,
         blank=True,
         validators=[ImageValidator(max_size_mb=5)],
     )
-    store_banner = models.ImageField(
+    store_banner = WebImageField(
         upload_to=_store_banner_path,
+        max_side=1920,
         null=True,
         blank=True,
         validators=[ImageValidator(max_size_mb=10)],
@@ -385,6 +419,13 @@ class VendorProfile(TimeStampedModel):
 
     def __str__(self):  # pragma: no cover
         return self.store_name
+
+    @classmethod
+    def public(cls) -> models.QuerySet:
+        """The stores that everybody may see."""
+        return cls.objects.filter(
+            status=VendorStatus.APPROVED, user__is_active=True, user__role=UserRole.VENDOR,
+        )
 
     # ---- convenience flags ----
     @property
@@ -415,6 +456,7 @@ class VendorProfile(TimeStampedModel):
             self.store_slug = slug
         super().save(*args, **kwargs)
 
+
 # ====================================================================
 # EmailVerificationCode (OTP) — Module 1 hardening
 # ====================================================================
@@ -433,8 +475,7 @@ class EmailVerificationCode(TimeStampedModel):
       and dispatches the email.
     * ``verify_email(email, code, purpose=SIGNUP)`` checks the latest
       un-used un-expired row for that user, increments ``attempts``,
-      flips ``user.is_verified=True`` + ``is_active=True`` on success,
-      and stamps ``used_at``.
+      flips ``user.is_verified=True`` on success, and stamps ``used_at``.
     * ``resend_verification_code(email, purpose=SIGNUP)`` invalidates
       older rows for that user/purpose by setting ``used_at`` and issues
       a fresh one.
@@ -517,7 +558,7 @@ class EmailVerificationCode(TimeStampedModel):
         import hashlib
 
         salt = (self.created_at or timezone.now()).isoformat()
-        return hashlib.sha256(f"{code}:{salt}".encode("utf-8")).hexdigest()
+        return hashlib.sha256(f"{code}:{salt}".encode()).hexdigest()
 
     def matches(self, code: str) -> bool:
         """Constant-time equality check against the persisted hash."""

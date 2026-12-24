@@ -23,22 +23,22 @@ average.
 from __future__ import annotations
 
 import uuid
+from pathlib import PurePath
 
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.utils import timezone
 
+from apps.common.images import WebImageField
 from apps.common.models import TimeStampedModel
 from apps.products.models import Product
 
 
-def _review_image_path(instance: "ReviewImage", filename: str) -> str:
-    """Upload-to path: ``reviews/images/YYYY/MM/<uuid>-<safe-filename>``."""
-    return "reviews/images/%s/%s/%s" % (
-        instance.created_at.year if instance.created_at else "0000",
-        instance.created_at.month if instance.created_at else "00",
-        filename,
-    )
+def _review_image_path(instance: ReviewImage, filename: str) -> str:
+    """Random names, so an upload can't overwrite or reveal another."""
+    suffix = PurePath(filename).suffix.lower()
+    return timezone.now().strftime("reviews/images/%Y/%m/") + uuid.uuid4().hex + suffix
 
 
 class Review(TimeStampedModel):
@@ -135,7 +135,7 @@ class ReviewImage(TimeStampedModel):
         related_name="images",
         related_query_name="image",
     )
-    image = models.ImageField(upload_to=_review_image_path)
+    image = WebImageField(upload_to=_review_image_path)
 
     class Meta:
         verbose_name = "Review image"

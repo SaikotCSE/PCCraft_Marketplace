@@ -7,15 +7,16 @@ from django.db import models
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
+from apps.common.images import WebImageField
 from apps.common.models import TimeStampedModel
 from apps.common.validators import ImageValidator
 
 
-def _brand_logo_path(instance: "Brand", filename: str) -> str:
+def _brand_logo_path(instance: Brand, filename: str) -> str:
     return "brands/logos/%s/%s" % (uuid.uuid4().hex, filename)
 
 
-def _brand_banner_path(instance: "Brand", filename: str) -> str:
+def _brand_banner_path(instance: Brand, filename: str) -> str:
     return "brands/banners/%s/%s" % (uuid.uuid4().hex, filename)
 
 
@@ -35,16 +36,18 @@ class Brand(TimeStampedModel):
         db_index=True,
     )
 
-    logo = models.ImageField(
+    logo = WebImageField(
         _("logo"),
         upload_to=_brand_logo_path,
+        max_side=512,
         null=True,
         blank=True,
         validators=[ImageValidator(max_size_mb=2)],
     )
-    banner = models.ImageField(
+    banner = WebImageField(
         _("banner"),
         upload_to=_brand_banner_path,
+        max_side=1920,
         null=True,
         blank=True,
         validators=[ImageValidator(max_size_mb=8)],

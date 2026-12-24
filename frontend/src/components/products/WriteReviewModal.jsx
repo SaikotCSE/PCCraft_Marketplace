@@ -18,10 +18,11 @@ import Modal from '@/components/common/Modal';
 import FileUpload from '@/components/common/FileUpload';
 import { reviewService } from '@/services/reviewService';
 import { cn } from '@/utils/cn';
+import { toastError } from '@/utils/toastError';
 
 const TITLE_MIN = 5;
 const BODY_MIN = 30;
-const BODY_MAX = 4000;
+const BODY_MAX = 2000;
 const MAX_IMAGES = 4;
 
 const WriteReviewModal = ({
@@ -41,6 +42,7 @@ const WriteReviewModal = ({
   const [title, setTitle] = useState(existing?.title || '');
   const [body, setBody] = useState(existing?.body || '');
   const [images, setImages] = useState([]); // FileUpload draft items
+  const [dropPhotos, setDropPhotos] = useState(false); // remove those it has now
   const [touched, setTouched] = useState(false);
 
   // Eligibility probe — only run in create mode.
@@ -58,6 +60,7 @@ const WriteReviewModal = ({
     setTitle(existing?.title || '');
     setBody(existing?.body || '');
     setImages([]);
+    setDropPhotos(false);
     setTouched(false);
   }, [open, existing]);
 
@@ -81,37 +84,23 @@ const WriteReviewModal = ({
   }, [rating, title, body]);
 
   const submit = useMutation({
-    mutationFn: async () => {
-      // The spec: rating is immutable after creation — but when editing
-      // we may want to send the original rating unchanged. The serializer
-      // excludes the field, so we send it harmlessly only on create.
-      const payload = {
-        rating,
-        title: title.trim(),
-        body: body.trim(),
-        images: images.map((i) => i.file).filter(Boolean),
-      };
-      if (isEdit) {
-        // Editing — drop rating to satisfy "immutable" rule on backend.
-        delete payload.rating;
-        return reviewService.update(existing.id, payload);
-      }
-      return reviewService.create(productSlug, payload);
+    mutationFn: () => {
+      const payload = { title: title.trim(), body: body.trim() };
+      const files = images.map((image) => image.file);
+      // `images` replaces every photo of the review, so leave it out to keep them.
+      if (files.length > 0 || dropPhotos) payload.images = files;
+      return isEdit
+        ? reviewService.update(existing.id, payload)
+        : reviewService.create(productSlug, { ...payload, rating });
     },
     onSuccess: () => {
       toast.success(isEdit ? 'Review updated.' : 'Thanks — your review is live.');
-      qc.invalidateQueries({ queryKey: ['reviews', productSlug] });
-      qc.invalidateQueries({ queryKey: ['product', productSlug] });
-      qc.invalidateQueries({ queryKey: ['rating-breakdown', productSlug] });
+      for (const key of ['reviews', 'rating-breakdown', 'review-can-review']) {
+        qc.invalidateQueries({ queryKey: [key, productSlug] });
+      }
       onClose?.();
     },
-    onError: (err) => {
-      const detail =
-        err?.response?.data?.error?.message ||
-        err?.response?.data?.detail ||
-        'Could not save your review.';
-      toast.error(detail);
-    },
+    onError: (err) => toastError(err, 'Could not save your review.'),
   });
 
   const submitting = submit.isPending;
@@ -193,19 +182,27 @@ const WriteReviewModal = ({
         >
           {/* Star selector */}
           <div>
-            <label className="mb-1.5 block text-sm font-medium text-text-primary">
-              Your rating
-            </label>
+            <p className="mb-1.5 text-sm font-medium text-text-primary">Your rating</p>
             <div className="flex items-center gap-3">
-              <StarRating value={rating} onChange={setRating} size="lg" />
+              <StarRating
+                value={rating}
+                onChange={isEdit ? undefined : setRating}
+                size="lg"
+              />
               {rating > 0 && (
                 <span className="text-xs text-text-secondary">
                   {rating} of 5 stars
                 </span>
               )}
             </div>
+            {isEdit && (
+              <p className="mt-1 text-xs text-text-secondary">
+                The rating stays as it was. To give another one, delete this review and write a new
+                one.
+              </p>
+            )}
             {ratingInvalid && (
-              <p className="mt-1 text-xs text-danger">{errors.rating}</p>
+              <p className="mt-1 text-xs text-danger-700">{errors.rating}</p>
             )}
           </div>
 
@@ -228,7 +225,6 @@ const WriteReviewModal = ({
                 'w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm shadow-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400',
                 titleInvalid && 'border-danger',
               )}
-              disabled={!isEdit && !canReview}
             />
             <div className="mt-1 flex justify-between text-xs text-text-secondary">
               <span>{titleInvalid && errors.title}</span>
@@ -255,7 +251,6 @@ const WriteReviewModal = ({
                 'w-full resize-y rounded-lg border border-border bg-surface px-3 py-2 text-sm shadow-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400',
                 bodyInvalid && 'border-danger',
               )}
-              disabled={!isEdit && !canReview}
             />
             <div className="mt-1 flex justify-between text-xs text-text-secondary">
               <span>{bodyInvalid && errors.body}</span>
@@ -267,10 +262,38 @@ const WriteReviewModal = ({
 
           {/* Images */}
           <div>
-            <label className="mb-1.5 block text-sm font-medium text-text-primary">
+            <p className="mb-1.5 text-sm font-medium text-text-primary">
               Photos <span className="font-normal text-text-secondary">(optional, up to {MAX_IMAGES})</span>
-            </label>
-            <FileUpload value={images} onChange={setImages} max={MAX_IMAGES} disabled={!isEdit && !canReview} />
+            </p>
+            {existing?.images?.length > 0 && images.length === 0 && (
+              <div className="mb-3">
+                <ul className={cn('flex gap-2', dropPhotos && 'opacity-30')}>
+                  {existing.images.map((image) => (
+                    <li key={image.id}>
+                      <img
+                        src={image.image}
+                        alt=""
+                        className="h-16 w-16 rounded-md border border-border object-cover"
+                      />
+                    </li>
+                  ))}
+                </ul>
+                <label className="mt-2 flex items-center gap-2 text-xs text-text-secondary">
+                  <input
+                    type="checkbox"
+                    checked={dropPhotos}
+                    onChange={(e) => setDropPhotos(e.target.checked)}
+                  />
+                  Remove these photos
+                </label>
+              </div>
+            )}
+            <FileUpload value={images} onChange={setImages} max={MAX_IMAGES} ordered={false} />
+            {existing?.images?.length > 0 && images.length > 0 && (
+              <p className="mt-1 text-xs text-text-secondary">
+                These replace the photos your review has now.
+              </p>
+            )}
           </div>
 
           {/* Submit helper text for edit mode — rating immutable */}

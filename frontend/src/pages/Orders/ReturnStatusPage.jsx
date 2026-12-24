@@ -1,29 +1,22 @@
-// ReturnStatusPage — Module 5 single return request detail.
-//
-// Renders:
-//   - Header: return number, status badge, order link
-//   - Customer info + reason + description
-//   - Evidence image gallery
-//   - Lifecycle Stepper (7 statuses per spec §5)
-//   - Ship-back form when status === APPROVED and customer owns it
-//
-// All actions go through returnService; the page re-fetches after each mutation.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+// ReturnStatusPage — one return request of the signed-in customer: progress,
+// details, photos, and the tracking number form once the vendor approved it.
+import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Loader2, PackageCheck, Truck } from 'lucide-react';
 import toast from 'react-hot-toast';
 
 import { returnService } from '@services/returnService';
 import { usePageTitle } from '@hooks/usePageTitle';
 import EmptyState from '@components/common/EmptyState';
+import ErrorState from '@components/common/ErrorState';
 import Skeleton from '@components/common/Skeleton';
 import StatusBadge from '@components/common/StatusBadge';
 import Stepper from '@components/common/Stepper';
-import { RETURN_STATUSES } from '@utils/constants';
+import { RETURN_REASON_LABELS, RETURN_STATUSES } from '@utils/constants';
 import { formatDate, formatDateTime, formatPrice } from '@utils/formatters';
 import { paths } from '@routes/routePaths';
 
-// Canonical happy-path return lifecycle (spec §5).
 const TIMELINE = [
   { key: RETURN_STATUSES.PENDING, title: 'Submitted', subtitle: 'Awaiting vendor review' },
   { key: RETURN_STATUSES.APPROVED, title: 'Approved', subtitle: 'Send the item back' },
@@ -33,132 +26,80 @@ const TIMELINE = [
   { key: RETURN_STATUSES.REFUNDED, title: 'Refunded', subtitle: 'Money returned' },
 ];
 
-const REASON_LABELS = {
-  DAMAGED: 'Damaged in transit',
-  NOT_AS_DESCRIBED: 'Not as described',
-  WRONG_ITEM: 'Wrong item received',
-  DEFECTIVE: 'Defective / not working',
-  MISSING_PARTS: 'Missing parts or accessories',
-};
-
-// Map server status -> stepper index (1-based for Stepper).
-const stepIndexFor = (status) => {
-  if (status === RETURN_STATUSES.REJECTED) return -1;
-  const idx = TIMELINE.findIndex((s) => s.key === status);
-  return idx >= 0 ? idx + 1 : 0;
-};
+// The step that is highlighted; a refunded return has them all behind it.
+const stepFor = (status) =>
+  status === RETURN_STATUSES.REFUNDED
+    ? TIMELINE.length + 1
+    : TIMELINE.findIndex((step) => step.key === status) + 1;
 
 const ReturnStatusPage = () => {
   usePageTitle('Return · PCCraft');
   const { returnId } = useParams();
   const navigate = useNavigate();
-
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const queryClient = useQueryClient();
   const [tracking, setTracking] = useState('');
-  const [submittingShip, setSubmittingShip] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await returnService.getReturn(returnId);
-      setData(result?.data || result);
-      setTracking(result?.data?.tracking_number_return || result?.tracking_number_return || '');
-    } catch (err) {
-      setError(err?.message || 'Failed to load return');
-    } finally {
-      setLoading(false);
-    }
-  }, [returnId]);
+  const { data, isPending, error, refetch } = useQuery({
+    queryKey: ['returns', 'detail', returnId],
+    queryFn: () => returnService.getReturn(returnId),
+  });
 
-  useEffect(() => {
-    if (returnId) load();
-  }, [returnId, load]);
+  const shipBack = useMutation({
+    mutationFn: () =>
+      returnService.shipBackReturn(returnId, { tracking_number: tracking.trim() }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['returns', 'detail', returnId], updated);
+      queryClient.invalidateQueries({ queryKey: ['returns', 'list'] });
+      toast.success('Tracking number sent to the vendor.');
+    },
+  });
 
-  const onSubmitShipBack = async (e) => {
+  const onSubmitShipBack = (e) => {
     e.preventDefault();
-    const trimmed = tracking.trim();
-    if (trimmed.length < 3) {
-      toast.error('Please enter a valid tracking number.');
-      return;
-    }
-    setSubmittingShip(true);
-    try {
-      await returnService.shipBackReturn(returnId, { tracking_number_return: trimmed });
-      toast.success('Tracking submitted.');
-      await load();
-    } catch (err) {
-      // interceptor handles toast
-    } finally {
-      setSubmittingShip(false);
-    }
+    shipBack.mutate();
   };
 
-  const stepIdx = useMemo(() => stepIndexFor(data?.status), [data?.status]);
-  const isRejected = data?.status === RETURN_STATUSES.REJECTED;
-  const isApproved = data?.status === RETURN_STATUSES.APPROVED;
+  const backLink = (
+    <Link
+      to={paths.returns()}
+      className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-text-primary"
+    >
+      <ArrowLeft className="h-3.5 w-3.5" />
+      Back to returns
+    </Link>
+  );
 
-  // ── render ─────────────────────────────────────────────────────
-  if (loading && !data) {
+  if (isPending || error) {
     return (
       <section className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">
-        <Skeleton className="mb-6 h-6 w-32" />
-        <Skeleton className="mb-4 h-8 w-64" />
-        <div className="space-y-4">
-          <Skeleton className="h-24 w-full" rounded="rounded-xl" />
-          <Skeleton className="h-48 w-full" rounded="rounded-xl" />
-        </div>
+        {backLink}
+        {isPending ? (
+          <div className="space-y-4">
+            <Skeleton className="h-8 w-64" />
+            <Skeleton className="h-24 w-full" rounded="rounded-xl" />
+            <Skeleton className="h-48 w-full" rounded="rounded-xl" />
+          </div>
+        ) : error.response?.status === 404 ? (
+          <EmptyState
+            title="Return not found"
+            description="There is no such return in your account."
+            actionLabel="View all returns"
+            onAction={() => navigate(paths.returns())}
+          />
+        ) : (
+          <ErrorState title="Could not load this return" onRetry={refetch} />
+        )}
       </section>
     );
   }
 
-  if (error && !data) {
-    return (
-      <section className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">
-        <button
-          type="button"
-          onClick={() => navigate(paths.returns())}
-          className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-text-primary"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          Back to returns
-        </button>
-        <div className="rounded-md border border-red-200 bg-red-50 p-4 text-sm text-red-700">
-          {error}
-        </div>
-      </section>
-    );
-  }
-
-  if (!data) {
-    return (
-      <section className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">
-        <EmptyState
-          title="Return not found"
-          description={`Return ${returnId} does not exist or does not belong to you.`}
-          actionLabel="View all returns"
-          onAction={() => navigate(paths.returns())}
-        />
-      </section>
-    );
-  }
-
-  const evidence = data.evidence || data.evidence_items || [];
-  const orderNumber =
-    data.order_number || data.order_item?.order?.order_number || data.order?.order_number;
+  const { evidence, order_number: orderNumber } = data;
+  const isRejected = data.status === RETURN_STATUSES.REJECTED;
+  const isApproved = data.status === RETURN_STATUSES.APPROVED;
 
   return (
     <section className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:px-8">
-      <button
-        type="button"
-        onClick={() => navigate(paths.returns())}
-        className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary hover:text-text-primary"
-      >
-        <ArrowLeft className="h-3.5 w-3.5" />
-        Back to returns
-      </button>
+      {backLink}
 
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -166,7 +107,7 @@ const ReturnStatusPage = () => {
           <h1 className="font-heading text-2xl font-bold text-text-primary sm:text-3xl">
             Return{' '}
             <span className="font-mono">
-              {data.return_number || data.id}
+              {data.return_number}
             </span>
           </h1>
           <p className="mt-1 text-sm text-text-secondary">
@@ -189,7 +130,7 @@ const ReturnStatusPage = () => {
             )}
           </div>
         ) : (
-          <Stepper steps={TIMELINE} currentStep={stepIdx} />
+          <Stepper steps={TIMELINE} currentStep={stepFor(data.status)} />
         )}
 
         {/* Tracking chip */}
@@ -205,12 +146,12 @@ const ReturnStatusPage = () => {
         {data.refunded_at && (
           <p className="mt-2 flex items-center gap-2 text-xs text-text-secondary">
             <PackageCheck className="h-3.5 w-3.5" />
-            Refunded on {formatDate(data.refunded_at)}
+            {formatPrice(data.refund_amount)} refunded on {formatDate(data.refunded_at)}
           </p>
         )}
       </div>
 
-      <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_320px]">
+      <div className="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
         <div className="space-y-6">
           {/* Item + reason */}
           <div className="rounded-xl border border-border bg-surface shadow-sm">
@@ -218,27 +159,27 @@ const ReturnStatusPage = () => {
               Return details
             </header>
             <dl className="divide-y divide-border text-sm">
-              <Row label="Item" value={data.product_name_snapshot || data.order_item?.product_name_snapshot || '—'} />
-              <Row label="Order" value={orderNumber || '—'} />
-              <Row label="Reason" value={REASON_LABELS[data.reason] || data.reason || '—'} />
+              <Row label="Item" value={data.product_name} />
+              <Row label="Order" value={orderNumber} />
+              <Row label="Reason" value={RETURN_REASON_LABELS[data.reason]} />
+              <Row label="Vendor" value={data.vendor_name} />
               <Row
-                label="Vendor"
-                value={data.vendor_name || data.order_item?.vendor_name || '—'}
+                label="Price"
+                value={`${data.quantity} × ${formatPrice(data.unit_price)}`}
               />
-              <Row label="Item price" value={formatPrice(data.order_item?.unit_price || 0)} />
             </dl>
             <div className="border-t border-border px-5 py-4">
               <p className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
                 Description
               </p>
               <p className="mt-1 whitespace-pre-line text-sm text-text-primary">
-                {data.description || '—'}
+                {data.description}
               </p>
             </div>
             {data.vendor_notes && (
               <div className="border-t border-border px-5 py-4">
                 <p className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-                  Vendor notes
+                  Note from the vendor
                 </p>
                 <p className="mt-1 whitespace-pre-line text-sm text-text-primary">
                   {data.vendor_notes}
@@ -248,7 +189,7 @@ const ReturnStatusPage = () => {
             {data.admin_notes && (
               <div className="border-t border-border px-5 py-4">
                 <p className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
-                  Admin notes
+                  Note from PCCraft
                 </p>
                 <p className="mt-1 whitespace-pre-line text-sm text-text-primary">
                   {data.admin_notes}
@@ -260,7 +201,7 @@ const ReturnStatusPage = () => {
           {/* Evidence */}
           <div className="rounded-xl border border-border bg-surface shadow-sm">
             <header className="border-b border-border px-5 py-3 text-sm font-semibold uppercase tracking-wide text-text-secondary">
-              Evidence ({evidence.length})
+              Photos ({evidence.length})
             </header>
             {evidence.length === 0 ? (
               <p className="px-5 py-6 text-sm text-text-secondary">
@@ -270,18 +211,18 @@ const ReturnStatusPage = () => {
               <ul className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3 lg:grid-cols-4">
                 {evidence.map((e) => (
                   <li
-                    key={e.id || e.image}
+                    key={e.id}
                     className="overflow-hidden rounded-md border border-border bg-surface-50"
                   >
                     <a
-                      href={e.image || e.image_url}
+                      href={e.image_url}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="block"
                     >
                       <img
-                        src={e.image || e.image_url}
-                        alt={e.caption || 'Evidence'}
+                        src={e.image_url}
+                        alt={e.caption || 'Photo of the item'}
                         className="h-32 w-full object-cover"
                       />
                     </a>
@@ -306,7 +247,7 @@ const ReturnStatusPage = () => {
                 Send the item back
               </h3>
               <p className="mt-1 text-xs text-text-secondary">
-                Your return was approved. Enter the tracking number once you ship the item.
+                Your return was approved. Ship the item to the vendor and enter the tracking number here.
               </p>
               <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                 <input
@@ -314,14 +255,16 @@ const ReturnStatusPage = () => {
                   value={tracking}
                   onChange={(e) => setTracking(e.target.value)}
                   placeholder="Return tracking number"
+                  aria-label="Return tracking number"
+                  maxLength={120}
                   className="flex-1 rounded-md border border-border bg-surface px-3 py-2 text-sm text-text-primary focus:border-accent-500 focus:outline-none focus:ring-1 focus:ring-accent-500"
                 />
                 <button
                   type="submit"
-                  disabled={submittingShip || tracking.trim().length < 3}
+                  disabled={shipBack.isPending || tracking.trim().length < 3}
                   className="inline-flex items-center justify-center gap-1.5 rounded-md bg-accent-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {submittingShip && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {shipBack.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Submit tracking
                 </button>
               </div>
@@ -335,14 +278,12 @@ const ReturnStatusPage = () => {
               Quick actions
             </h3>
             <div className="mt-3 space-y-2 text-sm">
-              {orderNumber && (
-                <Link
-                  to={paths.orderDetail(orderNumber)}
-                  className="block rounded-md border border-border bg-surface px-3 py-2 text-center text-xs font-medium text-text-primary hover:border-accent-500"
-                >
-                  View order
-                </Link>
-              )}
+              <Link
+                to={paths.orderDetail(orderNumber)}
+                className="block rounded-md border border-border bg-surface px-3 py-2 text-center text-xs font-medium text-text-primary hover:border-accent-500"
+              >
+                View order
+              </Link>
               <Link
                 to={paths.returns()}
                 className="block rounded-md border border-border bg-surface px-3 py-2 text-center text-xs font-medium text-text-primary hover:border-accent-500"

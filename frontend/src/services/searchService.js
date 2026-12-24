@@ -1,24 +1,29 @@
 import api from '@services/axiosInstance';
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap, unwrapPage } from '@services/envelope';
 
 export const searchService = {
   /**
-   * Full-text + faceted product search.
-   * @param {string} q           The user's query string.
-   * @param {object} [params]    Extra filter params (category, brand, min_price,
-   *                            max_price, in_stock, discount, min_rating,
-   *                            vendor, ordering, page, page_size).
+   * Products for the words in `search`, with the filters of `/products/`.
+   * `corrected` is the spelling that was used when nothing matched as typed.
+   * @param {URLSearchParams} params
    */
-  products: (q, params) =>
-    api.get('/search/', { params: { q, ...params } }).then(unwrap),
+  products: (params) => {
+    const query = new URLSearchParams(params);
+    query.set('q', query.get('search'));
+    query.delete('search');
+    return api.get('/search/', { params: query }).then((response) => ({
+      ...unwrapPage(response),
+      corrected: response.data.meta.corrected_query,
+    }));
+  },
 
   /**
-   * Live autocomplete. Returns up to 5 product names + 3 category names
-   * matching the query prefix. Backend caches for 5 min per query string.
+   * Up to five products, with picture and price, and three categories whose
+   * names have these words.
    * @param {string} q
    */
   suggestions: (q) =>
-    api.get('/search/suggestions/', { params: { q } }).then(unwrap),
+    api.get('/search/suggestions/', { params: { q }, suppressToast: true }).then(unwrap),
 
   /**
    * Top-N most-frequent queries with non-zero results in the last 7 days.

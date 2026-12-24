@@ -2,12 +2,11 @@
 //
 // One of three tiles in the login page phase 1. Selecting a role advances
 // the page to phase 2 (the actual form).
-import { motion } from 'framer-motion';
 import { ArrowRight } from 'lucide-react';
 
 /**
  * @param {{
- *   icon: React.ReactNode,
+ *   icon: React.ComponentType, // from lucide-react
  *   title: string,
  *   description: string,
  *   onSelect: () => void,
@@ -21,32 +20,29 @@ const TONE_CLASSES = {
 };
 
 const TONE_BADGE = {
-  accent: 'bg-accent-500 text-primary-900',
+  accent: 'bg-accent-500 text-white',
   warning: 'bg-warning text-primary-900',
   info: 'bg-info text-primary-900',
 };
 
-export default function RoleCard({ icon, title, description, onSelect, tone = 'accent' }) {
+export default function RoleCard({ icon: Icon, title, description, onSelect, tone = 'accent' }) {
   return (
-    <motion.button
+    <button
       type="button"
       onClick={onSelect}
-      whileHover={{ y: -4 }}
-      whileTap={{ scale: 0.98 }}
-      transition={{ type: 'spring', stiffness: 300, damping: 24 }}
-      className={`group flex h-full w-full flex-col items-start gap-3 rounded-xl border p-5 text-left shadow-sm transition-colors ${TONE_CLASSES[tone]}`}
+      className={`group flex h-full w-full flex-col items-start gap-3 rounded-xl border p-5 text-left shadow-sm transition hover:-translate-y-1 active:scale-[0.98] motion-reduce:transform-none ${TONE_CLASSES[tone]}`}
     >
       <div className={`grid h-11 w-11 place-items-center rounded-lg ${TONE_BADGE[tone]}`}>
-        {icon}
+        <Icon className="h-5 w-5" aria-hidden="true" />
       </div>
       <div className="flex-1">
-        <h3 className="font-heading text-lg font-semibold text-text-primary">{title}</h3>
+        <h2 className="font-heading text-lg font-semibold text-text-primary">{title}</h2>
         <p className="mt-1 text-sm text-text-secondary">{description}</p>
       </div>
       <span className="inline-flex items-center gap-1 text-sm font-medium text-text-primary group-hover:gap-2 transition-all">
         Continue
         <ArrowRight className="h-4 w-4" />
       </span>
-    </motion.button>
+    </button>
   );
 }

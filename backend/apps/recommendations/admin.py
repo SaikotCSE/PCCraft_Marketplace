@@ -5,7 +5,6 @@ from django.contrib import admin
 from django.urls import reverse
 from django.utils.html import format_html
 
-from apps.products.models import Product
 from apps.recommendations.models import (
     FrequentlyBoughtTogetherRule,
     ProductView,

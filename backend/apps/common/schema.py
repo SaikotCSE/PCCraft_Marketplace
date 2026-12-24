@@ -17,6 +17,8 @@ Two hooks suppress the noise:
 """
 from __future__ import annotations
 
+import re
+
 import drf_spectacular
 from drf_spectacular.openapi import AutoSchema
 
@@ -25,6 +27,14 @@ from .spectacular_schema import ErrorEnvelopeSerializer, SuccessEnvelopeSerializ
 
 class EnvelopeAutoSchema(AutoSchema):
     """Spectacular ``AutoSchema`` that always documents the envelope shape."""
+
+    def get_operation_id(self):
+        """``orders_list`` for all orders, ``orders_retrieve`` for one of them."""
+        name = super().get_operation_id()
+        collection = re.search("List|Collection", type(self.view).__name__)
+        if collection and not self.path.endswith("}/"):
+            name = re.sub("_retrieve$", "_list", name)
+        return name
 
     def get_default_response_for_request(self, request):  # noqa: D401
         """Match the 2xx envelope so spectacular emits a typed schema."""

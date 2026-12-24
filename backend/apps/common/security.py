@@ -2,10 +2,9 @@
 
 Implements:
 
-* ``LoginRateThrottle``    -- 5 attempts / minute per (email, ip) tuple.
+* ``LoginRateThrottle``    -- 30 attempts / hour per (email, ip) tuple.
 * ``AccountLockoutPolicy`` -- max 5 failed attempts → lock for 15 min.
 * ``SecurityService``      -- record login attempts, evaluate lockout.
-* ``contains_bad_words``   -- cheap bad-word filter for review/product text.
 * ``SecurityHeadersMiddleware`` -- production security response headers.
 
 All of these are best-effort: the auth flow must still produce a
@@ -14,12 +13,11 @@ correct envelope even if any of them raise.
 from __future__ import annotations
 
 import logging
-import re
-from typing import Iterable
 
-from django.core.cache import cache as _redis_cache
 from django.utils import timezone
 from rest_framework.throttling import SimpleRateThrottle
+
+from apps.common.request import client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +33,6 @@ class LoginRateThrottle(SimpleRateThrottle):
     """
 
     scope = "login"
-    rate = "30/hour"
 
     def get_cache_key(self, request, view) -> str | None:
         ident = self.get_ident(request)
@@ -57,12 +54,11 @@ class RegisterRateThrottle(SimpleRateThrottle):
     """Throttle key = ``register:<ip>`` for both customer + vendor signup.
 
     Spec default: 10 attempts per hour per IP. Lower than the global
-    default (100/hour) so bulk signups are blocked even before any
+    default so bulk signups are blocked even before any
     captcha layer is added.
     """
 
     scope = "register"
-    rate = "10000/hour"
 
     def get_cache_key(self, request, view) -> str | None:
         return "throttle:register:%s" % self.get_ident(request)
@@ -89,6 +85,7 @@ class AccountLockoutPolicy:
             return
         # Bump attempt counter using F() so concurrent logins stay correct.
         from django.db.models import F
+
         from apps.accounts.models import CustomUser
 
         CustomUser.all_objects.filter(pk=user.pk).update(
@@ -158,12 +155,6 @@ class SecurityService:
         """Persist one ``LoginAttempt`` and apply lockout on failure."""
         from apps.common.models import LoginAttempt
 
-        ip = ""
-        xff = request.META.get("HTTP_X_FORWARDED_FOR", "") if request else ""
-        if xff:
-            ip = xff.split(",")[0].strip()
-        if not ip and request:
-            ip = request.META.get("REMOTE_ADDR", "") or ""
         ua = ""
         if request:
             ua = (request.META.get("HTTP_USER_AGENT", "") or "")[:500]
@@ -171,7 +162,7 @@ class SecurityService:
         try:
             LoginAttempt.objects.create(
                 email=(email or "").lower()[:254],
-                ip_address=ip or None,
+                ip_address=client_ip(request),
                 user_agent=ua,
                 success=success,
                 failure_reason=failure_reason or "",
@@ -183,63 +174,6 @@ class SecurityService:
             AccountLockoutPolicy.reset(user)
         else:
             AccountLockoutPolicy.record_failure(user)
-
-    @staticmethod
-    def list_recent(*, limit: int = 100, success: bool | None = None, email: str = ""):
-        """Return recent login attempts (admin "Login attempts" page)."""
-        from apps.common.models import LoginAttempt
-
-        qs = LoginAttempt.objects.all().order_by("-timestamp")
-        if success is not None:
-            qs = qs.filter(success=success)
-        if email:
-            qs = qs.filter(email__iexact=email.strip().lower())
-        return qs[: max(1, min(limit, 500))]
-
-
-# =====================================================================
-# Bad-word filter
-# =====================================================================
-# A short, conservative list. The exact word set isn't part of the spec;
-# what's important is that the *infrastructure* exists so the moderation
-# workflow can extend it. Words are matched as whole tokens (case-insensitive).
-_DEFAULT_BAD_WORDS: tuple[str, ...] = (
-    "spam",
-    "scam",
-    "fake",
-    "fraud",
-    "counterfeit",
-)
-
-_BAD_WORDS: list[str] = list(_DEFAULT_BAD_WORDS)
-
-
-def register_bad_words(words: Iterable[str]) -> None:
-    """Replace the runtime bad-words list. Used by tests / management cmds."""
-    global _BAD_WORDS
-    _BAD_WORDS = [str(w).strip().lower() for w in words if str(w).strip()]
-
-
-def contains_bad_words(text: str) -> bool:
-    """Return True if any registered bad-word appears as a whole token.
-
-    ``re.WORD`` boundary matching means "scam" matches "this is a scam"
-    but not "scampi". Word list is case-insensitive.
-    """
-    if not text:
-        return False
-    lowered = text.lower()
-    for word in _BAD_WORDS:
-        if not word:
-            continue
-        if re.search(r"\b" + re.escape(word) + r"\b", lowered):
-            return True
-    return False
-
-
-def bad_words_list() -> list[str]:
-    """Return the active bad-words list (copy)."""
-    return list(_BAD_WORDS)
 
 
 # =====================================================================
@@ -263,7 +197,6 @@ class SecurityHeadersMiddleware:
         # Don't override if a downstream component already set them.
         response.setdefault("X-Content-Type-Options", "nosniff")
         response.setdefault("X-Frame-Options", "DENY")
-        response.setdefault("X-XSS-Protection", "1; mode=block")
         response.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         # Strict-Transport-Security is only meaningful on HTTPS; only set
         # when the request is secure so dev/local isn't impacted.
@@ -273,44 +206,6 @@ class SecurityHeadersMiddleware:
                 "max-age=31536000; includeSubDomains",
             )
         return response
-
-
-# =====================================================================
-# Cache helper -- invalidate Redis key prefixes (best-effort)
-# =====================================================================
-def invalidate_cache_prefix(prefix: str) -> int:
-    """Best-effort wipe of every cache key starting with ``prefix``.
-
-    Used when bulk moderation actions happen (e.g. hide all flagged
-    reviews). Returns the number of keys removed when the backend
-    supports iteration, otherwise 0. Never raises.
-    """
-    try:
-        cache = _redis_cache
-        client = getattr(cache, "_cache", None)
-        if client is None:
-            return 0
-        keys = []
-        # Redis-py clients support scan_iter; fall back to .keys() for others.
-        scan = getattr(client, "scan_iter", None)
-        if callable(scan):
-            keys = list(scan(match="%s*" % prefix))
-        else:
-            keys_method = getattr(client, "keys", None)
-            if callable(keys_method):
-                keys = list(keys_method("%s*" % prefix))
-        if not keys:
-            return 0
-        delete = getattr(client, "delete_many", None) or getattr(client, "delete", None)
-        if delete is None:
-            return 0
-        if isinstance(keys[0], bytes):
-            keys = [k.decode("utf-8", errors="ignore") for k in keys]
-        delete(keys) if delete.__name__ == "delete_many" else [delete(k) for k in keys]
-        return len(keys)
-    except Exception as exc:  # pragma: no cover -- defensive
-        logger.debug("invalidate_cache_prefix %s failed: %s", prefix, exc)
-        return 0
 
 
 # =====================================================================
@@ -328,7 +223,6 @@ class OTPSendRateThrottle(SimpleRateThrottle):
     """
 
     scope = "otp_send"
-    rate = "5/hour"
 
     def get_cache_key(self, request, view) -> str | None:
         ident = self.get_ident(request)
@@ -351,7 +245,6 @@ class OTPVerifyRateThrottle(SimpleRateThrottle):
     """
 
     scope = "otp_verify"
-    rate = "10/hour"
 
     def get_cache_key(self, request, view) -> str | None:
         ident = self.get_ident(request)
@@ -363,3 +256,13 @@ class OTPVerifyRateThrottle(SimpleRateThrottle):
         if not email:
             email = "anon"
         return "throttle:otp_verify:%s:%s" % (email, ident)
+
+
+class PasswordResetRateThrottle(OTPSendRateThrottle):
+    """Throttle key = ``password_reset:<email>:<ip>`` for reset requests."""
+
+    scope = "password_reset"
+
+    def get_cache_key(self, request, view) -> str | None:
+        key = super().get_cache_key(request, view)
+        return key.replace("throttle:otp_send:", "throttle:password_reset:", 1)

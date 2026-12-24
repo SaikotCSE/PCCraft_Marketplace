@@ -9,204 +9,82 @@ import logging
 from typing import Any
 
 from django.db import transaction
-from django.utils.text import slugify
+from django.db.models import Count, Q
 
 from apps.categories.models import Category
+from apps.common.audit import log_action
+from apps.common.files import delete_files_on_commit
 
 logger = logging.getLogger(__name__)
 
 
-class CategoryServiceError(Exception):
-    """Typed error so views can map to HTTP status codes."""
+def nesting_problem(category: Category, parent: Category | None) -> str:
+    """Say why ``parent`` can't hold ``category``, or return ``""``.
 
-    def __init__(self, code: str, message: str, *, fields: dict | None = None) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.fields = fields or {}
+    The tree is two levels deep: a parent can't have a parent itself, and a
+    category with children can't be moved under another one.
+    """
+    if parent is None:
+        return ""
+    if parent.pk == category.pk:
+        return "A category cannot be its own parent."
+    if parent.parent_id is not None:
+        return "Categories may only be nested one level deep."
+    if Category.all_objects.filter(parent=category).exists():
+        return "Move this category's own children away first."
+    return ""
 
 
-class CategoryService:
-    """Stateless helper — every method is a classmethod-equivalent."""
+def category_tree(request=None) -> list[dict[str, Any]]:
+    """The categories on sale as nested dicts, the way admins ordered them.
 
-    # ------------------------------------------------------------------
-    # Reads
-    # ------------------------------------------------------------------
-    @staticmethod
-    def tree(*, only_active: bool = True) -> list[dict[str, Any]]:
-        """Return the entire category forest as nested dicts.
+    Each top-level entry is::
 
-        Each top-level entry is::
+        {
+            "id": ..., "name": ..., "slug": ...,
+            "icon": ..., "image": ..., "description": ...,
+            "display_order": ..., "is_active": ..., "product_count": ...,
+            "children": [<same shape>, ...],
+        }
+    """
+    from apps.products.models import Product  # products imports categories
 
-            {
-                "id": ..., "name": ..., "slug": ...,
-                "icon": ..., "image": ..., "description": ...,
-                "display_order": ..., "is_active": ...,
-                "children": [<same shape>, ...],
-            }
-        """
-        qs = Category.all_objects.all() if not only_active else Category.objects.all()
-        # Order by display_order so admins control browse order.
-        rows = list(qs.order_by("display_order", "name"))
-        by_parent: dict[Any, list[Category]] = {}
-        for row in rows:
-            by_parent.setdefault(row.parent_id, []).append(row)
+    rows = list(Category.objects.order_by("display_order", "name"))
+    counts = dict(
+        Product.objects.public()
+        .order_by()
+        .values("category_id")
+        .annotate(n=Count("pk"))
+        .values_list("category_id", "n")
+    )
+    by_parent: dict[Any, list[Category]] = {}
+    for row in rows:
+        by_parent.setdefault(row.parent_id, []).append(row)
 
-        def _serialize(node: Category) -> dict[str, Any]:
-            return {
-                "id": str(node.id),
-                "name": node.name,
-                "slug": node.slug,
-                "description": node.description or "",
-                "icon": node.icon.url if node.icon else None,
-                "image": node.image.url if node.image else None,
-                "display_order": node.display_order,
-                "is_active": node.is_active,
-                "spec_template": node.spec_template or [],
-                "children": [_serialize(c) for c in by_parent.get(node.id, [])],
-            }
+    def url(file) -> str | None:
+        if not file:
+            return None
+        return request.build_absolute_uri(file.url) if request else file.url
 
-        return [_serialize(c) for c in by_parent.get(None, [])]
+    def _serialize(node: Category) -> dict[str, Any]:
+        children = [_serialize(c) for c in by_parent.get(node.id, [])]
+        return {
+            "id": str(node.id),
+            "name": node.name,
+            "slug": node.slug,
+            "description": node.description or "",
+            "icon": url(node.icon),
+            "image": url(node.image),
+            "display_order": node.display_order,
+            "is_active": node.is_active,
+            "spec_template": node.spec_template or [],
+            # Browsing a parent also shows its children's products.
+            "product_count": counts.get(node.id, 0)
+            + sum(c["product_count"] for c in children),
+            "children": children,
+        }
 
-    # ------------------------------------------------------------------
-    # Writes (admin only — enforced at the view layer)
-    # ------------------------------------------------------------------
-    @classmethod
-    @transaction.atomic
-    def create(cls, data: dict[str, Any]) -> Category:
-        """Create a new :class:`Category`.
-
-        Resolves ``parent`` (string pk or model instance) and auto-
-        generates the slug from ``name`` when not supplied. Refuses
-        creation if the resulting slug is already taken.
-
-        Args:
-            data: Validated category fields. May include ``parent``
-                (string pk or :class:`Category` instance) and
-                ``slug``; both are popped from the mapping before
-                being passed to the model constructor.
-
-        Returns:
-            The newly created :class:`Category` instance.
-
-        Raises:
-            CategoryServiceError: If the supplied ``parent`` does not
-                exist (``code='invalid_parent'``), or the slug is
-                already in use (``code='duplicate_slug'``).
-        """
-        parent = data.pop("parent", None)
-        if isinstance(parent, str) and parent:
-            try:
-                parent = Category.objects.get(pk=parent)
-            except Category.DoesNotExist as exc:
-                raise CategoryServiceError(
-                    "invalid_parent", "Parent category not found.",
-                ) from exc
-        elif parent is None:
-            parent = None
-
-        # Slug comes from the name when not provided.
-        slug = data.pop("slug", None) or slugify(data.get("name", ""))
-        if Category.objects.filter(slug=slug).exists():
-            raise CategoryServiceError(
-                "duplicate_slug",
-                "A category with this slug already exists.",
-                fields={"slug": "Already taken."},
-            )
-
-        category = Category(parent=parent, slug=slug, **data)
-        category.save()
-        return category
-
-    @classmethod
-    @transaction.atomic
-    def update(cls, category: Category, data: dict[str, Any]) -> Category:
-        """Update an existing :class:`Category`.
-
-        Supports changing the ``parent`` (with self-parent guard and
-        non-existent parent guard), the ``slug`` (with duplicate
-        check), and editable attributes: ``name``, ``description``,
-        ``display_order``, ``spec_template``, ``is_active``,
-        ``icon``, and ``image``.
-
-        Args:
-            category: The :class:`Category` instance to update.
-            data: Mapping of field names to new values. Unknown
-                fields are ignored. ``parent`` may be a string pk,
-                a :class:`Category` instance, or ``None`` to detach.
-
-        Returns:
-            The updated :class:`Category` instance.
-
-        Raises:
-            CategoryServiceError: If ``parent`` does not exist
-                (``code='invalid_parent'``), the category would
-                become its own parent (``code='invalid_parent'``),
-                or the new ``slug`` is already in use by another
-                category (``code='duplicate_slug'``).
-        """
-        if "parent" in data:
-            parent = data.pop("parent")
-            if isinstance(parent, str) and parent:
-                try:
-                    parent_obj = Category.objects.get(pk=parent)
-                except Category.DoesNotExist as exc:
-                    raise CategoryServiceError(
-                        "invalid_parent", "Parent category not found.",
-                    ) from exc
-                if parent_obj.id == category.id:
-                    raise CategoryServiceError(
-                        "invalid_parent", "A category cannot be its own parent.",
-                    )
-                category.parent = parent_obj
-            else:
-                category.parent = None
-
-        if "slug" in data and data["slug"]:
-            new_slug = data["slug"]
-            if (
-                Category.objects.filter(slug=new_slug)
-                .exclude(pk=category.pk)
-                .exists()
-            ):
-                raise CategoryServiceError(
-                    "duplicate_slug",
-                    "A category with this slug already exists.",
-                    fields={"slug": "Already taken."},
-                )
-            category.slug = new_slug
-
-        for field in (
-            "name",
-            "description",
-            "display_order",
-            "spec_template",
-            "is_active",
-        ):
-            if field in data:
-                setattr(category, field, data[field])
-
-        # Replace icon/image if a fresh file was uploaded. DRF's
-        # ImageField accepts ``None`` to clear the file.
-        for field in ("icon", "image"):
-            if field in data:
-                setattr(category, field, data[field])
-
-        category.save()
-        return category
-
-    @classmethod
-    def soft_delete(cls, category: Category) -> None:
-        """Soft delete + refuse if the category still has active children
-        with products (admin needs to re-parent first)."""
-        # Refuse if it has any children, active or not -- safer to require
-        # explicit un-parenting.
-        if Category.all_objects.filter(parent=category).exists():
-            raise CategoryServiceError(
-                "has_children",
-                "Remove or re-parent child categories before deleting this one.",
-            )
-        category.soft_delete()
+    return [_serialize(c) for c in by_parent.get(None, [])]
 
 
 # ====================================================================
@@ -235,20 +113,17 @@ class CategoryAdminServiceError(Exception):
 class CategoryAdminService:
     """Business-logic for admin category CRUD (Module 9 §9.4).
 
-    Differences from :class:`CategoryService`:
-
-    * admin actions write an audit-log entry,
-    * admin can soft-delete a category that still has children ONLY if
-      they re-parent or hard-delete the children (we refuse by default
-      and surface ``has_children``).
-    * the admin tree endpoint exposes inactive rows too.
+    * Every action writes an audit-log entry.
+    * A category with children can't be deleted (``has_children``): the
+      admin moves or deletes them first.
+    * The admin tree shows inactive rows too.
     """
 
     @staticmethod
     def list_categories(*, search: str = "", is_active: str = "", parent: str = "", ordering: str = "display_order"):
         """Return a queryset of :class:`Category` with optional filters.
 
-        Filters by ``name__icontains`` (case-insensitive) when
+        Filters by name or slug (case-insensitive) when
         ``search`` is provided, by ``is_active`` when ``is_active``
         is one of ``"true"|"1"|"yes"`` or ``"false"|"0"|"no"``, and
         by the parent category's slug when ``parent`` is given.
@@ -270,9 +145,12 @@ class CategoryAdminService:
         Returns:
             A queryset of :class:`Category` rows.
         """
-        qs = Category.all_objects.all()
+        qs = Category.all_objects.select_related("parent").annotate(
+            product_count=Count("products"),
+        )
         if search:
-            qs = qs.filter(name__icontains=search.strip())
+            term = search.strip()
+            qs = qs.filter(Q(name__icontains=term) | Q(slug__icontains=term))
         if is_active in {"true", "1", "yes"}:
             qs = qs.filter(is_active=True)
         elif is_active in {"false", "0", "no"}:
@@ -289,27 +167,29 @@ class CategoryAdminService:
 
     @staticmethod
     def get_category_by_slug(slug: str) -> Category:
-        """Fetch a single :class:`Category` by its slug.
+        """Fetch one category by slug, deleted ones included.
 
-        Args:
-            slug: The unique slug of the category.
-
-        Returns:
-            The matching :class:`Category` instance.
+        Only active slugs are unique. When deleted rows share the slug, the
+        active row wins, then the one changed last.
 
         Raises:
-            CategoryAdminServiceError: If no category with ``slug``
-                exists (``code='not_found'``, ``http_status=404``).
+            CategoryAdminServiceError: ``not_found`` (HTTP 404).
         """
-        try:
-            return Category.all_objects.get(slug=slug)
-        except Category.DoesNotExist as exc:
+        category = (
+            Category.all_objects
+            .select_related("parent")
+            .filter(slug=slug)
+            .order_by("-is_active", "-updated_at")
+            .first()
+        )
+        if category is None:
             raise CategoryAdminServiceError(
                 "not_found",
                 "Category not found.",
                 fields={"slug": "No category with that slug."},
                 http_status=404,
-            ) from exc
+            )
+        return category
 
     @staticmethod
     def tree(*, include_inactive: bool = True):
@@ -468,25 +348,16 @@ class CategoryAdminService:
             category.slug = new_slug
         if "parent" in data:
             new_parent = data["parent"]
-            if new_parent is not None:
-                if new_parent.id == category.id:
-                    raise CategoryAdminServiceError(
-                        "self_parent",
-                        "A category cannot be its own parent.",
-                        fields={"parent": "A category cannot be its own parent."},
-                        http_status=400,
-                    )
-                if new_parent.parent_id is not None:
-                    raise CategoryAdminServiceError(
-                        "too_deep",
-                        "Categories may only be nested one level deep.",
-                        fields={"parent": "Categories may only be nested one level deep."},
-                        http_status=400,
-                    )
+            problem = nesting_problem(category, new_parent)
+            if problem:
+                raise CategoryAdminServiceError(
+                    "invalid_parent", problem, fields={"parent": problem},
+                )
             category.parent = new_parent
         for field in editable - {"slug", "parent"}:
             if field in data:
                 setattr(category, field, data[field])
+        CategoryAdminService._refuse_active_slug_clash(category)
         category.save()
         CategoryAdminService._audit(actor, "category.update", category, request=request)
         return category
@@ -571,18 +442,14 @@ class CategoryAdminService:
                 "Remove or re-parent child categories before deleting this one.",
                 http_status=400,
             )
-        try:
-            from apps.products.models import Product
-            if Product.all_objects.filter(category=category).exists():
-                raise CategoryAdminServiceError(
-                    "has_products",
-                    "Re-assign or delete products under this category before removing it.",
-                    http_status=400,
-                )
-        except CategoryAdminServiceError:
-            raise
-        except Exception:  # pragma: no cover — products app missing
-            pass
+        from apps.products.models import Product  # products imports this app
+
+        if Product.all_objects.filter(category=category).exists():
+            raise CategoryAdminServiceError(
+                "has_products",
+                "Re-assign or delete products under this category before removing it.",
+                http_status=400,
+            )
 
         # Capture identifiers for the audit entry BEFORE the row goes
         # away. ``all_objects.delete()`` cascades to file fields and
@@ -593,19 +460,7 @@ class CategoryAdminService:
             "slug": category.slug,
             "name": category.name,
         }
-        # Drop the underlying ImageFieldFile objects so storage cleanup
-        # can run even when the row is removed in the same transaction.
-        for field_name in ("icon", "image"):
-            file_obj = getattr(category, field_name, None)
-            if not file_obj:
-                continue
-            try:
-                file_obj.storage.delete(file_obj.name)
-            except Exception:  # pragma: no cover — best-effort
-                logger.exception(
-                    "best-effort %s cleanup failed for category %s",
-                    field_name, snapshot["id"],
-                )
+        delete_files_on_commit((category.icon, category.image))
 
         # Audit first while we still have row-level context in memory.
         CategoryAdminService._audit(
@@ -639,30 +494,24 @@ class CategoryAdminService:
         if category.is_active:
             return category
         category.is_active = True
+        CategoryAdminService._refuse_active_slug_clash(category)
         category.save(update_fields=["is_active", "updated_at"])
         CategoryAdminService._audit(actor, "category.restore", category, request=request)
         return category
 
     @staticmethod
-    def _audit(actor, action: str, target, *, request=None):
-        """Best-effort audit log write for category actions.
-
-        Args:
-            actor: Admin user performing the action (may be ``None``).
-            action: Stable action code, e.g. ``"category.create"``.
-            target: Category instance being acted upon.
-            request: Optional Django request for IP / UA capture.
-        """
-        try:
-            from apps.common.audit import log_action  # type: ignore
-        except Exception:  # pragma: no cover
-            return
-        try:
-            log_action(
-                actor=actor,
-                action=action,
-                target=target,
-                request=request,
+    def _refuse_active_slug_clash(category: Category) -> None:
+        if (
+            category.is_active
+            and Category.objects.filter(slug=category.slug).exclude(pk=category.pk).exists()
+        ):
+            raise CategoryAdminServiceError(
+                "slug_conflict",
+                "Another active category already uses this slug. Change one of them first.",
+                fields={"slug": "Slug is in use by another active category."},
+                http_status=409,
             )
-        except Exception:  # pragma: no cover
-            logger.exception("audit log failed for %s", action)
+
+    @staticmethod
+    def _audit(actor, action: str, target, *, request=None):
+        log_action(actor=actor, action=action, target=target, request=request)

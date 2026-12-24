@@ -1,20 +1,13 @@
-"""Serializers for the reviews app -- Module 6.
-
-Per spec (``MODULE 6 -- Reviews & Ratings``), every field exposed below
-matches the contract exactly.  Validation rules:
-
-* ``rating`` -- int 1..5, immutable once set (service-layer enforced).
-* ``title``  -- required, 3..200 chars.
-* ``body``   -- required, 10..2000 chars.
-* ``images`` -- at most 4 files per review (service-layer enforced).
-"""
+"""Serializers for the reviews app."""
 from __future__ import annotations
 
 from rest_framework import serializers
 
 from apps.accounts.serializers import UserInlineSerializer
+from apps.common.validators import ImageValidator
 from apps.products.serializers import ProductInlineSerializer
 from apps.reviews.models import Review, ReviewHelpful, ReviewImage
+from apps.reviews.services import MAX_REVIEW_IMAGES
 
 
 # ---------------------------------------------------------------------------
@@ -30,7 +23,7 @@ class ReviewImageSerializer(serializers.ModelSerializer):
         fields = ("id", "image")
         read_only_fields = fields
 
-    def get_image(self, obj: ReviewImage):
+    def get_image(self, obj: ReviewImage) -> str | None:
         if not obj.image:
             return None
         request = self.context.get("request")
@@ -67,7 +60,7 @@ class ReviewListSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
-    def get_user(self, obj: Review):
+    def get_user(self, obj: Review) -> dict:
         # Drop the user's email unless the requester is the author or an admin.
         request = self.context.get("request")
         user = getattr(request, "user", None)
@@ -83,97 +76,64 @@ class ReviewListSerializer(serializers.ModelSerializer):
         }
 
     def get_is_helpful_by_me(self, obj: Review) -> bool:
-        request = self.context.get("request")
-        user = getattr(request, "user", None)
-        if not user or not user.is_authenticated:
+        """Listings load this with the reviews; a single review looks it up."""
+        if hasattr(obj, "helpful_by_viewer"):
+            return obj.helpful_by_viewer
+        user = getattr(self.context.get("request"), "user", None)
+        if user is None or not user.is_authenticated:
             return False
         return ReviewHelpful.objects.filter(review=obj, user=user).exists()
 
 
-class ReviewDetailSerializer(ReviewListSerializer):
-    """Detail shape is identical to the list shape (kept for clarity)."""
+class VendorReviewListSerializer(ReviewListSerializer):
+    """For the vendor's review screen, which spans all their products."""
 
     product = ProductInlineSerializer(read_only=True)
 
     class Meta(ReviewListSerializer.Meta):
-        fields = ReviewListSerializer.Meta.fields + ("product",)
-
-
-class AdminReviewListSerializer(ReviewListSerializer):
-    """Admin moderation listing shape.
-
-    Adds the moderation flag (``is_hidden``) and the product reference
-    so the admin table can render its columns without a second round
-    trip. ``is_hidden`` is the chip that decides row styling.
-    """
-
-    product = ProductInlineSerializer(read_only=True)
-    # ``vendor`` is denormalised into the row so the admin filter (text
-    # search by vendor store name) and the "Reviewed product of store X"
-    # badge don't need an extra lookup. The select_related on the
-    # service queryset guarantees the join is free.
-    vendor = serializers.SerializerMethodField()
-    helpful_count = serializers.IntegerField(read_only=True)
-
-    class Meta(ReviewListSerializer.Meta):
-        fields = ReviewListSerializer.Meta.fields + (
-            "product",
-            "is_hidden",
-            "vendor",
-        )
+        fields = ReviewListSerializer.Meta.fields + ("product", "is_hidden")
         read_only_fields = fields
 
-    def get_vendor(self, obj: Review):
-        product = getattr(obj, "product", None)
-        if product is None:
-            return None
-        vendor = getattr(product, "vendor", None)
-        if vendor is None:
-            return None
+
+class AdminReviewListSerializer(VendorReviewListSerializer):
+    """For the moderation screen, which spans all vendors."""
+
+    vendor = serializers.SerializerMethodField()
+
+    class Meta(VendorReviewListSerializer.Meta):
+        fields = VendorReviewListSerializer.Meta.fields + ("vendor",)
+        read_only_fields = fields
+
+    def get_vendor(self, obj: Review) -> dict:
+        vendor = obj.product.vendor
         return {
             "id": str(vendor.pk),
-            "store_name": getattr(vendor, "store_name", None) or "",
-            "store_slug": getattr(vendor, "store_slug", None) or "",
+            "store_name": vendor.store_name or "",
+            "store_slug": vendor.store_slug or "",
         }
-
-
-class _InlineUser(serializers.Serializer):
-    """Tiny admin-list row shape for the ``reviewer`` column."""
-
-    id = serializers.CharField()
-    full_name = serializers.CharField()
-    email = serializers.EmailField()
-    avatar = serializers.SerializerMethodField()
-
-    def get_avatar(self, obj):
-        return _safe_avatar_url(obj, self.context.get("request"))
 
 
 # ---------------------------------------------------------------------------
 # Write shapes
 # ---------------------------------------------------------------------------
 class ReviewCreateSerializer(serializers.Serializer):
-    """Body shape for POST /api/v1/products/{slug}/reviews/."""
+    """Body of ``POST /products/<slug>/reviews/``, JSON or multipart."""
 
     rating = serializers.IntegerField(min_value=1, max_value=5)
-    # Spec: title min 5 chars, body min 30 chars.
-    title = serializers.CharField(min_length=5, max_length=200, trim_whitespace=True)
-    body = serializers.CharField(min_length=30, max_length=2000, trim_whitespace=True)
+    title = serializers.CharField(min_length=5, max_length=200)
+    body = serializers.CharField(min_length=30, max_length=2000)
+    images = serializers.ListField(
+        child=serializers.ImageField(validators=[ImageValidator()]),
+        max_length=MAX_REVIEW_IMAGES,
+        required=False,
+    )
 
 
-class ReviewUpdateSerializer(serializers.Serializer):
-    """Body shape for PATCH /api/v1/reviews/{id}/.
+class ReviewUpdateSerializer(ReviewCreateSerializer):
+    """Body of ``PATCH /reviews/<id>/``. Use with ``partial=True``.
 
-    Rating is omitted on purpose -- the spec makes it immutable after
-    submission; the service layer rejects attempts to change it.
+    The rating is accepted so that the service can refuse to change it.
     """
-
-    title = serializers.CharField(
-        min_length=5, max_length=200, trim_whitespace=True, required=False
-    )
-    body = serializers.CharField(
-        min_length=30, max_length=2000, trim_whitespace=True, required=False
-    )
 
 
 class VendorReplySerializer(serializers.Serializer):
@@ -194,39 +154,14 @@ class ReviewModerationSerializer(serializers.Serializer):
     is_hidden = serializers.BooleanField(required=True)
 
 
-class AdminReviewActionSerializer(serializers.Serializer):
-    """Legacy body shape retained for any tooling still calling the
-    POST ``/admin/reviews/{id}/hide/`` and ``/restore/`` shortcuts.  New
-    callers should prefer ``ReviewModerationSerializer`` via the
-    ``/moderate/`` endpoint."""
-
-    reason = serializers.CharField(
-        required=False, allow_blank=True, max_length=500, default=""
-    )
-
-
 # ---------------------------------------------------------------------------
 # Listing / aggregate shapes
 # ---------------------------------------------------------------------------
-class ReviewRatingBreakdownSerializer(serializers.Serializer):
-    """Public histogram for a product's reviews."""
-
-    product_id = serializers.CharField()
-    total = serializers.IntegerField()
-    average = serializers.FloatField()
-    breakdown = serializers.DictField(child=serializers.IntegerField())
-
-
 class CanReviewResponseSerializer(serializers.Serializer):
     """Response shape for /products/{slug}/can-review/."""
 
     can_review = serializers.BooleanField()
     reason = serializers.CharField(allow_null=True, required=False)
-
-
-class HelpfulToggleResponseSerializer(serializers.Serializer):
-    helpful = serializers.BooleanField()
-    count = serializers.IntegerField()
 
 
 # ---------------------------------------------------------------------------

@@ -47,6 +47,10 @@ class TimeStampedModel(models.Model):
         abstract = True
         ordering = ("-created_at",)
 
+    def __str__(self) -> str:  # pragma: no cover -- debug aid only
+        ts = timezone.now().isoformat(timespec="seconds")
+        return f"<{self.__class__.__name__} id={self.pk} updated={ts}>"
+
     def soft_delete(self) -> None:
         """Flip ``is_active=False`` instead of removing the row."""
         self.is_active = False
@@ -55,10 +59,6 @@ class TimeStampedModel(models.Model):
     def restore(self) -> None:
         self.is_active = True
         self.save(update_fields=["is_active", "updated_at"])
-
-    def __str__(self) -> str:  # pragma: no cover -- debug aid only
-        ts = timezone.now().isoformat(timespec="seconds")
-        return f"<{self.__class__.__name__} id={self.pk} updated={ts}>"
 
 
 # =====================================================================

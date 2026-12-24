@@ -1,18 +1,23 @@
-// HomePCBuilderPromo — spotlight banner for the PC Builder /
-// Compatibility feature on the HomePage.
-//
-// The data-driven compatibility checker is the project's biggest
-// differentiator (PCCraft_Master_Spec_v4.md §2.10). This block makes
-// it discoverable from the homepage with a clear CTA.
+// HomePCBuilderPromo — what the PC builder does, and links into it.
 import { Link } from 'react-router-dom';
 import { Cpu, ArrowRight, CheckCircle2 } from 'lucide-react';
 
 import { paths } from '@routes/routePaths';
+import { categoryLook } from '@utils/categoryLooks';
 
 const bullets = [
-  '10+ compatibility rules',
-  'Real-time wattage check',
-  'Save & share your build',
+  'Checks every part you add',
+  'Adds up the watts you need',
+  'Save and share your build',
+];
+
+const SLOTS = [
+  { slug: 'cpu', label: 'Processor' },
+  { slug: 'gpu', label: 'Graphics' },
+  { slug: 'ram', label: 'Memory' },
+  { slug: 'ssd', label: 'Storage' },
+  { slug: 'power-supply', label: 'Power' },
+  { slug: 'pc-case', label: 'Case' },
 ];
 
 const HomePCBuilderPromo = () => (
@@ -51,7 +56,7 @@ const HomePCBuilderPromo = () => (
           <div className="mt-7 flex flex-wrap items-center gap-3">
             <Link
               to={paths.pcBuilder()}
-              className="group inline-flex items-center gap-2 rounded-md bg-accent-500 px-5 py-3 text-sm font-semibold text-primary-900 shadow-lg shadow-accent-500/30 transition-all duration-200 hover:-translate-y-0.5 hover:bg-accent-400"
+              className="group inline-flex items-center gap-2 rounded-md bg-accent-500 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-accent-500/30 transition-all duration-200 hover:-translate-y-0.5 hover:bg-accent-600"
             >
               Start a build
               <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
@@ -66,17 +71,20 @@ const HomePCBuilderPromo = () => (
         </div>
 
         {/* Decorative slot diagram */}
-        <div className="hidden lg:block">
+        <div className="hidden lg:block" aria-hidden="true">
           <div className="relative mx-auto grid max-w-md grid-cols-3 gap-3">
-            {['CPU', 'GPU', 'RAM', 'SSD', 'PSU', 'CASE'].map((slot, i) => (
-              <div
-                key={slot}
-                className="flex aspect-square items-center justify-center rounded-xl border border-text-inverse/15 bg-primary-800/60 text-center font-heading text-sm font-bold text-accent-300 shadow-inner"
-                style={{ animationDelay: `${i * 80}ms` }}
-              >
-                {slot}
-              </div>
-            ))}
+            {SLOTS.map(({ slug, label }) => {
+              const { icon: Icon } = categoryLook(slug);
+              return (
+                <div
+                  key={slug}
+                  className="flex aspect-square flex-col items-center justify-center gap-3 rounded-xl border border-text-inverse/15 bg-primary-800/60 text-accent-300 shadow-inner"
+                >
+                  <Icon className="h-10 w-10" strokeWidth={1.25} />
+                  <span className="text-sm font-semibold text-text-inverse/90">{label}</span>
+                </div>
+              );
+            })}
             <div className="absolute inset-0 -z-10 rounded-2xl border border-accent-500/30" />
           </div>
         </div>

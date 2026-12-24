@@ -1,5 +1,5 @@
 import api from '@services/axiosInstance';
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap } from '@services/envelope';
 
 export const wishlistService = {
   fetch: () => api.get('/wishlist/').then(unwrap),
@@ -8,7 +8,7 @@ export const wishlistService = {
   // so a stale local item that 400s on the server doesn't spam the user.
   add: (productId, opts = {}) =>
     api
-      .post('/wishlist/items/', { product: productId }, { suppressToast: !!opts.suppressToast })
+      .post('/wishlist/items/', { product_id: productId }, { suppressToast: !!opts.suppressToast })
       .then(unwrap),
   remove: (itemId) => api.delete(`/wishlist/items/${itemId}/`).then(unwrap),
   moveToCart: (itemId, quantity = 1) =>

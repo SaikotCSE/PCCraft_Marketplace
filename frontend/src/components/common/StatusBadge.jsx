@@ -4,34 +4,42 @@
 // every page that shows a status badge uses this component and we can
 // recolour the whole app by editing one file.
 //
-// Colour families:
-//   - neutral   → PENDING
-//   - blue      → CONFIRMED, PROCESSING
-//   - amber     → SHIPPED (in transit)
-//   - green     → DELIVERED, REFUNDED, APPROVED, COMPLETED
-//   - red       → CANCELLED, REJECTED
-//   - violet    → return-flow statuses (PENDING, SHIPPED_BACK, RECEIVED, etc.)
-//   - slate     → fallback / unknown
-import { ORDER_STATUSES, RETURN_STATUSES } from '@utils/constants';
-
+// No two kinds of status use the same word for something good and something
+// bad, so one map covers them all.
 const TONE_MAP = {
-  // orders
-  [ORDER_STATUSES.PENDING]: 'neutral',
-  [ORDER_STATUSES.CONFIRMED]: 'blue',
-  [ORDER_STATUSES.PROCESSING]: 'blue',
-  [ORDER_STATUSES.SHIPPED]: 'amber',
-  [ORDER_STATUSES.DELIVERED]: 'green',
-  [ORDER_STATUSES.CANCELLED]: 'red',
-  [ORDER_STATUSES.REFUNDED]: 'green',
+  PENDING: 'neutral',
 
-  // returns -- 7-step lifecycle per Module 5 spec
-  [RETURN_STATUSES.PENDING]: 'violet',
-  [RETURN_STATUSES.APPROVED]: 'green',
-  [RETURN_STATUSES.REJECTED]: 'red',
-  [RETURN_STATUSES.SHIPPED_BACK]: 'amber',
-  [RETURN_STATUSES.RECEIVED]: 'amber',
-  [RETURN_STATUSES.REFUND_INITIATED]: 'blue',
-  [RETURN_STATUSES.REFUNDED]: 'green',
+  // orders and their items
+  PENDING_PAYMENT: 'neutral',
+  CONFIRMED: 'blue',
+  PROCESSING: 'blue',
+  SHIPPED: 'amber',
+  OUT_FOR_DELIVERY: 'amber',
+  DELIVERED: 'green',
+  CANCELLED: 'red',
+  RETURN_REQUESTED: 'violet',
+  RETURNED: 'slate',
+
+  // payments
+  PAID: 'green',
+  FAILED: 'red',
+  REFUNDED: 'slate',
+
+  // vendors, products, brands and categories
+  ACTIVE: 'green',
+  INACTIVE: 'slate',
+  INFO_REQUESTED: 'amber',
+  DRAFT: 'neutral',
+  PAUSED: 'amber',
+  HIDDEN: 'red',
+  ARCHIVED: 'slate',
+
+  // returns
+  APPROVED: 'blue',
+  REJECTED: 'red',
+  SHIPPED_BACK: 'amber',
+  RECEIVED: 'amber',
+  REFUND_INITIATED: 'blue',
 };
 
 const TONE_CLASSES = {
@@ -45,13 +53,14 @@ const TONE_CLASSES = {
 };
 
 /** Humanise UPPER_CASE enum values into Title Case labels. */
-const humanise = (raw) =>
+export const humanise = (raw) =>
   String(raw || '')
     .replace(/_/g, ' ')
     .toLowerCase()
     .replace(/\b\w/g, (c) => c.toUpperCase());
 
-const StatusBadge = ({ status, className = '', size = 'md' }) => {
+/** `label` replaces the text made from the status. */
+const StatusBadge = ({ status, label, className = '', size = 'md' }) => {
   const tone = TONE_MAP[status] || 'slate';
   const classes = TONE_CLASSES[tone];
   const sizeCls =
@@ -61,7 +70,7 @@ const StatusBadge = ({ status, className = '', size = 'md' }) => {
       className={`inline-flex items-center gap-1 rounded-full font-semibold uppercase tracking-wide ${classes} ${sizeCls} ${className}`}
     >
       <span className="h-1.5 w-1.5 rounded-full bg-current opacity-70" />
-      {humanise(status)}
+      {label || humanise(status)}
     </span>
   );
 };

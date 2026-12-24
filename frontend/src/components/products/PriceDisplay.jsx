@@ -13,7 +13,8 @@ const PriceDisplay = (props) => {
     base_price: baseFromProps,
     discounted_price: discountedFromProps,
     effective_price: effectiveFromProps,
-    discount_percent = 0,
+    discount_percent: percentFromProps,
+    showPercent = true,
     size = 'md',
     className = '',
   } = props;
@@ -21,19 +22,20 @@ const PriceDisplay = (props) => {
   const discounted_price = discountedFromProps ?? product?.discounted_price;
   const effective_price =
     effectiveFromProps ?? product?.effective_price;
+  const discount_percent = percentFromProps ?? product?.discount_percent ?? 0;
   const effective = effective_price ?? discounted_price ?? base_price;
   const hasDiscount = Number(discount_percent) > 0 && discounted_price != null;
 
   const sizeMap = {
     sm: { price: 'text-base', strike: 'text-xs' },
-    md: { price: 'text-lg', strike: 'text-xs' },
-    lg: { price: 'text-2xl', strike: 'text-sm' },
+    md: { price: 'text-base sm:text-lg', strike: 'text-xs' },
+    lg: { price: 'text-3xl', strike: 'text-base' },
   };
   const cls = sizeMap[size] ?? sizeMap.md;
 
   return (
-    <div className={`flex items-baseline gap-2 ${className}`}>
-      <span className={`font-bold text-text-primary ${cls.price}`}>
+    <div className={`flex flex-wrap items-baseline gap-x-2 ${className}`}>
+      <span className={`whitespace-nowrap font-bold text-text-primary ${cls.price}`}>
         {formatPrice(effective)}
       </span>
       {hasDiscount && (
@@ -41,9 +43,11 @@ const PriceDisplay = (props) => {
           <span className={`text-text-secondary line-through ${cls.strike}`}>
             {formatPrice(base_price)}
           </span>
-          <span className="rounded-full bg-accent-500 px-2 py-0.5 text-xs font-semibold text-white">
-            -{Math.round(discount_percent)}%
-          </span>
+          {showPercent && (
+            <span className="rounded-full bg-danger-700 px-2 py-0.5 text-xs font-semibold text-white">
+              -{Math.round(discount_percent)}%
+            </span>
+          )}
         </>
       )}
     </div>

@@ -8,16 +8,14 @@
 //   - "Helpful (N)" button, optimistic toggle, accent ring when active
 //   - vendor reply block with store logo + name, replied_at, "(edited)"
 //   - Edit / Delete only visible to author
-//   - Report icon visible to all authenticated non-authors
-import { useState, useRef } from 'react';
+import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   BadgeCheck,
-  Flag,
   ThumbsUp,
   Trash2,
   Pencil,
-  Image as ImageIcon,
+  MessageSquare,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 
@@ -26,10 +24,7 @@ import Modal from '@/components/common/Modal';
 import { useAuthStore } from '@/context/useAuthStore';
 import { reviewService } from '@/services/reviewService';
 import { cn } from '@/utils/cn';
-import { formatDate } from '@/utils/formatters';
-
-const PLACEHOLDER_AVATAR =
-  'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" fill="%23e5e7eb"/><text x="50%25" y="55%25" font-family="Arial" font-size="16" fill="%236b7280" text-anchor="middle">?</text></svg>';
+import { formatDate, initialsOf } from '@/utils/formatters';
 
 /** Relative date: "2 days ago", "5 minutes ago", "just now". */
 function relativeTime(iso) {
@@ -53,25 +48,14 @@ function relativeTime(iso) {
   return formatDate(iso);
 }
 
-/** Build initials fallback for missing avatar. */
-function initialsFor(name = '') {
-  return name
-    .trim()
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('') || '?';
-}
-
 const ReviewCard = ({
   review,
   onEdit,
   onDelete,
-  showProductLink = false,
-  vendorReplySlot = null, // optional React node rendered under the body
   className = '',
 }) => {
   const qc = useQueryClient();
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const isAuth = useAuthStore((s) => s.isAuthenticated);
   const meId = useAuthStore((s) => s.user?.id);
 
@@ -81,11 +65,12 @@ const ReviewCard = ({
   // Local optimistic state for helpful vote so the button reflects
   // the next server value immediately.
   const [optimistic, setOptimistic] = useState({
-    is_helpful_by_me: Boolean(review?.is_helpful_by_me),
-    helpful_count: Number(review?.helpful_count || 0),
+    is_helpful_by_me: Boolean(review.is_helpful_by_me),
+    helpful_count: Number(review.helpful_count || 0),
   });
 
-  const isAuthor = isAuth && meId && review?.user?.id === meId;
+  // Whoever wrote it can change it.
+  const isAuthor = isAuth && review.user.id === meId;
 
   const helpfulMutation = useMutation({
     mutationFn: () => reviewService.toggleHelpful(review.id),
@@ -102,7 +87,6 @@ const ReviewCard = ({
         is_helpful_by_me: !prev.is_helpful_by_me,
         helpful_count: prev.helpful_count + (prev.is_helpful_by_me ? -1 : 1),
       }));
-      toast.error('Could not record your vote.');
     },
     onSuccess: (data) => {
       // Server has the truth — sync.
@@ -125,52 +109,48 @@ const ReviewCard = ({
     helpfulMutation.mutate();
   };
 
-  const handleReport = () => {
-    // Placeholder per spec; wire to a real moderation endpoint later.
-    toast.success('Thanks — our team will review this.');
-  };
-
   return (
     <article
       className={cn(
         'rounded-lg border border-border bg-surface p-3 shadow-sm sm:p-4',
-        review?.is_hidden && 'bg-surface-100 text-text-secondary line-through',
         className,
       )}
     >
       <header className="flex items-start gap-2.5">
-        <img
-          src={review?.user?.avatar_url || PLACEHOLDER_AVATAR}
-          alt={review?.user?.full_name || 'Customer avatar'}
-          className="h-8 w-8 shrink-0 rounded-full bg-surface-200 object-cover"
-          onError={(e) => {
-            e.currentTarget.src = PLACEHOLDER_AVATAR;
-          }}
-        />
+        {review.user?.avatar && !avatarFailed ? (
+          <img
+            src={review.user.avatar}
+            alt=""
+            className="h-8 w-8 shrink-0 rounded-full bg-surface-200 object-cover"
+            onError={() => setAvatarFailed(true)}
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-accent-100 text-xs font-bold text-accent-700"
+          >
+            {initialsOf(review.user?.full_name) || 'C'}
+          </span>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="truncate text-xs font-semibold text-text-primary">
-              {review?.user?.full_name || 'Customer'}
+              {review.user?.full_name || 'Customer'}
             </span>
-            {review?.is_verified_purchase && (
+            {review.is_verified_purchase && (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-700">
                 <BadgeCheck className="h-3 w-3" aria-hidden="true" />
                 Verified Purchase
               </span>
             )}
-            {review?.is_hidden && (
-              <span className="inline-flex items-center rounded-full bg-surface-300 px-2 py-0.5 text-[10px] font-bold uppercase text-text-secondary">
-                Hidden
-              </span>
-            )}
           </div>
           <div className="mt-0.5 flex items-center gap-2">
-            <StarRating value={Number(review?.rating || 0)} size="sm" readOnly />
+            <StarRating value={Number(review.rating || 0)} size="sm" readOnly />
             <span
               className="text-[11px] text-text-secondary"
-              title={formatDate(review?.created_at)}
+              title={formatDate(review.created_at)}
             >
-              {relativeTime(review?.created_at)}
+              {relativeTime(review.created_at)}
             </span>
           </div>
         </div>
@@ -192,7 +172,7 @@ const ReviewCard = ({
                 <button
                   type="button"
                   onClick={() => onDelete(review)}
-                  className="rounded p-1.5 text-text-secondary hover:bg-surface-100 hover:text-danger"
+                  className="rounded p-1.5 text-text-secondary hover:bg-surface-100 hover:text-danger-700"
                   aria-label="Delete your review"
                 >
                   <Trash2 className="h-4 w-4" />
@@ -200,20 +180,10 @@ const ReviewCard = ({
               )}
             </>
           )}
-          {isAuth && !isAuthor && (
-            <button
-              type="button"
-              onClick={handleReport}
-              className="rounded p-1.5 text-text-secondary hover:bg-surface-100 hover:text-danger"
-              aria-label="Report this review"
-            >
-              <Flag className="h-4 w-4" />
-            </button>
-          )}
         </div>
       </header>
 
-      {review?.title && (
+      {review.title && (
         <h4 className="mt-2 text-xs font-semibold text-text-primary">{review.title}</h4>
       )}
 
@@ -223,9 +193,9 @@ const ReviewCard = ({
           !expanded && 'line-clamp-3',
         )}
       >
-        {review?.body}
+        {review.body}
       </p>
-      {review?.body && review.body.length > 200 && (
+      {review.body && review.body.length > 200 && (
         <button
           type="button"
           onClick={() => setExpanded((e) => !e)}
@@ -236,10 +206,10 @@ const ReviewCard = ({
       )}
 
       {/* Images */}
-      {Array.isArray(review?.images) && review.images.length > 0 && (
+      {Array.isArray(review.images) && review.images.length > 0 && (
         <ul className="mt-2 flex flex-wrap gap-1.5">
           {review.images.slice(0, 4).map((img) => (
-            <li key={img.id || img.image}>
+            <li key={img.id}>
               <button
                 type="button"
                 onClick={() => setZoomedImage(img)}
@@ -247,8 +217,8 @@ const ReviewCard = ({
                 aria-label="View larger image"
               >
                 <img
-                  src={img.image || img.url}
-                  alt={img.alt_text || 'Review image'}
+                  src={img.image}
+                  alt=""
                   className="h-full w-full object-cover"
                 />
               </button>
@@ -257,11 +227,7 @@ const ReviewCard = ({
         </ul>
       )}
 
-      {/* Vendor reply slot (page passes its own block, or we render the embedded one) */}
-      {vendorReplySlot}
-      {!vendorReplySlot && review?.vendor_reply && (
-        <VendorReplyBlock reply={review} />
-      )}
+      <VendorReplyBlock reply={review} />
 
       <footer className="mt-4 flex items-center gap-2 border-t border-border pt-3">
         <button
@@ -295,8 +261,8 @@ const ReviewCard = ({
       >
         {zoomedImage && (
           <img
-            src={zoomedImage.image || zoomedImage.url}
-            alt={zoomedImage.alt_text || 'Review image'}
+            src={zoomedImage.image}
+            alt={`Photo from ${review.user.full_name}`}
             className="mx-auto max-h-[70vh] w-auto rounded-lg object-contain"
           />
         )}
@@ -305,18 +271,15 @@ const ReviewCard = ({
   );
 };
 
-/**
- * VendorReplyBlock — read-only display of a vendor's reply, used inline
- * inside ReviewCard when the page doesn't supply its own reply slot.
- */
+/** The vendor's answer to a review, if there is one. */
 export const VendorReplyBlock = ({ reply }) => {
-  if (!reply?.vendor_reply) return null;
+  if (!reply.vendor_reply) return null;
   return (
-    <aside className="mt-4 rounded-xl border border-primary-200 bg-primary-50 p-4">
+    <aside className="mt-4 rounded-xl border border-accent-200 bg-accent-50 p-4">
       <div className="flex items-center gap-2">
-        <ImageIcon className="h-3.5 w-3.5 text-primary-700" aria-hidden="true" />
+        <MessageSquare className="h-3.5 w-3.5 text-primary-700" aria-hidden="true" />
         <span className="text-xs font-semibold uppercase tracking-wide text-primary-700">
-          {reply?.vendor?.store_name || 'Vendor'} replied
+          The vendor replied
         </span>
       </div>
       <p className="mt-2 whitespace-pre-line text-sm text-text-primary">
@@ -324,10 +287,10 @@ export const VendorReplyBlock = ({ reply }) => {
       </p>
       <p
         className="mt-2 text-xs text-text-secondary"
-        title={formatDate(reply?.vendor_replied_at)}
+        title={formatDate(reply.vendor_replied_at)}
       >
-        {formatDate(reply?.vendor_replied_at)}
-        {reply?.vendor_reply_edited_at && (
+        {formatDate(reply.vendor_replied_at)}
+        {reply.vendor_reply_edited_at && (
           <span className="ml-1 italic text-text-secondary">(edited)</span>
         )}
       </p>

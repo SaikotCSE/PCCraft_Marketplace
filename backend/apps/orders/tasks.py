@@ -1,31 +1,27 @@
 """Celery tasks for the orders app.
 
-Phase A of the redesigned order/payment flow introduces two async jobs:
+* ``auto_cancel_stale_pending_payments`` -- beat job that cancels online
+  orders nobody paid for, so their stock goes back on sale.
+* ``process_refund_after_cancel`` -- refunds a paid order after it was
+  cancelled. Simulated: there is no payment gateway yet.
+* ``notify_*`` -- emails to the buyer. They retry when the mail server
+  can't be reached.
 
-* ``auto_cancel_stale_pending_payments`` -- a beat task that cancels
-  online orders stuck in ``PENDING_PAYMENT`` for too long. The buyer
-  bounced away from the gateway and never came back; we restore stock
-  and queue a no-op refund (because ``payment_status`` is still
-  ``PENDING`` so the refund branch in ``cancel_order`` is skipped).
-
-* ``process_refund_after_cancel`` -- enqueued by ``cancel_order`` when
-  a paid online order is cancelled. The real gateway integration is
-  out of scope for Phase A: this task simulates a successful refund
-  by flipping ``payment_status`` to ``REFUNDED`` and stamping
-  ``refunded_at`` plus a synthetic ``refund_reference``.
-
-Both tasks are intentionally idempotent: re-running them on the same
-order is a no-op.
+Queue them through ``apps.common.jobs.enqueue`` so they only see committed
+data. Running one of the first two twice does nothing the second time.
 """
 from __future__ import annotations
 
 import logging
 import secrets
+from datetime import timedelta
 
 from celery import shared_task
-from django.core.exceptions import ValidationError as DjangoValidationError
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+
+from apps.common.mail import send_email
 
 logger = logging.getLogger(__name__)
 
@@ -35,452 +31,222 @@ logger = logging.getLogger(__name__)
 PENDING_PAYMENT_TTL_SECONDS = 30 * 60
 
 
+_RETRY = {
+    "autoretry_for": (OSError,),  # includes SMTPException
+    "retry_backoff": 30,
+    "max_retries": 3,
+    "acks_late": True,
+}
+
+
 @shared_task(name="apps.orders.tasks.auto_cancel_stale_pending_payments")
 def auto_cancel_stale_pending_payments() -> int:
-    """Cancel online orders that never received payment.
+    """Cancel online orders that were never paid; return how many.
 
-    Runs every minute via Celery beat. Returns the number of orders
-    cancelled so operators can grep the worker logs.
-
-    Only touches:
-
-    * ``status == PENDING_PAYMENT``
-    * ``payment_status == PENDING``
-    * ``payment_method in {BKASH, NAGAD, CARD}``
-    * ``created_at < now() - PENDING_PAYMENT_TTL_SECONDS``
-
-    COD is excluded by the payment-method filter so buyer-cash-on-
-    delivery orders are never killed by the worker.
+    Cash-on-delivery orders are left alone: they are paid at the door.
     """
-    from apps.orders.models import Order, PaymentMethod, PaymentStatus
+    from apps.orders.models import Order, OrderStatus, PaymentMethod, PaymentStatus
     from apps.orders.services import OrderService
 
-    cutoff = timezone.now() - timezone.timedelta(seconds=PENDING_PAYMENT_TTL_SECONDS)
-    stale_qs = (
-        Order.objects
-        .filter(
-            status=Order.PENDING_PAYMENT if hasattr(Order, "PENDING_PAYMENT") else "PENDING_PAYMENT",
-            payment_status=PaymentStatus.PENDING,
-            payment_method__in=[
-                PaymentMethod.BKASH,
-                PaymentMethod.NAGAD,
-                PaymentMethod.CARD,
-            ],
-            created_at__lt=cutoff,
-        )
-        .values_list("pk", flat=True)
-    )
+    unpaid = Order.objects.filter(
+        status=OrderStatus.PENDING_PAYMENT,
+        payment_status=PaymentStatus.PENDING,
+        created_at__lt=timezone.now() - timedelta(seconds=PENDING_PAYMENT_TTL_SECONDS),
+    ).exclude(payment_method=PaymentMethod.COD)
 
     cancelled = 0
-    # We resolve status by string here because the canonical access is
-    # ``OrderStatus.PENDING_PAYMENT`` (the enum lives in models.py and
-    # Order is the model class); keep this defensive against future
-    # enum relocation.
-    for order_id in list(stale_qs):
+    for order_id in list(unpaid.values_list("pk", flat=True)):
         try:
             with transaction.atomic():
-                # Re-fetch with select_for_update so a concurrent user
-                # action (e.g. the customer paying right now) wins
-                # cleanly via the row lock.
+                # Checked again under the lock: the buyer may be paying now.
                 order = (
-                    Order.objects
-                    .select_for_update()
+                    unpaid.select_related("user")
+                    .select_for_update(of=("self",))
                     .filter(pk=order_id)
                     .first()
                 )
                 if order is None:
                     continue
-                if order.status != "PENDING_PAYMENT":
-                    continue
-                if order.payment_status != PaymentStatus.PENDING:
-                    continue
                 OrderService.cancel_order(order.pk, order.user)
-                cancelled += 1
-        except DjangoValidationError as exc:
-            # Race: the user cancelled/paid between the queryset read
-            # and the row lock. Treat as a no-op.
-            logger.info(
-                "orders.auto_cancel.skip order_id=%s reason=%s",
-                order_id, getattr(exc, "message", exc),
-            )
-            continue
-        except Exception:  # pragma: no cover -- defensive
-            logger.exception(
-                "orders.auto_cancel.error order_id=%s", order_id,
-            )
-            continue
-
+        except Exception:  # one bad order must not block the others
+            logger.exception("orders.auto_cancel.error order_id=%s", order_id)
+        else:
+            cancelled += 1
     if cancelled:
-        logger.info(
-            "orders.auto_cancel.batch_complete cancelled=%s", cancelled,
-        )
+        logger.info("orders.auto_cancel.batch_complete cancelled=%s", cancelled)
     return cancelled
 
 
 @shared_task(name="apps.orders.tasks.process_refund_after_cancel")
-def process_refund_after_cancel(order_id: int) -> bool:
-    """Refund a previously-paid order that was cancelled.
-
-    Called from :func:`OrderService.cancel_order` whenever a paid
-    online-method order is cancelled. The simulated gateway just
-    stamps ``REFUNDED`` plus a synthetic reference; the real bKash /
-    Nagad / Card adapter would replace the body with the actual API
-    call.
-
-    Idempotent: re-running on an already-refunded order is a no-op.
-    """
-    from apps.orders.models import Order, PaymentStatus
+def process_refund_after_cancel(order_id: str) -> bool:
+    """Send back whatever a cancelled order still holds of the buyer's money."""
+    from apps.orders.models import Order, OrderStatus, PaymentStatus
+    from apps.orders.services import OrderService
 
     with transaction.atomic():
         order = (
-            Order.objects
-            .select_for_update()
-            .filter(pk=order_id)
+            Order.objects.select_for_update()
+            .filter(
+                pk=order_id,
+                status=OrderStatus.CANCELLED,
+                payment_status=PaymentStatus.PAID,
+            )
             .first()
         )
         if order is None:
-            logger.warning(
-                "orders.refund.order_missing order_id=%s", order_id,
-            )
+            logger.info("orders.refund.skip order_id=%s", order_id)
             return False
-        if order.payment_status != PaymentStatus.PAID:
-            logger.info(
-                "orders.refund.skip_not_paid order_id=%s status=%s",
-                order_id, order.payment_status,
-            )
-            return False
-        if order.status != "CANCELLED":
-            logger.info(
-                "orders.refund.skip_not_cancelled order_id=%s status=%s",
-                order_id, order.status,
-            )
-            return False
-
-        order.payment_status = PaymentStatus.REFUNDED
-        order.refunded_at = timezone.now()
-        order.refund_reference = (
-            order.refund_reference
-            or ("RFN-%s" % secrets.token_hex(4).upper())
+        OrderService.record_refund(
+            order,
+            order.total - order.refunded_amount,
+            "RFN-" + secrets.token_hex(4).upper(),
         )
-        order.save(update_fields=(
-            "payment_status",
-            "refunded_at",
-            "refund_reference",
-            "updated_at",
-        ))
-
-    logger.info(
-        "orders.refund.ok order_id=%s reference=%s",
-        order_id, order.refund_reference,
-    )
+    logger.info("orders.refund.ok order_id=%s reference=%s", order_id, order.refund_reference)
     return True
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Phase D — Return-lifecycle customer emails.
-#
-# Per the spec ("a standard email would do"): every state transition of
-# a ``ReturnRequest`` triggers a single plain-text email to the buyer.
-# We deliberately reuse Django's ``send_mail`` (already in use by
-# ``apps.accounts.tasks``) instead of a HTML template render + SMTP-MIME
-# pipeline — the requirements are a brief status update, not a styled
-# receipt.
-#
-# Idempotency: each task re-fetches the row by id and uses the current
-# status as the source of truth for what the email body should say. The
-# ``status`` check at the top of every helper means a redelivery (e.g.
-# after Celery's ``acks_late=True`` replay) is a no-op once the row has
-# moved on, but the same email will still be sent if the row is still
-# in the expected source state.
-# ──────────────────────────────────────────────────────────────────────
-
-_RETURN_EMAIL_FROM = "PCCraft <orders@pccraft.local>"
+# ---------------------------------------------------------------------------
+# Emails to the buyer
+# ---------------------------------------------------------------------------
+def _greeting(user) -> str:
+    return user.full_name or user.email.split("@")[0]
 
 
-def _send_return_email(*, to_email: str, subject: str, body: str) -> bool:
-    """Best-effort ``send_mail`` wrapper.
+@shared_task(name="apps.orders.tasks.notify_order_placed", **_RETRY)
+def notify_order_placed(order_id: str) -> int:
+    """Confirm to the buyer that the order went through."""
+    from apps.orders.models import Order, PaymentMethod
 
-    Mirrors the pattern used in ``apps.accounts.tasks``: the email is
-    best-effort (fail_silently=True) and the outcome is logged but
-    never raised. Returns ``True`` if Django accepted the message
-    without error.
-    """
-    from django.conf import settings
-    from django.core.mail import send_mail
-
-    sent = send_mail(
-        subject,
-        body,
-        _RETURN_EMAIL_FROM or getattr(settings, "DEFAULT_FROM_EMAIL", None),
-        [to_email],
-        fail_silently=True,
+    order = Order.all_objects.select_related("user").filter(pk=order_id).first()
+    if order is None:
+        logger.warning("orders.notify_order_placed order_id=%s not found", order_id)
+        return 0
+    order_url = f"{settings.FRONTEND_URL}/orders/{order.order_number}"
+    total = f"৳{order.total:,.2f}"
+    if order.payment_method == PaymentMethod.COD:
+        payment_note = f"Please have {total} ready when the courier arrives."
+    else:
+        payment_note = (
+            f"If you haven't paid the {total} yet, please do so within "
+            f"{PENDING_PAYMENT_TTL_SECONDS // 60} minutes, or the order is cancelled."
+        )
+    return send_email(
+        to=[order.user.email],
+        subject=f"[PCCraft] We received your order {order.order_number}",
+        body=(
+            f"Hi {_greeting(order.user)},\n\n"
+            f"Thanks for your order {order.order_number}. The total is {total}.\n\n"
+            f"{payment_note}\n\n"
+            f"Track it here:\n{order_url}\n\n"
+            "— The PCCraft team"
+        ),
+        template="emails/order_confirmed.html",
+        context={
+            "customer_name": _greeting(order.user),
+            "order_number": order.order_number,
+            "total_amount": total,
+            "payment_note": payment_note,
+            "order_url": order_url,
+        },
     )
-    return bool(sent)
 
 
-def _return_email_payload(return_id):
-    """Return ``(to_email, customer_name, payload_dict)`` or ``None``.
-
-    Single DB lookup + serialisation so each ``@shared_task`` body can
-    stay small. ``payload_dict`` is the precomputed set of variables
-    the email body templates need (order_number, vendor_name,
-    refund_reference, ...).
-    """
+def _email_buyer_about_return(return_id: str, subject: str, message: str) -> int:
+    """Send one return update. ``{placeholders}`` are filled from the return."""
     from apps.orders.models import ReturnRequest
 
-    try:
-        ret = (
-            ReturnRequest.objects
-            .select_related(
-                "customer",
-                "order_item",
-                "order_item__order",
-                "order_item__vendor",
-            )
-            .get(pk=return_id)
-        )
-    except ReturnRequest.DoesNotExist:
-        logger.warning(
-            "orders.return_email.missing return_id=%s", return_id,
-        )
-        return None
-
-    customer = ret.customer
-    if not customer or not customer.email:
-        logger.warning(
-            "orders.return_email.no_email return_id=%s user_id=%s",
-            return_id, getattr(customer, "pk", None),
-        )
-        return None
-
-    order = getattr(ret.order_item, "order", None)
+    ret = (
+        ReturnRequest.all_objects
+        .select_related("customer", "order_item__order", "order_item__vendor")
+        .filter(pk=return_id)
+        .first()
+    )
+    if ret is None:
+        logger.warning("orders.return_email return_id=%s not found", return_id)
+        return 0
     item = ret.order_item
-    payload = {
-        "customer_name": customer.full_name or customer.email.split("@")[0],
-        "return_number": ret.return_number,
-        "order_number": getattr(order, "order_number", None) or "",
-        "product_name": getattr(item, "product_name_snapshot", "") or "",
-        "vendor_name": (
-            getattr(getattr(item, "vendor", None), "store_name", None) or ""
-        ),
-        "reason": ret.reason or "",
-        "description": ret.description or "",
-        "rejection_reason": ret.rejection_reason or "",
-        "tracking_number": ret.tracking_number_return or "",
-        "refund_reference": (
-            getattr(order, "refund_reference", "") or ""
-        ),
-        "refunded_at": (
-            ret.refunded_at.isoformat() if ret.refunded_at else ""
-        ),
-        "total_amount": (
-            f"{getattr(order, 'total', 0):,.2f}"
-            if order is not None and getattr(order, "total", None) is not None
-            else ""
+    details = {
+        "number": ret.return_number,
+        "product": item.product_name_snapshot,
+        "order": item.order.order_number,
+        "store": item.vendor.store_name,
+        "reason": ret.get_reason_display(),
+        "rejection": ret.rejection_reason,
+        "tracking": ret.tracking_number_return,
+        "refund": (
+            f"We have refunded ৳{ret.refund_amount:,.2f} to your original payment "
+            "method. It usually arrives within 3-5 business days."
+            if ret.refund_amount is not None
+            else "No refund was needed, because this order was never paid."
         ),
     }
-    return customer.email, payload["customer_name"], payload
-
-
-# -- 1. initiated -------------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_initiated",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_initiated(return_id) -> bool:
-    """Email the customer that their return request was opened."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    subject = f"[PCCraft] Return {p['return_number']} received"
-    body = (
-        f"Hi {customer_name},\n\n"
-        f"We've received your return request {p['return_number']} for "
-        f"{p['product_name']} from order {p['order_number']}.\n\n"
-        f"Reason: {p['reason']}\n\n"
-        "The vendor will review and either approve or reject it shortly. "
-        "We'll email you again as soon as the decision is in.\n\n"
-        f"— The PCCraft team"
+    return send_email(
+        to=[ret.customer.email],
+        subject="[PCCraft] " + subject.format(**details),
+        body=(
+            f"Hi {_greeting(ret.customer)},\n\n"
+            + message.format(**details)
+            + f"\n\nYour return:\n{settings.FRONTEND_URL}/returns/{ret.pk}"
+            + "\n\n— The PCCraft team"
+        ),
     )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.initiated return_id=%s ok=%s", return_id, ok,
-    )
-    return ok
 
 
-# -- 2. approved --------------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_approved",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_approved(return_id) -> bool:
-    """Email the customer that the vendor approved the return."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    subject = f"[PCCraft] Return {p['return_number']} approved"
-    body = (
-        f"Hi {customer_name},\n\n"
-        f"Your return {p['return_number']} for {p['product_name']} from "
-        f"order {p['order_number']} has been approved by {p['vendor_name']}.\n\n"
-        "Please ship the item back and add the carrier tracking number to "
-        "your return page so we can pick it up as soon as it arrives.\n\n"
-        f"— The PCCraft team"
+@shared_task(name="apps.orders.tasks.notify_return_initiated", **_RETRY)
+def notify_return_initiated(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} opened",
+        "We received your return request {number} for {product} from order {order}.\n\n"
+        "Reason: {reason}\n\n"
+        "{store} will review it, and we'll email you their decision.",
     )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.approved return_id=%s ok=%s", return_id, ok,
-    )
-    return ok
 
 
-# -- 3. rejected --------------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_rejected",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_rejected(return_id) -> bool:
-    """Email the customer that the vendor rejected the return."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    reason = p["rejection_reason"] or "(no reason provided)"
-    subject = f"[PCCraft] Return {p['return_number']} rejected"
-    body = (
-        f"Hi {customer_name},\n\n"
-        f"Unfortunately {p['vendor_name']} was unable to approve your "
-        f"return {p['return_number']} for {p['product_name']} from "
-        f"order {p['order_number']}.\n\n"
-        f"Reason given: {reason}\n\n"
-        "If you have questions, please reply to this email and our support "
-        "team will be happy to help.\n\n"
-        f"— The PCCraft team"
+@shared_task(name="apps.orders.tasks.notify_return_approved", **_RETRY)
+def notify_return_approved(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} approved",
+        "{store} approved your return {number} for {product} from order {order}.\n\n"
+        "Please send the item back and add the tracking number to your return page.",
     )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.rejected return_id=%s ok=%s", return_id, ok,
-    )
-    return ok
 
 
-# -- 4. shipped back ----------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_shipped_back",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_shipped_back(return_id) -> bool:
-    """Email the customer that their return tracking was recorded."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    subject = f"[PCCraft] Return {p['return_number']} is on its way"
-    body = (
-        f"Hi {customer_name},\n\n"
-        f"We've recorded the return tracking for {p['return_number']} "
-        f"(carrier: {p['tracking_number']}). We'll email you again as soon "
-        f"as {p['vendor_name']} confirms receipt.\n\n"
-        f"— The PCCraft team"
+@shared_task(name="apps.orders.tasks.notify_return_rejected", **_RETRY)
+def notify_return_rejected(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} was not approved",
+        "{store} did not approve your return {number} for {product} from order {order}.\n\n"
+        "Their reason: {rejection}",
     )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.shipped_back return_id=%s ok=%s",
-        return_id, ok,
-    )
-    return ok
 
 
-# -- 5. received --------------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_received",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_received(return_id) -> bool:
-    """Email the customer that the vendor has received the returned item."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    subject = f"[PCCraft] Return {p['return_number']} received"
-    body = (
-        f"Hi {customer_name},\n\n"
-        f"{p['vendor_name']} has confirmed receipt of the returned item "
-        f"for {p['return_number']}. Our team will now process your refund.\n\n"
-        "You'll get a final confirmation email once the refund has been "
-        "issued to your original payment method.\n\n"
-        f"— The PCCraft team"
+@shared_task(name="apps.orders.tasks.notify_return_shipped_back", **_RETRY)
+def notify_return_shipped_back(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} is on its way",
+        "We saved the tracking number {tracking} for return {number}. "
+        "We'll email you when {store} receives the item.",
     )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.received return_id=%s ok=%s", return_id, ok,
-    )
-    return ok
 
 
-# -- 6. refunded --------------------------------------------------------
-@shared_task(
-    name="apps.orders.tasks.notify_return_refunded",
-    autoretry_for=(),
-    max_retries=2,
-    default_retry_delay=30,
-    acks_late=True,
-)
-def notify_return_refunded(return_id) -> bool:
-    """Email the customer that the refund has been completed."""
-    fetched = _return_email_payload(return_id)
-    if fetched is None:
-        return False
-    to_email, customer_name, p = fetched
-    # Refund reference + amount are only meaningful when the order was
-    # actually paid -- ``confirm_refund`` already gates the parent
-    # ``payment_status`` flip on ``payment_status == 'PAID'`` so the
-    # absence of a ``refund_reference`` here tells the customer "no
-    # money was owed in the first place" without us having to second-
-    # guess the order's history.
-    money_sent = bool(p["refund_reference"])
-    if money_sent:
-        subject = f"[PCCraft] Refund issued for return {p['return_number']}"
-        body = (
-            f"Hi {customer_name},\n\n"
-            f"Your refund for {p['product_name']} from order "
-            f"{p['order_number']} has been processed.\n\n"
-            f"Reference: {p['refund_reference']}\n"
-            f"Amount: ৳{p['total_amount']}\n"
-            "It usually takes 3-5 business days to land on your original "
-            "payment method. Thanks for shopping with PCCraft.\n\n"
-            f"— The PCCraft team"
-        )
-    else:
-        subject = f"[PCCraft] Return {p['return_number']} closed"
-        body = (
-            f"Hi {customer_name},\n\n"
-            f"Your return {p['return_number']} for {p['product_name']} "
-            f"from order {p['order_number']} has been closed. No refund "
-            "was required because no payment was captured for this order.\n\n"
-            f"— The PCCraft team"
-        )
-    ok = _send_return_email(to_email=to_email, subject=subject, body=body)
-    logger.info(
-        "orders.return_email.refunded return_id=%s ok=%s money_sent=%s",
-        return_id, ok, money_sent,
+@shared_task(name="apps.orders.tasks.notify_return_received", **_RETRY)
+def notify_return_received(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} arrived",
+        "{store} received the item for return {number}. We'll now process your refund "
+        "and email you when it's done.",
     )
-    return ok
+
+
+@shared_task(name="apps.orders.tasks.notify_return_refunded", **_RETRY)
+def notify_return_refunded(return_id: str) -> int:
+    return _email_buyer_about_return(
+        return_id,
+        "Return {number} is complete",
+        "Your return {number} for {product} from order {order} is complete.\n\n{refund}",
+    )

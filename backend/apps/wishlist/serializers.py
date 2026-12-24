@@ -1,76 +1,54 @@
-"""Wishlist serializers -- Module 3.
-
-The frontend's ``useWishlistStore`` expects ``GET /wishlist/`` to return
-``{items, item_count}`` where each item carries the embedded product
-payload, exactly the same shape as the cart uses.
-"""
+"""Wishlist serializers. The shape matches the cart: ``{items, item_count}``."""
 from __future__ import annotations
 
 from rest_framework import serializers
 
-from apps.products.models import Product
 from apps.products.serializers import ProductListSerializer
 from apps.wishlist.models import Wishlist, WishlistItem
+from apps.wishlist.services import WishlistService
 
 
 class WishlistItemSerializer(serializers.ModelSerializer):
-    """Read representation of a wishlist line."""
+    """A saved product. ``is_unavailable`` means it can't be bought now."""
 
     product = ProductListSerializer(read_only=True)
-    product_id = serializers.PrimaryKeyRelatedField(
-        source="product",
-        queryset=Product.objects.filter(is_active=True),
-        write_only=True,
-    )
+    is_unavailable = serializers.SerializerMethodField()
 
     class Meta:
         model = WishlistItem
-        fields = ("id", "product", "product_id", "created_at", "updated_at")
-        read_only_fields = ("id", "product", "created_at", "updated_at")
+        fields = ("id", "product", "is_unavailable", "created_at", "updated_at")
+        read_only_fields = fields
+
+    def get_is_unavailable(self, obj: WishlistItem) -> bool:
+        return not obj.product.is_purchasable
 
 
 class WishlistItemCreateSerializer(serializers.Serializer):
-    """Body of ``POST /wishlist/items/`` -- accepts ``product_id`` or ``product``.
+    """Body of ``POST /wishlist/items/``: ``product_id``, or ``product``."""
 
-    The frontend's ``wishlistService.add`` posts ``{product: <id>}``;
-    older callers and the canonical REST shape use ``{product_id: <id>}``.
-    Both keys resolve to the same ``Product`` instance.
-    """
-
-    product_id = serializers.PrimaryKeyRelatedField(
-        queryset=Product.objects.filter(is_active=True),
-        required=False,
-    )
-    product = serializers.PrimaryKeyRelatedField(
-        queryset=Product.objects.filter(is_active=True),
-        required=False,
-    )
+    product_id = serializers.UUIDField(required=False)
+    product = serializers.UUIDField(required=False)
 
     def validate(self, attrs):
-        product = attrs.get("product") or attrs.get("product_id")
-        if product is None:
-            raise serializers.ValidationError(
-                {"product_id": "Provide either 'product' or 'product_id'."}
-            )
-        attrs["product"] = product
-        return attrs
+        product_id = attrs.get("product_id") or attrs.get("product")
+        if product_id is None:
+            raise serializers.ValidationError({"product_id": ["This field is required."]})
+        return {"product_id": product_id}
+
+
+class MoveToCartSerializer(serializers.Serializer):
+    quantity = serializers.IntegerField(min_value=1, max_value=10_000, default=1)
 
 
 class WishlistSerializer(serializers.Serializer):
-    """Read representation of the user's whole wishlist."""
+    items = WishlistItemSerializer(many=True)
+    item_count = serializers.IntegerField()
+    updated_at = serializers.DateTimeField()
 
-    items = WishlistItemSerializer(many=True, read_only=True)
-    item_count = serializers.IntegerField(read_only=True)
-    updated_at = serializers.DateTimeField(read_only=True)
-
-    def to_representation(self, instance: Wishlist) -> dict:
-        items_qs = (
-            instance.items.select_related("product")
-            .order_by("-updated_at")
-        )
-        items_data = WishlistItemSerializer(items_qs, many=True).data
+    def to_representation(self, wishlist: Wishlist) -> dict:
+        items = WishlistService.load_items(wishlist)
         return {
-            "items": items_data,
-            "item_count": items_data.__len__(),
-            "updated_at": instance.updated_at.isoformat() if instance.updated_at else None,
+            "items": WishlistItemSerializer(items, many=True, context=self.context).data,
+            "item_count": len(items),
+            "updated_at": wishlist.updated_at.isoformat(),
         }

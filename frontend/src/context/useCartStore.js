@@ -1,186 +1,199 @@
 // useCartStore — Zustand store for the shopping cart.
 //
-// Two operating modes:
-//   1. Authenticated user → /cart/items/ is the source of truth; we
-//      hydrate from the server on login and push every mutation through
-//      cartService.
-//   2. Anonymous user → cart lives entirely client-side under
-//      STORAGE_KEYS.CART_BACKUP; we sync it to the server the moment the
-//      user logs in (cartService.addItem in a loop).
+// Two kinds of rows, never confused with each other:
+//   1. Server rows, for a signed-in customer. The API is the source of
+//      truth: every change goes there first and the cart is read back.
+//   2. Local rows (`id: 'local-<product id>'`), for a visitor who hasn't
+//      signed in. Only these are kept in localStorage. The first `fetch`
+//      after signing in adds them to the server cart.
 //
-// The store never holds raw server data only — it always exposes the
-// computed totals React components need (subtotal, itemCount).
+// Vendors and admins have no cart.
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 
+import { useAuthStore } from '@context/useAuthStore';
 import { cartService } from '@services/cartService';
 import { cartSubtotal } from '@utils/formatters';
-import { STORAGE_KEYS } from '@utils/constants';
+import { FLAT_SHIPPING_FEE, STORAGE_KEYS, VAT_RATE } from '@utils/constants';
 
-const emptyTotals = () => ({ subtotal: 0, item_count: 0, tax: 0, shipping: 0, total: 0 });
+const LOCAL = 'local-';
+const isLocal = (item) => String(item?.id).startsWith(LOCAL);
 
-const computeTotals = (items) => {
-  if (!Array.isArray(items) || items.length === 0) return emptyTotals();
-  const subtotal = cartSubtotal(items);
-  const item_count = items.reduce((sum, i) => sum + Number(i.quantity ?? 0), 0);
-  const tax = +(subtotal * 0.05).toFixed(2); // 5% VAT — placeholder until backend returns tax
-  const shipping = items.length > 0 ? 60 : 0;
-  const total = +(subtotal + tax + shipping).toFixed(2);
-  return { subtotal: +subtotal.toFixed(2), item_count, tax, shipping, total };
+const available = (items) => items.filter((item) => !item.is_unavailable);
+
+const totalsFor = (items, subtotal = cartSubtotal(available(items))) => {
+  const tax = +(subtotal * VAT_RATE).toFixed(2);
+  const shipping = subtotal > 0 ? FLAT_SHIPPING_FEE : 0;
+  return {
+    subtotal: +subtotal.toFixed(2),
+    item_count: items.reduce((sum, item) => sum + Number(item.quantity || 0), 0),
+    tax,
+    shipping,
+    total: +(subtotal + tax + shipping).toFixed(2),
+  };
 };
+
+const inStock = (product, quantity) =>
+  Math.min(quantity, Math.max(1, Number(product.stock_quantity ?? quantity)));
+
+/** 'customer', 'guest', or an error for accounts that can't shop. */
+const shopper = () => {
+  const { isAuthenticated, role } = useAuthStore.getState();
+  if (!isAuthenticated) return 'guest';
+  if (role === 'customer') return 'customer';
+  throw new Error('Only customer accounts can shop. Sign in as a customer.');
+};
+
+let pushing = null;
 
 export const useCartStore = create(
   persist(
-    (set, get) => ({
-      items: [],
-      totals: emptyTotals(),
-      isLoading: false,
-      error: null,
-      lastSyncedAt: null,
+    (set, get) => {
+      const show = (items, subtotal) => set({ items, totals: totalsFor(items, subtotal) });
 
-      // ----- selectors -----
-      itemCount: () => get().totals.item_count,
-      subtotal: () => get().totals.subtotal,
-
-      // ----- mutators (anonymous path) -----
-      addLocal: (item) => {
-        const items = [...get().items];
-        const idx = items.findIndex((i) => i.product_id === item.product_id);
-        if (idx >= 0) {
-          items[idx] = { ...items[idx], quantity: items[idx].quantity + (item.quantity || 1) };
-        } else {
-          items.push({ ...item, quantity: item.quantity || 1 });
-        }
-        set({ items, totals: computeTotals(items) });
-      },
-
-      removeLocal: (productId) => {
-        const items = get().items.filter((i) => i.product_id !== productId);
-        set({ items, totals: computeTotals(items) });
-      },
-
-      updateLocal: (productId, quantity) => {
-        const items = get().items
-          .map((i) => (i.product_id === productId ? { ...i, quantity } : i))
-          .filter((i) => i.quantity > 0);
-        set({ items, totals: computeTotals(items) });
-      },
-
-      clearLocal: () => set({ items: [], totals: emptyTotals() }),
-
-      // ----- sync (server path) -----
-      fetch: async () => {
-        set({ isLoading: true, error: null });
-        try {
-          const data = await cartService.fetch();
-          const payload = data?.data || data;
-          const items = payload?.items || payload?.results || [];
-          // Backend returns authoritative subtotal + item_count at the
-          // envelope level (per CartSerializer.to_representation). Use
-          // those whenever present and only fall back to the local
-          // compute when the API omits them.
-          const computed = computeTotals(items);
-          const totals = {
-            subtotal: Number(payload?.subtotal ?? computed.subtotal),
-            item_count: Number(payload?.item_count ?? computed.item_count),
-            tax: computed.tax,
-            shipping: computed.shipping,
-            total:
-              Number(payload?.total ?? 0) > 0
-                ? Number(payload.total)
-                : computed.total,
-          };
-          set({
-            items,
-            totals,
-            lastSyncedAt: new Date().toISOString(),
-          });
-          return items;
-        } catch (err) {
-          set({ error: err.message });
-          throw err;
-        } finally {
-          set({ isLoading: false });
-        }
-      },
-
-      addItem: async (payload) => {
-        // Optimistic local update — server is the eventual source of truth.
-        get().addLocal(payload);
-        try {
-          await cartService.addItem(payload);
-          await get().fetch();
-        } catch (err) {
-          get().removeLocal(payload.product_id);
-          throw err;
-        }
-      },
-
-      updateQty: async (itemId, quantity) => {
-        const snapshot = get().items;
-        get().updateLocal(
-          snapshot.find((i) => i.id === itemId)?.product_id,
-          quantity
-        );
-        try {
-          await cartService.updateQty(itemId, quantity);
-        } catch (err) {
-          set({ items: snapshot, totals: computeTotals(snapshot) });
-          throw err;
-        }
-      },
-
-      removeItem: async (itemId) => {
-        const snapshot = get().items;
-        get().removeLocal(snapshot.find((i) => i.id === itemId)?.product_id);
-        try {
-          await cartService.removeItem(itemId);
-        } catch (err) {
-          set({ items: snapshot, totals: computeTotals(snapshot) });
-          throw err;
-        }
-      },
-
-      clear: async () => {
-        const snapshot = get().items;
-        get().clearLocal();
-        try {
-          await cartService.clear();
-        } catch (err) {
-          set({ items: snapshot, totals: computeTotals(snapshot) });
-          throw err;
-        }
-      },
-
-      /** Merge an anonymous local cart into the user's server cart. */
-      syncAnonymousToServer: async () => {
-        const local = get().items;
-        if (!local.length) return;
-        for (const item of local) {
+      /** Add the visitor's rows to the server cart, one after the other. */
+      const pushLocalRows = async () => {
+        for (const item of get().items.filter(isLocal)) {
           try {
-            // `suppressToast: true` keeps stale local items that 400 on
-            // the server (e.g. archived products, invalid quantities)
-            // from spamming the user with toasts during background sync.
             await cartService.addItem(
-              { product_id: item.product_id, quantity: item.quantity },
+              { product_id: item.product.id, quantity: item.quantity },
               { suppressToast: true },
             );
-          } catch {
-            // ignore individual failures; user can resolve in UI
+          } catch (err) {
+            // Offline: keep the row for the next time. Refused (sold out,
+            // no longer on sale): there is nothing to keep it for.
+            if (!err.response) throw err;
           }
+          show(get().items.filter((row) => row.id !== item.id));
         }
-        get().clearLocal();
-        await get().fetch();
-      },
+      };
 
-      reset: () => set({ items: [], totals: emptyTotals(), error: null, lastSyncedAt: null }),
-    }),
+      /** Show a change at once, then save it; put it back if that fails. */
+      const change = async (items, save) => {
+        const before = get().items;
+        show(items);
+        try {
+          await save();
+        } catch (err) {
+          show(before);
+          throw err;
+        }
+        await get().fetch();
+      };
+
+      return {
+        items: [],
+        totals: totalsFor([]),
+        isLoading: false,
+        error: null,
+
+        // ----- selectors -----
+        itemCount: () => get().totals.item_count,
+        subtotal: () => get().totals.subtotal,
+
+        // ----- actions -----
+        /** Read the cart back from the server; does nothing for a visitor. */
+        fetch: async () => {
+          const { isAuthenticated, role } = useAuthStore.getState();
+          if (!isAuthenticated || role !== 'customer') return get().items;
+          set({ isLoading: true, error: null });
+          try {
+            pushing ??= pushLocalRows().finally(() => {
+              pushing = null;
+            });
+            await pushing;
+            const cart = await cartService.fetch();
+            show(cart.items, Number(cart.subtotal));
+            return cart.items;
+          } catch (err) {
+            set({ error: err.message });
+            throw err;
+          } finally {
+            set({ isLoading: false });
+          }
+        },
+
+        /** Put `quantity` more of a product in the cart. */
+        addItem: async (product, quantity = 1) => {
+          if (shopper() === 'customer') {
+            await cartService.addItem({ product_id: product.id, quantity });
+            await get().fetch();
+            return;
+          }
+          const id = LOCAL + product.id;
+          const existing = get().items.find((item) => item.id === id);
+          const row = {
+            id,
+            product,
+            quantity: inStock(product, quantity + (existing?.quantity ?? 0)),
+          };
+          show([...get().items.filter((item) => item.id !== id), row]);
+        },
+
+        /**
+         * Put several products in the cart, e.g. all parts of a build: one of
+         * each, or as many as `quantityOf(product)` says. Resolves to the
+         * products that couldn't be added.
+         */
+        addAll: async (products, quantityOf = () => 1) => {
+          const isCustomer = shopper() === 'customer';
+          const failed = [];
+          for (const product of products) {
+            try {
+              if (isCustomer) {
+                await cartService.addItem(
+                  { product_id: product.id, quantity: quantityOf(product) },
+                  { suppressToast: true },
+                );
+              } else {
+                await get().addItem(product, quantityOf(product));
+              }
+            } catch {
+              failed.push(product);
+            }
+          }
+          await get().fetch();
+          return failed;
+        },
+
+        updateQty: async (itemId, quantity) => {
+          if (quantity < 1) return get().removeItem(itemId);
+          // Without its `item_total` a row is priced by unit and quantity.
+          const items = get().items.map((item) =>
+            item.id === itemId ? { ...item, quantity, item_total: undefined } : item,
+          );
+          if (String(itemId).startsWith(LOCAL)) return show(items);
+          return change(items, () => cartService.updateQty(itemId, quantity));
+        },
+
+        removeItem: async (itemId) => {
+          const items = get().items.filter((item) => item.id !== itemId);
+          if (String(itemId).startsWith(LOCAL)) return show(items);
+          return change(items, () => cartService.removeItem(itemId));
+        },
+
+        clear: async () => {
+          if (shopper() === 'guest') return show([]);
+          return change([], () => cartService.clear());
+        },
+
+        /** After signing out: the server rows belong to that account. */
+        forgetServerRows: () => {
+          show(get().items.filter(isLocal));
+          set({ error: null });
+        },
+      };
+    },
     {
-      name: STORAGE_KEYS.CART_BACKUP || 'pccraft-cart-backup',
+      name: STORAGE_KEYS.CART_BACKUP,
       storage: createJSONStorage(() => localStorage),
-      partialize: (state) => ({ items: state.items }), // only persist the line items
-    }
-  )
+      partialize: (state) => ({ items: state.items.filter(isLocal) }),
+      merge: (persisted, current) => {
+        const items = (persisted?.items ?? []).filter((item) => isLocal(item) && item.product);
+        return { ...current, items, totals: totalsFor(items) };
+      },
+    },
+  ),
 );
 
 export default useCartStore;

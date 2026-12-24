@@ -24,7 +24,7 @@ const ErrorState = ({
     role="alert"
     className={`flex flex-col items-center justify-center rounded-xl border border-danger/30 bg-danger/5 px-6 py-10 text-center ${className}`}
   >
-    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-danger/10 text-danger">
+    <div className="flex h-12 w-12 items-center justify-center rounded-full bg-danger/10 text-danger-700">
       <Icon className="h-6 w-6" aria-hidden="true" />
     </div>
     <h3 className="mt-3 font-heading text-base font-semibold text-text-primary">
@@ -37,7 +37,7 @@ const ErrorState = ({
       <button
         type="button"
         onClick={onRetry}
-        className="mt-4 rounded-md border border-danger/40 bg-surface px-4 py-2 text-sm font-semibold text-danger shadow-sm transition hover:bg-danger hover:text-white"
+        className="mt-4 rounded-md border border-danger/40 bg-surface px-4 py-2 text-sm font-semibold text-danger-700 shadow-sm transition hover:bg-danger hover:text-white"
       >
         {retryLabel}
       </button>

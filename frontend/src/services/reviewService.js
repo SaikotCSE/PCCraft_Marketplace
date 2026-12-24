@@ -16,11 +16,7 @@
 //   /api/v1/admin/reviews/<id>/moderate/       PATCH  {is_hidden: bool}
 //   /api/v1/admin/reviews/<id>/reply/          DELETE remove vendor reply
 import api from '@services/axiosInstance';
-
-// axiosInstance already unwraps the APIResponse envelope via its
-// interceptor (toast on error, etc.). These helpers just unwrap to
-// `data.data` for consistency with the other services.
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap, unwrapPage } from '@services/envelope';
 
 /* -------------------------------------------------------------- *
  *  Customer-facing endpoints                                      *
@@ -28,7 +24,7 @@ const unwrap = (r) => r.data?.data ?? r.data;
 
 /** GET /products/<slug>/reviews/ — paginated, supports ?ordering=. */
 const forProduct = (slug, params = {}) =>
-  api.get(`/products/${slug}/reviews/`, { params }).then(unwrap);
+  api.get(`/products/${slug}/reviews/`, { params }).then(unwrapPage);
 
 /** GET /products/<slug>/rating-breakdown/ — {avg, total, breakdown:{1..5}}. */
 const ratingBreakdown = (slug) =>
@@ -89,7 +85,7 @@ const toggleHelpful = (reviewId) =>
  * Returns the vendor's product reviews (paginated).
  */
 const vendorList = (params = {}) =>
-  api.get('/vendor/reviews/', { params }).then(unwrap);
+  api.get('/vendor/reviews/', { params }).then(unwrapPage);
 
 /** POST /vendor/reviews/<id>/reply/ — body {reply_text}. */
 const vendorReply = (reviewId, replyText) =>
@@ -97,17 +93,21 @@ const vendorReply = (reviewId, replyText) =>
     .post(`/vendor/reviews/${reviewId}/reply/`, { reply_text: replyText })
     .then(unwrap);
 
+/** DELETE /vendor/reviews/<id>/reply/ */
+const vendorRemoveReply = (reviewId) =>
+  api.delete(`/vendor/reviews/${reviewId}/reply/`).then(unwrap);
+
 /* -------------------------------------------------------------- *
  *  Admin endpoints                                                *
  * -------------------------------------------------------------- */
 
 /**
- * GET /admin/reviews/?is_hidden=&rating=&product=&vendor=&ordering=
- * Paginated. The spec exposes `product` and `vendor` as free-text
- * filters — server-side behaviour matches.
+ * GET /admin/reviews/?is_hidden=&rating=&search=&ordering=
+ * Paginated. `search` looks at the text, the reviewer, the product and
+ * the store.
  */
 const adminList = (params = {}) =>
-  api.get('/admin/reviews/', { params }).then(unwrap);
+  api.get('/admin/reviews/', { params }).then(unwrapPage);
 
 /** PATCH /admin/reviews/<id>/moderate/ — body {is_hidden: bool}. */
 const adminModerate = (reviewId, isHidden) =>
@@ -163,6 +163,7 @@ export const reviewService = {
   // Vendor
   vendorList,
   vendorReply,
+  vendorRemoveReply,
   // Admin
   adminList,
   adminModerate,

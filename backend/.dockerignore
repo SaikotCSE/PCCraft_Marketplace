@@ -1,0 +1,16 @@
+# Secrets and uploads never belong in an image.
+.env
+.env.*
+media/
+private/
+staticfiles/
+logs/
+.venv/
+venv/
+**/__pycache__/
+.ruff_cache/
+.coverage
+htmlcov/
+celerybeat-schedule*
+Dockerfile
+.dockerignore

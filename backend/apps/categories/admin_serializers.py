@@ -4,6 +4,10 @@ from __future__ import annotations
 from rest_framework import serializers
 
 from apps.categories.models import Category
+from apps.categories.serializers import SpecTemplateField
+from apps.common.fields import ClearableImageField
+from apps.common.validators import ImageValidator
+from apps.products.models import Product
 
 
 class CategoryAdminListSerializer(serializers.ModelSerializer):
@@ -30,13 +34,9 @@ class CategoryAdminListSerializer(serializers.ModelSerializer):
         )
 
     def get_product_count(self, obj: Category) -> int:
-        rel = getattr(obj, "product_count", None)
-        if rel is not None:
-            return int(rel)
-        try:
-            return obj.products.filter(is_active=True).count()  # type: ignore[attr-defined]
-        except Exception:
-            return 0
+        # Every row counts here, drafts too: they all block a delete.
+        count = getattr(obj, "product_count", None)
+        return Product.all_objects.filter(category=obj).count() if count is None else count
 
 
 class CategoryAdminDetailSerializer(serializers.ModelSerializer):
@@ -64,6 +64,9 @@ class CategoryAdminDetailSerializer(serializers.ModelSerializer):
 
 
 class CategoryAdminWriteSerializer(serializers.ModelSerializer):
+    spec_template = SpecTemplateField(required=False)
+    icon = ClearableImageField(validators=[ImageValidator(max_size_mb=2)])
+    image = ClearableImageField(validators=[ImageValidator(max_size_mb=8)])
     parent = serializers.PrimaryKeyRelatedField(
         queryset=Category.objects.all(),
         required=False,
@@ -86,11 +89,16 @@ class CategoryAdminWriteSerializer(serializers.ModelSerializer):
         )
         read_only_fields = ("id",)
         extra_kwargs = {
-            "slug": {"required": False, "allow_blank": True, "validators": []},
+            "slug": {"required": False, "allow_blank": True},
+            # Without this a multipart request that omits it means "False".
+            "is_active": {"default": True},
         }
+        # The unique-slug validator would make the slug required. The model
+        # generates a missing one, and the service refuses a duplicate.
+        validators = []
 
     def validate(self, attrs):
-        parent = attrs.get("parent") or (self.instance.parent if self.instance else None)
+        parent = attrs.get("parent")
         if parent is not None and self.instance is not None and parent.id == self.instance.id:
             raise serializers.ValidationError(
                 {"parent": "A category cannot be its own parent."},

@@ -1,0 +1,11 @@
+title = "PCCraft Marketplace"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "google-app-password"
+description = "Google app password, sixteen letters that are often written in groups of four"
+regex = '''(?i)(?:password|passwd|pwd|smtp)[a-z0-9_"'\]\s]{0,20}(?:=|:|,)[^\n]{0,40}?\b((?:[a-z]{4}[ ]){3}[a-z]{4}|[a-z]{16})\b["']?\s*(?:\)|,|$|#)'''
+secretGroup = 1
+keywords = ["password", "passwd", "pwd", "smtp"]

@@ -2,15 +2,13 @@
 
 The router mounts:
 
-* ``/api/v1/products/``               → public catalog (list / retrieve / trending / search).
+* ``/api/v1/products/``               → public catalog (list / facets / retrieve / trending / compare).
 
 The vendor CRUD router (``vendor_router``) is exposed at the project level
 under ``/api/v1/vendor/products/`` from :mod:`config.urls`, per spec §2.7.
 Keeping it out of this module prevents the vendor prefix from being
 shadowed when the products app is mounted at ``products/``.
 
-Note that ``trending`` and ``search`` are declared explicitly so the
-URL pattern order is deterministic.
 """
 from __future__ import annotations
 

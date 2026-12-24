@@ -1,40 +1,26 @@
-// RecommendationCarousel — Module 7
-// -----------------------------------------------------------------------------
-// Reusable horizontal carousel that lazy-loads when scrolled into the
-// viewport. Used by HomePage (Trending, Recommended For You, Recently
-// Viewed), CategoryPage (Trending in <category>), ProductDetailPage
-// (Similar, Frequently Bought Together), CartPage + OrderConfirmPage
-// (You Might Also Need / Other Customers Also Bought).
+// RecommendationCarousel — a row of products that loads when it scrolls into
+// view and leaves itself out when there are none.
 //
-// Behavior contract (PCCraft_Master_Spec_v4.md §7.4):
-//   - Lazy-load via useIntersectionObserver with 100px root margin.
-//   - Loading state: 6 skeleton cards with same aspect ratio as ProductCard.
-//   - Empty state: hide entire section (including the title).
-//   - Error state: ErrorState with Retry that re-invokes fetchFn.
-//   - Scroll: CSS scroll-snap-x mandatory on the track, start on cards.
-//   - Desktop: ←/→ buttons on edges (hidden when at start/end).
-//   - Mobile: native touch swipe; show scroll-indicator dots.
-//   - `hidden` prop: skip render entirely.
-// -----------------------------------------------------------------------------
-import { useCallback, useEffect, useRef, useState } from 'react';
+// Loads once: give it a `key` where `fetchFn` depends on something that
+// changes, like the product of the page.
+//
+//   title    what the row is, also for screen readers
+//   header   shown in place of the plain title
+//   fetchFn  () => Promise of a list, or of { results: [...] }
+//   inset    false on a page or panel that has its own side margins
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 import Skeleton from '@components/common/Skeleton';
 import ErrorState from '@components/common/ErrorState';
 import ProductCard from '@components/products/ProductCard';
 import { useIntersectionObserver } from '@hooks/useIntersectionObserver';
+import { cn } from '@utils/cn';
 
 const SKELETON_COUNT = 6;
 
-const RecommendationCarousel = ({
-  title,
-  fetchFn,
-  emptyMessage = 'No recommendations available right now.',
-  hidden = false,
-  // The following are forwarded to ProductCard but are optional.
-  onAddToCart,
-  onToggleWishlist,
-}) => {
+const RecommendationCarousel = ({ title, header, fetchFn, inset = true }) => {
+  const headingId = useId();
   // ---- lazy-load trigger ----------------------------------------------------
   const { ref: sentinelRef, isIntersecting } = useIntersectionObserver({
     rootMargin: '100px',
@@ -44,13 +30,11 @@ const RecommendationCarousel = ({
   // ---- state ---------------------------------------------------------------
   const [results, setResults] = useState([]);
   const [status, setStatus] = useState('idle'); // idle | loading | ready | empty | error
-  const [error, setError] = useState(null);
   const [retryIndex, setRetryIndex] = useState(0);
 
   const load = useCallback(async () => {
     if (!fetchFn) return;
     setStatus('loading');
-    setError(null);
     try {
       const data = await fetchFn();
       const list = Array.isArray(data?.results)
@@ -65,8 +49,7 @@ const RecommendationCarousel = ({
         setResults(list);
         setStatus('ready');
       }
-    } catch (err) {
-      setError(err);
+    } catch {
       setStatus('error');
     }
   }, [fetchFn]);
@@ -138,23 +121,22 @@ const RecommendationCarousel = ({
   };
 
   // ---- render --------------------------------------------------------------
-  if (hidden) return null;
   if (status === 'empty') return null;
 
   return (
     <section
       ref={sentinelRef}
-      className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8"
-      aria-labelledby={`rec-${title?.replace(/\s+/g, '-').toLowerCase() || 'carousel'}`}
+      className={cn('mx-auto w-full max-w-7xl py-6', inset && 'px-4 sm:px-6 lg:px-8')}
+      {...(header ? { 'aria-label': title } : { 'aria-labelledby': headingId })}
     >
-      <div className="mb-4 flex items-end justify-between gap-4">
+      {header ?? (
         <h2
-          id={`rec-${title?.replace(/\s+/g, '-').toLowerCase() || 'carousel'}`}
-          className="font-heading text-xl font-bold text-text-primary sm:text-2xl"
+          id={headingId}
+          className="mb-4 font-heading text-xl font-bold text-text-primary sm:text-2xl"
         >
           {title}
         </h2>
-      </div>
+      )}
 
       <div className="relative">
         {/* Loading skeleton */}
@@ -163,7 +145,7 @@ const RecommendationCarousel = ({
             {Array.from({ length: SKELETON_COUNT }).map((_, i) => (
               <div
                 key={i}
-                className="w-56 flex-shrink-0 sm:w-64"
+                className="w-44 flex-shrink-0 sm:w-60"
                 aria-hidden="true"
               >
                 <div className="overflow-hidden rounded-xl border border-border bg-surface">
@@ -182,8 +164,7 @@ const RecommendationCarousel = ({
         {/* Error */}
         {status === 'error' ? (
           <ErrorState
-            title={emptyMessage || 'Could not load recommendations'}
-            description="Check your connection and try again."
+            title="Could not load these products"
             onRetry={handleRetry}
           />
         ) : null}
@@ -199,13 +180,9 @@ const RecommendationCarousel = ({
               {results.map((product) => (
                 <div
                   key={product.id || product.slug}
-                  className="w-56 flex-shrink-0 snap-start sm:w-64"
+                  className="w-44 flex-shrink-0 snap-start sm:w-60"
                 >
-                  <ProductCard
-                    product={product}
-                    onAddToCart={onAddToCart}
-                    onToggleWishlist={onToggleWishlist}
-                  />
+                  <ProductCard product={product} />
                 </div>
               ))}
             </div>

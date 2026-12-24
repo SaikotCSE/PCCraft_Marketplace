@@ -8,7 +8,9 @@ should be safe to import from management commands and Celery workers.
 from datetime import timedelta
 from pathlib import Path
 
+from celery.schedules import crontab
 from decouple import Csv, config
+from django.utils.csp import CSP
 
 # ─────────────────────────────────────────────────────────────────
 # Paths
@@ -24,6 +26,22 @@ SECRET_KEY = config(
 )
 DEBUG = config("DJANGO_DEBUG", default=False, cast=bool)
 ALLOWED_HOSTS = config("DJANGO_ALLOWED_HOSTS", default="localhost,127.0.0.1", cast=Csv())
+# The website has pages under /admin itself. Where both share a host, Django's
+# own admin needs another place.
+DJANGO_ADMIN_PATH = config("DJANGO_ADMIN_PATH", default="admin/")
+
+# What the pages that Django draws itself may load: its admin and the API
+# docs. The website has a policy of its own, see deploy/Caddyfile.
+SECURE_CSP = {
+    "default-src": [CSP.SELF],
+    "img-src": [CSP.SELF, "data:", "https:"],
+    "style-src": [CSP.SELF, CSP.UNSAFE_INLINE],
+    "worker-src": [CSP.SELF, "blob:"],
+    "object-src": [CSP.NONE],
+    "base-uri": [CSP.SELF],
+    "form-action": [CSP.SELF],
+    "frame-ancestors": [CSP.NONE],
+}
 
 # ─────────────────────────────────────────────────────────────────
 # Apps & middleware
@@ -33,6 +51,7 @@ DJANGO_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
+    "django.contrib.sitemaps",
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "django.contrib.postgres",  # full-text search (Postgres-only; safe in dev too)
@@ -45,6 +64,7 @@ THIRD_PARTY_APPS = [
     "corsheaders",
     "django_filters",
     "drf_spectacular",
+    "drf_spectacular_sidecar",
     "storages",
 ]
 
@@ -74,6 +94,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "apps.common.security.SecurityHeadersMiddleware",
 ]
 
@@ -109,6 +130,8 @@ DATABASES = {
         "HOST": config("DB_HOST", default="127.0.0.1"),
         "PORT": config("DB_PORT", default="5432"),
         "CONN_MAX_AGE": 60,
+        # Notice when the database was restarted, instead of failing once.
+        "CONN_HEALTH_CHECKS": True,
         "OPTIONS": {
             "connect_timeout": 5,
         },
@@ -150,8 +173,17 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 
-# When MEDIA_URL is mounted by the dev server we expose files via urls.py.
-STATICFILES_DIRS = [BASE_DIR / "static"]
+# Uploaded media is exposed by the dev server through ``config/urls.py``.
+
+# Identity documents and photos of returns. No web server may serve this
+# folder, see apps/common/storage.py.
+PRIVATE_MEDIA_ROOT = BASE_DIR / "private"
+
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "private": {"BACKEND": "apps.common.storage.PrivateFileStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
 
 # ─────────────────────────────────────────────────────────────────
 # DRF, JWT, OpenAPI
@@ -183,21 +215,24 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.UserRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
-        # 600/hour (~10 req/min) is comfortably above the product detail page's
-        # normal fan-out (product + similar + frequently-bought-together +
-        # trackView + reviews list, ~5 calls per visit) and accounts for the
-        # double-mount effect under React StrictMode in development.
-        # The tighter auth/registration throttles below still gate brute-force
-        # attempts on sensitive endpoints.
-        "anon": "600/hour",
-        "user": "5000/hour",
+        # One page view is about ten requests, and mobile carriers put many
+        # shoppers behind one address. Counted per minute, so whoever does
+        # reach the limit is back within a minute rather than an hour.
+        "anon": "300/min",
+        "user": "600/min",
         # Spec Module 12 overrides: auth endpoints get tighter limits
         # via ``LoginRateThrottle`` and ``RegisterRateThrottle``.
         "login": "30/hour",
         "register": "10/hour",
+        "otp_send": "5/hour",
+        "otp_verify": "10/hour",
+        "password_reset": "5/hour",
     },
+    # Number of trusted reverse proxies in front of the app. With 0 the
+    # ``X-Forwarded-For`` header is ignored, so a client cannot dodge the
+    # throttles by inventing addresses. Set it to 1 behind a single proxy.
+    "NUM_PROXIES": config("NUM_PROXIES", default=0, cast=int),
     "DEFAULT_SCHEMA_CLASS": "apps.common.schema.EnvelopeAutoSchema",
-    "DEFAULT_PARSER_CONTEXT": {"request": None},
     "TEST_REQUEST_DEFAULT_FORMAT": "json",
 }
 
@@ -210,8 +245,10 @@ SIMPLE_JWT = {
     "AUTH_HEADER_TYPES": ("Bearer",),
     "USER_ID_FIELD": "id",
     "USER_ID_CLAIM": "user_id",
-    "TOKEN_OBTAIN_SERIALIZER": "apps.accounts.serializers.LoginSerializer",
 }
+# Browsers keep the refresh token in a cookie, see apps/accounts/session_cookie.py.
+# "None" is only for a site and an API under different domains, over HTTPS.
+REFRESH_COOKIE_SAMESITE = config("REFRESH_COOKIE_SAMESITE", default="Strict")
 
 SPECTACULAR_SETTINGS = {
     "TITLE": "PCCraft Marketplace API",
@@ -224,9 +261,10 @@ SPECTACULAR_SETTINGS = {
     "SERVE_INCLUDE_SCHEMA": False,
     "COMPONENT_SPLIT_REQUEST": True,
     "SCHEMA_PATH_PREFIX": "/api/v1",
-    "SWAGGER_UI_DIST": "CDN",
-    "SWAGGER_UI_FAVICON_HREF": "CDN",
-    "REDOC_DIST": "CDN",
+    # Assets ship with drf-spectacular-sidecar, so the docs work offline.
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
 }
 
 # ─────────────────────────────────────────────────────────────────
@@ -246,13 +284,17 @@ REDIS_URL = config("REDIS_URL", default="redis://127.0.0.1:6379/0")
 
 CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
+# The soft limit has to be the lower one: it raises inside the task so it
+# can clean up before the hard limit kills the worker process.
+CELERY_TASK_SOFT_TIME_LIMIT = 4 * 60
 CELERY_TASK_TIME_LIMIT = 5 * 60
-CELERY_TASK_SOFT_TIME_LIMIT = 60 * 60
+# Run tasks in-process instead of queueing them. Development turns this on
+# so the app works without a Redis server or a Celery worker.
+CELERY_TASK_ALWAYS_EAGER = config("CELERY_TASK_ALWAYS_EAGER", default=False, cast=bool)
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
-CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler" if False else None
 
 # Celery beat schedule -- Module 7 (recommendations).
 CELERY_BEAT_SCHEDULE = {
@@ -269,13 +311,13 @@ CELERY_BEAT_SCHEDULE = {
     },
     "warm-all-personalized": {
         "task": "apps.recommendations.warm_all_personalized",
-        # Nightly 03:00 UTC for the top 100 most recent buyers.
-        "schedule": {"hour": 3, "minute": 0},
+        # Nightly at 03:00 (CELERY_TIMEZONE) for the 100 most recent buyers.
+        "schedule": crontab(hour=3, minute=0),
     },
     "purge-stale-product-views": {
         "task": "apps.recommendations.purge_stale_product_views",
-        # Nightly 04:00 UTC, keep 90 days.
-        "schedule": {"hour": 4, "minute": 0},
+        # Nightly at 04:00 (CELERY_TIMEZONE), keep 90 days.
+        "schedule": crontab(hour=4, minute=0),
     },
     # Phase A of the redesigned order/payment flow -- auto-cancel stale
     # online orders stuck in PENDING_PAYMENT. Runs every minute so the
@@ -285,41 +327,49 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.orders.tasks.auto_cancel_stale_pending_payments",
         "schedule": 60.0,
     },
+    "send-stock-alerts": {
+        "task": "apps.products.tasks.send_stock_alerts",
+        "schedule": 5 * 60,
+    },
 }
 
 # ─────────────────────────────────────────────────────────────────
-# Storage (S3-compatible) -- placeholder, used only in production
+# Cache -- shared by the web processes and the Celery workers
 # ─────────────────────────────────────────────────────────────────
-DEFAULT_FILE_STORAGE = config("DEFAULT_FILE_STORAGE", default="django.core.files.storage.FileSystemStorage")
+# The workers warm the recommendation caches the web processes read, so a
+# per-process cache is not enough. The backend treats an unreachable Redis
+# as a cache miss, which keeps the site up during an outage.
+CACHES = {
+    "default": {
+        "BACKEND": "apps.common.cache.ResilientRedisCache",
+        "LOCATION": config("CACHE_URL", default=REDIS_URL),
+        "KEY_PREFIX": "pccraft",
+        "OPTIONS": {"socket_connect_timeout": 1, "socket_timeout": 2},
+    }
+}
 
 # ─────────────────────────────────────────────────────────────────
 # Email
 # ─────────────────────────────────────────────────────────────────
-# Production default is the real SMTP backend so OTP emails actually
-# leave the box. For pure offline dev (no .env overrides), set
-# EMAIL_BACKEND=django.core.mail.backends.console.EmailBackend in
-# your local .env to print OTPs to the runserver log instead.
+# Credentials come from the environment only -- never put a default here,
+# this file is committed. Development prints mail to the console unless
+# EMAIL_HOST_USER is set (see development.py).
 EMAIL_BACKEND = config(
     "EMAIL_BACKEND",
     default="django.core.mail.backends.smtp.EmailBackend",
 )
-EMAIL_HOST = config("EMAIL_HOST", default="smtp.gmail.com")
+EMAIL_HOST = config("EMAIL_HOST", default="localhost")
 EMAIL_PORT = config("EMAIL_PORT", default=587, cast=int)
-EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="saikot.cse22@gmail.com")
-EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="xweg bljv xdbh tqmf")
-# Port-driven TLS: 465 uses implicit TLS (SMTP_SSL), 587 uses STARTTLS
-# (TLS upgrade after EHLO). Lets us swap Gmail (587) and Resend (465)
-# without touching this file. The localhost guard used to silently
-# disable STARTTLS for any host literally named "localhost" -- which
-# also broke Gmail if EMAIL_HOST was unset. Now STARTTLS is on whenever
-# the backend is SMTP, the host is non-empty, and we're not on 465.
+EMAIL_HOST_USER = config("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = config("EMAIL_HOST_PASSWORD", default="")
+EMAIL_TIMEOUT = 15
+# 465 uses implicit TLS, 587 upgrades with STARTTLS, anything else is plain.
 EMAIL_USE_SSL = EMAIL_PORT == 465
-EMAIL_USE_TLS = (
-    EMAIL_BACKEND.endswith("smtp.EmailBackend")
-    and EMAIL_PORT != 465
-    and bool(EMAIL_HOST)
-)
-DEFAULT_FROM_EMAIL = config("EMAIL_FROM", default="saikot.cse22@gmail.com")
+EMAIL_USE_TLS = EMAIL_PORT == 587
+DEFAULT_FROM_EMAIL = config("EMAIL_FROM", default="PCCraft <no-reply@pccraft.local>")
+
+# Public address of the React app. Used for links inside emails.
+FRONTEND_URL = config("FRONTEND_URL", default="http://localhost:5173").rstrip("/")
 
 # ─────────────────────────────────────────────────────────────────
 # Logging

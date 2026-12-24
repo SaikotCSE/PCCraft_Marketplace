@@ -7,7 +7,8 @@ the backend exposes has a corresponding method here.
 
 | File | Purpose |
 |------|---------|
-| `axiosInstance.js` | Configured axios client with base URL, interceptors, refresh, unwrap |
+| `axiosInstance.js` | Configured axios client: base URL, access token, refresh, error toasts, `mapServerErrorsToForm` |
+| `envelope.js` | `unwrap` and `unwrapPage` for the API's response envelope |
 | `tokenStorage.js` | localStorage wrapper for access/refresh tokens |
 | `authService.js` | Login, register, logout, refresh, password reset |
 | `productService.js` | Product list/detail/trending, product search |
@@ -26,14 +27,19 @@ the backend exposes has a corresponding method here.
 
 ## Conventions
 
-- Every service returns the unwrapped `data` field (or `data.data` when the
-  backend uses the standard envelope). Callers never see axios internals.
+- Services return the envelope's `data`, through `unwrap`. Paginated lists go
+  through `unwrapPage`, which returns `{ results, pagination }`. Callers never
+  see axios internals.
 - Path names mirror the backend URL names exactly (e.g. `/cart/items/`).
 - `params` objects are forwarded as query strings; do not pre-encode.
-- Auth: `axiosInstance` attaches the access token, refreshes on 401, and
-  redirects to `/login` when refresh fails.
-- Errors: rejected promises carry `error.response.data` for the caller to
-  inspect. No service swallows errors silently.
+- Auth: `axiosInstance` attaches the access token and, on a 401, refreshes the
+  session once and repeats the request. It doesn't redirect: when the session
+  is over, `ProtectedRoute` sends the user to the login page.
+- Errors: the client shows a toast with the API's message and sets
+  `error.reported`, so pages must not show a second one (`toastError` checks
+  this). Pass `{ suppressToast: true }` where the page shows the error itself.
+- Forms: `mapServerErrorsToForm(error, setError)` puts the API's messages next
+  to the fields they are about.
 
 ## Usage
 

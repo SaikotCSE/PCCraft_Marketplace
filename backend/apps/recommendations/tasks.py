@@ -5,7 +5,7 @@ Scheduled jobs:
 * ``warm_trending_cache`` -- every 15 min, recomputes the global and
   per-category trending leaderboards.
 * ``warm_co_occurrence_cache`` -- every 30 min, recomputes the
-  co-occurrence feed for every ACTIVE product (capped to last 90 days).
+  co-occurrence feed of the best-selling products.
 * ``warm_all_personalized`` -- nightly at 03:00 UTC, recomputes the
   personalized feed for the top 100 most-recent active buyers.
 * ``purge_stale_product_views`` -- nightly at 04:00 UTC, deletes
@@ -16,7 +16,7 @@ Fire-and-forget jobs:
 * ``log_search_event`` (Module 11) -- one row per search query,
   dispatched from the search endpoint to keep request latency flat.
 
-Wired into ``CELERY_BEAT_SCHEDULE`` by ``apps.recommendations.apps``.
+Scheduled by ``CELERY_BEAT_SCHEDULE`` in ``config/settings/base.py``.
 """
 from __future__ import annotations
 
@@ -24,11 +24,13 @@ import logging
 from datetime import timedelta
 
 from celery import shared_task
+from django.db import OperationalError
 from django.utils import timezone
 
-from apps.products.models import Product, ProductStatus
+from apps.products.models import Product
 from apps.recommendations.cache import invalidate
 from apps.recommendations.models import ProductView
+from apps.recommendations.services import SearchLogService
 from apps.recommendations.strategies import (
     CoOccurrenceStrategy,
     PersonalizedStrategy,
@@ -52,8 +54,8 @@ def warm_trending_cache(limit: int = 24) -> int:
             limit=limit,
         )
         for cat_id in (
-            Product.objects
-            .filter(is_active=True, status=ProductStatus.ACTIVE)
+            Product.objects.public()
+            .order_by()
             .values_list("category_id", flat=True)
             .distinct()
         ):
@@ -73,12 +75,13 @@ def warm_trending_cache(limit: int = 24) -> int:
 # ---------------------------------------------------------------------------
 @shared_task(name="apps.recommendations.warm_co_occurrence_cache")
 def warm_co_occurrence_cache(batch_size: int = 200) -> int:
-    """Recompute co-occurrence feed for every ACTIVE product."""
+    """Recompute the co-occurrence feed of the ``batch_size`` best sellers."""
     try:
+        # Best sellers first: their pages are the ones people open.
         active_ids = list(
-            Product.objects
-            .filter(is_active=True, status=ProductStatus.ACTIVE)
-            .values_list("id", flat=True)
+            Product.objects.public()
+            .order_by("-total_sold", "-created_at")
+            .values_list("id", flat=True)[:batch_size]
         )
         warmed = 0
         for pid in active_ids:
@@ -88,8 +91,6 @@ def warm_co_occurrence_cache(batch_size: int = 200) -> int:
                 limit=10,
             )
             warmed += 1
-            if warmed >= batch_size:
-                break
         return warmed
     except Exception:  # noqa: BLE001
         logger.exception("warm_co_occurrence_cache failed")
@@ -159,30 +160,14 @@ def purge_stale_product_views(retention_days: int = 90) -> int:
 # ---------------------------------------------------------------------------
 # Module 11 -- async search-query logging
 # ---------------------------------------------------------------------------
-@shared_task(name="apps.recommendations.log_search_event", bind=True, max_retries=3, default_retry_delay=10)
-def log_search_event(self, *, query: str, results_count: int, user_id: int | None = None) -> int:
-    """Insert a SearchLog row on behalf of the search endpoint.
-
-    Fire-and-forget: dispatched by ``SearchLogService.record_async`` so
-    the request handler never blocks on a database write. Retries up
-    to three times on transient failures.
-    """
-    from apps.recommendations.models import SearchLog
-    from apps.recommendations.services import SearchLogService
-
-    q = SearchLogService.normalize(query)
-    if len(q) < SearchLogService.MIN_QUERY_LEN:
-        return 0
-    try:
-        SearchLog.objects.create(
-            query=q,
-            user_id=user_id,
-            results_count=int(results_count),
-        )
-        return 1
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("log_search_event failed for q=%r", q)
-        try:
-            raise self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            return 0
+@shared_task(
+    name="apps.recommendations.log_search_event",
+    autoretry_for=(OperationalError,),
+    max_retries=3,
+    default_retry_delay=10,
+)
+def log_search_event(*, query: str, results_count: int, user_id: str | None = None) -> bool:
+    """Insert a SearchLog row on behalf of the search endpoint."""
+    return SearchLogService.record(
+        query=query, results_count=results_count, user_id=user_id,
+    )

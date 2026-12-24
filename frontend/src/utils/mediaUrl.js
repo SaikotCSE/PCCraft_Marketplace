@@ -15,7 +15,7 @@
 //     active the same input is returned unchanged — same-origin is
 //     preferred because it avoids CORS and mixed-content surprises.
 //
-// In production nginx/ingress serve ``/api/*`` and ``/media/*`` on the
+// In production the web server has ``/api/*`` and ``/media/*`` on the
 // same origin as the React app, so a relative URL is already absolute
 // and the helper returns it untouched.
 //

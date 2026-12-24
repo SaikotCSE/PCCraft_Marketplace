@@ -11,41 +11,46 @@
  */
 
 import api from '@services/axiosInstance';
+import { unwrap } from '@services/envelope';
 
-const unwrap = (response) => response.data?.data ?? response.data;
+// These set, use or remove the session cookie. The option matters only when
+// the API has another origin than the site.
+const WITH_COOKIE = { withCredentials: true };
 
 export const authService = {
   // ─── Authentication ──────────────────────────────────────────────
   /**
    * Authenticate against the role-aware login endpoint.
    * @param {{ email: string, password: string, role: 'customer'|'vendor'|'admin' }} payload
-   * @returns {Promise<{access: string, refresh: string, user: object}>}
+   * @returns {Promise<{access: string, user: object}>}
    */
   login(payload) {
-    return api.post('/auth/login/', payload).then(unwrap);
+    // The login page shows the error next to the form.
+    return api
+      .post('/auth/login/', payload, { ...WITH_COOKIE, suppressToast: true })
+      .then(unwrap);
   },
 
   /**
-   * Exchange a refresh token for a new access+refresh pair (rotation on).
-   * @param {string} refreshToken
-   * @returns {Promise<{access: string, refresh: string, user: object}>}
+   * Get a new access token; the session cookie says for whom.
+   * @returns {Promise<{access: string, user: object}>}
    */
-  refreshToken(refreshToken) {
-    return api.post('/auth/token/refresh/', { refresh: refreshToken }).then(unwrap);
+  refreshSession() {
+    return api
+      .post('/auth/token/refresh/', {}, { ...WITH_COOKIE, suppressToast: true })
+      .then(unwrap);
   },
 
   /**
-   * Blacklist the supplied refresh token. Never throws — failures are
-   * logged inside the interceptor so a flaky backend can't keep the user
-   * stuck in a "trying to log out" loop.
-   * @param {string} refreshToken
+   * End the session and remove its cookie. Never throws, so a flaky backend
+   * can't keep the user stuck in a "trying to log out" loop.
    */
-  async logout(refreshToken) {
-    if (!refreshToken) return undefined;
+  async logout() {
     try {
-      return await api.post('/auth/logout/', { refresh: refreshToken }).then(unwrap);
-    } catch (err) {
-      // The 401 interceptor already cleared auth if the token was bad.
+      return await api
+        .post('/auth/logout/', {}, { ...WITH_COOKIE, suppressToast: true })
+        .then(unwrap);
+    } catch {
       // Swallow here so the caller doesn't need a try/catch.
       return undefined;
     }
@@ -115,13 +120,13 @@ export const authService = {
   // ─── Email verification (OTP) ────────────────────────────────────
   /**
    * Submit the 6-digit verification code sent to `email` during signup.
-   * On success returns the same `{access, refresh, user}` envelope as
-   * `login` so the caller can reuse `useAuthStore.setAuth`.
+   * On success this signs in like `login`, so the caller can reuse
+   * `useAuthStore.setAuth`.
    * @param {{ email: string, code: string }} payload
-   * @returns {Promise<{access: string, refresh: string, user: object}>}
+   * @returns {Promise<{access: string, user: object}>}
    */
   verifyOtp(payload) {
-    return api.post('/auth/verify-email/', payload).then(unwrap);
+    return api.post('/auth/verify-email/', payload, WITH_COOKIE).then(unwrap);
   },
 
   /**
@@ -135,14 +140,15 @@ export const authService = {
     return api.post('/auth/resend-otp/', payload).then(unwrap);
   },
 
-  // ─── Password reset (stub endpoints — wired once the backend adds
-  //     dedicated `password_reset_confirm` views). For now we keep the
-  //     same shape so swapping the URLs is a one-line change.
-  // ─────────────────────────────────────────────────────────────────
+  // ─── Password reset ──────────────────────────────────────────────
+  /** Emails a 6-digit code. Answers the same for unknown addresses. */
   requestPasswordReset(email) {
     return api.post('/auth/password/reset/', { email }).then(unwrap);
   },
 
+  /**
+   * @param {{ email: string, code: string, new_password: string, confirm_new_password: string }} payload
+   */
   confirmPasswordReset(payload) {
     return api.post('/auth/password/reset/confirm/', payload).then(unwrap);
   },
@@ -150,12 +156,12 @@ export const authService = {
   // ─── Change password (authenticated) ─────────────────────────────
   /**
    * Change the password of the currently logged-in user.
-   * Requires a valid `Authorization: Bearer <access>` header.
+   * Every session ends, this one included, so the answer carries a new one.
    * @param {{ current_password: string, new_password: string, confirm_new_password: string }} payload
-   * @returns {Promise<{message: string}>}
+   * @returns {Promise<{message: string, access: string}>}
    */
   changePassword(payload) {
-    return api.post('/auth/change-password/', payload).then(unwrap);
+    return api.post('/auth/change-password/', payload, WITH_COOKIE).then(unwrap);
   },
 };
 

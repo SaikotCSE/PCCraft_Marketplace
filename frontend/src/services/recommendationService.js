@@ -6,25 +6,22 @@
 // so the carousel can hydrate straight from `response.data.results`.
 // -----------------------------------------------------------------------------
 import api from '@services/axiosInstance';
+import { unwrap } from '@services/envelope';
 
 // All endpoints are wrapped in the project's `{success, data, meta, error}`
 // envelope (see `apps.common.response.api_response`). The recommendation
 // payload (the `data` object) carries the canonical `{count, source,
 // results}` shape, so we strip one more layer than `axios`'s default.
-const unwrap = (response) => response?.data?.data ?? response?.data ?? null;
 
 export const recommendationService = {
   /**
-   * GET /api/v1/recommendations/trending/?category=<id>&limit=<n>
+   * GET /api/v1/recommendations/trending/?category=<slug>&limit=<n>
    * Public. Returns the global (or category-scoped) trending feed.
    */
-  getTrending: ({ category_id: categoryId, limit = 10 } = {}) =>
+  getTrending: ({ category, limit = 10 } = {}) =>
     api
       .get('/recommendations/trending/', {
-        params: {
-          ...(categoryId ? { category: categoryId } : {}),
-          limit,
-        },
+        params: { category, limit },
       })
       .then(unwrap),
 

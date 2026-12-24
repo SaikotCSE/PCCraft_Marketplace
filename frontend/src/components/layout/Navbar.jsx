@@ -32,9 +32,9 @@ import {
   Undo2,
   Star,
   X,
-  Command,
+  Bookmark,
   Cpu,
-  Flame,
+  ChevronDown,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
@@ -61,8 +61,8 @@ const IS_MAC =
 // route — Categories already links to the products list inside its
 // mega-menu, so a separate top-level Products link would be redundant.
 const navItems = [
-  { to: null, label: 'Categories', mega: 'categories' },
-  { to: null, label: 'Brands', mega: 'brands' },
+  { to: paths.categories(), label: 'Categories', mega: 'categories' },
+  { to: paths.brands(), label: 'Brands', mega: 'brands' },
   { to: paths.pcBuilder(), label: 'PC Builder' },
 ];
 
@@ -112,12 +112,14 @@ const Navbar = () => {
     return () => document.removeEventListener('mousedown', onDocClick);
   }, [accountMenuOpen]);
 
-  // ⌘K / Ctrl+K focuses the search bar.
+  // ⌘K / Ctrl+K goes to the search field, which small screens hide.
   useEffect(() => {
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        document.getElementById('navbar-search-input')?.focus();
+        const field = document.getElementById('site-search');
+        if (field?.offsetParent) field.select();
+        else setMobileSearchOpen(true);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -140,18 +142,25 @@ const Navbar = () => {
   };
 
   const roleBadge = ROLE_BADGE[role];
+  // Vendors and admins can't shop; visitors keep a cart until they sign in.
+  const canShop = !isAuthenticated || role === 'customer';
+  const mobileItems = [
+    { to: paths.products(), label: 'All products' },
+    ...navItems,
+    ...(isAuthenticated ? [] : [{ to: paths.register(), label: 'Sign up' }]),
+  ];
 
   return (
     <header
       className={cn(
-        'sticky top-0 z-40 text-text-inverse shadow-sm',
+        'sticky top-0 z-40 text-text-inverse shadow-sm print:hidden',
         'bg-gradient-to-br from-primary-900 via-primary-800 to-primary-700',
         // Subtle accent halo on the bottom edge — keeps the chrome
         // on-brand without screaming.
         'ring-1 ring-inset ring-accent-500/20'
       )}
     >
-      <div className="mx-auto flex h-20 max-w-7xl items-center gap-3 px-4 sm:px-6 lg:gap-4 lg:px-8">
+      <div className="mx-auto flex h-20 max-w-7xl items-center gap-1.5 px-4 sm:gap-3 sm:px-6 lg:gap-4 lg:px-8">
         <button
           type="button"
           className="rounded-md p-2 text-text-inverse/80 hover:bg-primary-700/60 hover:text-text-inverse md:hidden"
@@ -166,7 +175,7 @@ const Navbar = () => {
           to={paths.home()}
           className="group flex items-center gap-2.5 font-heading text-xl font-bold tracking-tight text-text-inverse"
         >
-          <span className="relative grid h-9 w-9 place-items-center rounded-lg bg-gradient-to-br from-accent-500 to-accent-700 text-primary-900 shadow-md shadow-accent-500/30 transition group-hover:shadow-lg group-hover:shadow-accent-500/40">
+          <span className="relative grid h-9 w-9 place-items-center rounded-lg bg-gradient-to-br from-accent-500 to-accent-700 text-white shadow-md shadow-accent-500/30 transition group-hover:shadow-lg group-hover:shadow-accent-500/40">
             <Cpu className="h-4 w-4" />
             <span
               aria-hidden="true"
@@ -178,7 +187,7 @@ const Navbar = () => {
           </span>
         </Link>
 
-        <nav className="hidden flex-1 items-center justify-center gap-1 md:flex">
+        <nav aria-label="Main" className="hidden flex-1 items-center justify-center gap-1 md:flex">
           {navItems.map((item) => {
             if (item.mega) {
               const isOpen = openMega === item.mega;
@@ -203,9 +212,10 @@ const Navbar = () => {
                     )}
                   >
                     {item.label}
-                    <Flame
+                    <ChevronDown
+                      aria-hidden="true"
                       className={cn(
-                        'h-3.5 w-3.5 transition',
+                        'h-4 w-4 transition',
                         isOpen ? 'rotate-180 text-accent-300' : 'text-text-inverse/60'
                       )}
                     />
@@ -244,14 +254,13 @@ const Navbar = () => {
             so it never overlaps the form. */}
         <div className="ml-auto hidden w-80 items-center gap-2 lg:flex xl:w-[26rem]">
           <div className="flex-1">
-            <SearchBar initialQuery={activeQuery} />
+            <SearchBar inputId="site-search" initialQuery={activeQuery} />
           </div>
           <kbd
             aria-hidden="true"
             className="hidden select-none items-center gap-0.5 rounded border border-accent-500/30 bg-primary-900/50 px-1.5 py-1 text-[10px] font-semibold text-text-inverse/70 xl:inline-flex"
           >
-            <Command className="h-3 w-3" />
-            {IS_MAC ? 'K' : 'K'}
+            {IS_MAC ? '⌘ K' : 'Ctrl K'}
           </kbd>
         </div>
 
@@ -270,19 +279,18 @@ const Navbar = () => {
             )}
           </button>
 
-          {isAuthenticated && (
+          {canShop && (
             <Link
               to={paths.wishlist()}
               className="relative rounded-md p-2 text-text-inverse/80 transition hover:bg-primary-700/60 hover:text-text-inverse"
-              aria-label="Wishlist"
+              aria-label={wishlistCount > 0 ? `Wishlist, ${wishlistCount} saved` : 'Wishlist'}
             >
               <Heart className="h-5 w-5" />
               {wishlistCount > 0 && (
                 <span
                   className={cn(
-                    'absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold text-primary-900',
-                    'bg-accent-500 shadow shadow-accent-500/40',
-                    wishlistCount > 0 && 'animate-pulse'
+                    'absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold text-white',
+                    'bg-accent-500 shadow shadow-accent-500/40'
                   )}
                 >
                   {wishlistCount}
@@ -291,25 +299,26 @@ const Navbar = () => {
             </Link>
           )}
 
-          <button
-            type="button"
-            onClick={toggleCartDrawer}
-            className="relative rounded-md p-2 text-text-inverse/80 transition hover:bg-primary-700/60 hover:text-text-inverse"
-            aria-label="Open cart"
-          >
-            <ShoppingCart className="h-5 w-5" />
-            {cartCount > 0 && (
-              <span
-                className={cn(
-                  'absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold text-primary-900',
-                  'bg-accent-500 shadow shadow-accent-500/40',
-                  cartCount > 0 && 'animate-pulse'
-                )}
-              >
-                {cartCount}
-              </span>
-            )}
-          </button>
+          {canShop && (
+            <button
+              type="button"
+              onClick={toggleCartDrawer}
+              className="relative rounded-md p-2 text-text-inverse/80 transition hover:bg-primary-700/60 hover:text-text-inverse"
+              aria-label={cartCount > 0 ? `Open cart, ${cartCount} inside` : 'Open cart'}
+            >
+              <ShoppingCart className="h-5 w-5" />
+              {cartCount > 0 && (
+                <span
+                  className={cn(
+                    'absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold text-white',
+                    'bg-accent-500 shadow shadow-accent-500/40'
+                  )}
+                >
+                  {cartCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {isAuthenticated ? (
             <div className="relative" ref={accountRef}>
@@ -320,7 +329,7 @@ const Navbar = () => {
                 aria-expanded={accountMenuOpen}
                 className="flex items-center gap-2 rounded-md bg-primary-700/70 px-2 py-1.5 text-sm font-medium text-text-inverse transition hover:bg-primary-700"
               >
-                <span className="relative grid h-7 w-7 place-items-center rounded-full bg-gradient-to-br from-accent-500 to-accent-700 text-xs font-bold text-primary-900">
+                <span className="relative grid h-7 w-7 place-items-center rounded-full bg-gradient-to-br from-accent-500 to-accent-700 text-xs font-bold text-white">
                   {(user?.full_name?.[0] || user?.username?.[0] || 'U').toUpperCase()}
                   {roleBadge && (
                     <span
@@ -351,15 +360,17 @@ const Navbar = () => {
                       {user?.email}
                     </p>
                   </div>
+                  {role !== 'vendor' && (
+                    <Link
+                      to={paths.profile()}
+                      className="flex items-center gap-2 px-4 py-2 text-sm transition hover:bg-surface-100"
+                      onClick={() => setAccountMenuOpen(false)}
+                    >
+                      <User className="h-4 w-4" /> Profile
+                    </Link>
+                  )}
                   {role === 'customer' && (
                     <>
-                      <Link
-                        to={paths.profile()}
-                        className="flex items-center gap-2 px-4 py-2 text-sm transition hover:bg-surface-100"
-                        onClick={() => setAccountMenuOpen(false)}
-                      >
-                        <User className="h-4 w-4" /> Profile
-                      </Link>
                       <Link
                         to={paths.orders()}
                         className="flex items-center gap-2 px-4 py-2 text-sm transition hover:bg-surface-100"
@@ -405,10 +416,17 @@ const Navbar = () => {
                       </Link>
                     </>
                   )}
+                  <Link
+                    to={paths.myBuilds()}
+                    className="flex items-center gap-2 px-4 py-2 text-sm transition hover:bg-surface-100"
+                    onClick={() => setAccountMenuOpen(false)}
+                  >
+                    <Bookmark className="h-4 w-4" /> My builds
+                  </Link>
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="flex w-full items-center gap-2 border-t border-surface-200 px-4 py-2 text-left text-sm text-danger transition hover:bg-danger/5"
+                    className="flex w-full items-center gap-2 border-t border-surface-200 px-4 py-2 text-left text-sm text-danger-700 transition hover:bg-danger/5"
                   >
                     <LogOut className="h-4 w-4" /> Logout
                   </button>
@@ -419,13 +437,13 @@ const Navbar = () => {
             <div className="flex items-center gap-2">
               <Link
                 to={paths.login()}
-                className="hidden rounded-md px-3 py-2 text-sm font-medium text-text-inverse/80 transition hover:text-text-inverse sm:block"
+                className="whitespace-nowrap rounded-md px-2 py-2 text-sm font-medium text-text-inverse/80 transition hover:text-text-inverse sm:px-3"
               >
                 Login
               </Link>
               <Link
                 to={paths.register()}
-                className="rounded-md bg-accent-500 px-3 py-2 text-sm font-semibold text-primary-900 shadow-sm shadow-accent-500/30 transition hover:bg-accent-400 hover:shadow-md hover:shadow-accent-500/40"
+                className="hidden whitespace-nowrap rounded-md bg-accent-500 px-3 py-2 text-sm font-semibold text-white shadow-sm shadow-accent-500/30 transition hover:bg-accent-600 hover:shadow-md hover:shadow-accent-500/40 sm:block"
               >
                 Sign up
               </Link>
@@ -442,19 +460,19 @@ const Navbar = () => {
         <div className="border-t border-accent-500/10 bg-primary-900/40 px-4 py-3 lg:hidden">
           <SearchBar
             initialQuery={activeQuery}
-            onSubmit={() => setMobileSearchOpen(false)}
+            onDone={() => setMobileSearchOpen(false)}
             autoFocus
           />
         </div>
       )}
 
       {isMobileNavOpen && (
-        <nav className="border-t border-accent-500/10 bg-primary-900/60 md:hidden">
+        <nav aria-label="Main" className="border-t border-accent-500/10 bg-primary-900/60 md:hidden">
           <div className="space-y-1 px-4 py-3">
-            {navItems.map((item) => (
+            {mobileItems.map((item) => (
               <NavLink
                 key={item.label}
-                to={item.to ?? paths.products()}
+                to={item.to}
                 className={({ isActive }) =>
                   cn(
                     'block rounded-md px-3 py-2 text-sm font-medium transition',

@@ -35,6 +35,7 @@ const ProductDetailPage = lazy(() => import('@pages/ProductDetails/ProductDetail
 const CategoriesPage = lazy(() => import('@pages/Categories/CategoriesPage'));
 const BrandsPage = lazy(() => import('@pages/Categories/BrandsPage'));
 const SearchPage = lazy(() => import('@pages/Search/SearchResultsPage'));
+const ComparePage = lazy(() => import('@pages/Compare/ComparePage'));
 const PCBuilderPage = lazy(() => import('@pages/PCBuilder/PCBuilderPage'));
 const MyBuildsPage = lazy(() => import('@pages/MyBuilds/MyBuildsPage'));
 const SharedBuildPage = lazy(() => import('@pages/SharedBuild/SharedBuildPage'));
@@ -44,6 +45,7 @@ const WishlistPage = lazy(() => import('@pages/Wishlist/WishlistPage'));
 const CheckoutPage = lazy(() => import('@pages/Checkout/CheckoutPage'));
 const OrdersPage = lazy(() => import('@pages/Orders/OrdersPage'));
 const OrderDetailPage = lazy(() => import('@pages/Orders/OrderDetailPage'));
+const InvoicePage = lazy(() => import('@pages/Orders/InvoicePage'));
 const ReturnsPage = lazy(() => import('@pages/Orders/ReturnsPage'));
 const ReturnStatusPage = lazy(() => import('@pages/Orders/ReturnStatusPage'));
 const ProfilePage = lazy(() => import('@pages/Profile/ProfilePage'));
@@ -69,6 +71,10 @@ const AdminBrandsListPage = lazy(() => import('@pages/Admin/AdminBrandsListPage'
 const AdminBrandFormPage = lazy(() => import('@pages/Admin/AdminBrandFormPage'));
 const AdminCategoriesListPage = lazy(() => import('@pages/Admin/AdminCategoriesListPage'));
 const AdminCategoryFormPage = lazy(() => import('@pages/Admin/AdminCategoryFormPage'));
+
+const TermsPage = lazy(() => import('@pages/Info/TermsPage'));
+const PrivacyPage = lazy(() => import('@pages/Info/PrivacyPage'));
+const HelpPage = lazy(() => import('@pages/Info/HelpPage'));
 
 const NotFoundPage = lazy(() => import('@pages/NotFound/NotFoundPage'));
 
@@ -97,7 +103,6 @@ export const router = createBrowserRouter([
       { path: ROUTE_PATHS.REGISTER_CUSTOMER, element: withSuspense(CustomerRegisterPage) },
       { path: ROUTE_PATHS.REGISTER_VENDOR, element: withSuspense(VendorRegisterPage) },
       { path: ROUTE_PATHS.FORGOT_PASSWORD, element: withSuspense(ForgotPasswordPage) },
-      { path: ROUTE_PATHS.VENDOR_PENDING, element: withSuspense(VendorPendingPage) },
       { path: ROUTE_PATHS.RESET_PASSWORD, element: withSuspense(ResetPasswordPage) },
 
       { path: ROUTE_PATHS.PRODUCTS, element: withSuspense(ShopPage) },
@@ -105,47 +110,69 @@ export const router = createBrowserRouter([
       { path: ROUTE_PATHS.CATEGORIES, element: withSuspense(CategoriesPage) },
       { path: ROUTE_PATHS.BRANDS, element: withSuspense(BrandsPage) },
       { path: ROUTE_PATHS.SEARCH, element: withSuspense(SearchPage) },
+      { path: ROUTE_PATHS.COMPARE, element: withSuspense(ComparePage) },
       { path: ROUTE_PATHS.PC_BUILDER, element: withSuspense(PCBuilderPage) },
       { path: ROUTE_PATHS.SHARED_BUILD, element: withSuspense(SharedBuildPage) },
 
       { path: ROUTE_PATHS.CART, element: withSuspense(CartPage) },
       { path: ROUTE_PATHS.WISHLIST, element: withSuspense(WishlistPage) },
 
-      // ----- authenticated customer -----
+      { path: ROUTE_PATHS.VENDOR_PUBLIC, element: withSuspense(VendorPublicPage) },
+      { path: ROUTE_PATHS.TERMS, element: withSuspense(TermsPage) },
+      { path: ROUTE_PATHS.PRIVACY, element: withSuspense(PrivacyPage) },
+      { path: ROUTE_PATHS.HELP, element: withSuspense(HelpPage) },
+
+      // ----- any account -----
       {
-        element: <ProtectedRoute roles={['customer', 'admin']} />,
+        element: <ProtectedRoute />,
+        children: [{ path: ROUTE_PATHS.MY_BUILDS, element: withSuspense(MyBuildsPage) }],
+      },
+
+      // ----- customer -----
+      {
+        element: <ProtectedRoute roles={['customer']} />,
         children: [
           { path: ROUTE_PATHS.CHECKOUT, element: withSuspense(CheckoutPage) },
           { path: ROUTE_PATHS.ORDERS, element: withSuspense(OrdersPage) },
           { path: ROUTE_PATHS.ORDER_DETAIL, element: withSuspense(OrderDetailPage) },
+          { path: ROUTE_PATHS.ORDER_INVOICE, element: withSuspense(InvoicePage) },
           { path: ROUTE_PATHS.RETURNS, element: withSuspense(ReturnsPage) },
           { path: ROUTE_PATHS.RETURN_DETAIL, element: withSuspense(ReturnStatusPage) },
-          { path: ROUTE_PATHS.PROFILE, element: withSuspense(ProfilePage) },
-          { path: ROUTE_PATHS.MY_BUILDS, element: withSuspense(MyBuildsPage) },
         ],
       },
 
-      // ----- vendor (also requires verified vendor status) -----
-      // Wrap in <VendorShell /> so every vendor page shares the sidebar
-      // and header chrome. Reviews and Store entries are wired here.
+      // Vendors have their own, below.
       {
-        element: <ProtectedRoute roles={['vendor', 'admin']} requireVerified />,
+        element: <ProtectedRoute roles={['customer', 'admin']} />,
+        children: [{ path: ROUTE_PATHS.PROFILE, element: withSuspense(ProfilePage) }],
+      },
+
+      // ----- vendor -----
+      // <VendorShell /> gives every vendor page its sidebar and header. The
+      // profile is open before approval: that is where documents are sent.
+      {
+        element: <ProtectedRoute roles={['vendor']} />,
         children: [
+          { path: ROUTE_PATHS.VENDOR_PENDING, element: withSuspense(VendorPendingPage) },
           {
             element: <VendorShell />,
             children: [
-              { path: ROUTE_PATHS.VENDOR_DASHBOARD, element: withSuspense(VendorDashboardPage) },
-              { path: ROUTE_PATHS.VENDOR_STORE, element: withSuspense(VendorStorePage) },
-              { path: ROUTE_PATHS.VENDOR_PRODUCTS, element: withSuspense(VendorProductsPage) },
-              { path: ROUTE_PATHS.VENDOR_PRODUCT_NEW, element: withSuspense(VendorProductFormPage) },
-              { path: ROUTE_PATHS.VENDOR_PRODUCT_EDIT, element: withSuspense(VendorProductFormPage) },
-              { path: ROUTE_PATHS.VENDOR_ORDERS, element: withSuspense(VendorOrdersPage) },
-              { path: ROUTE_PATHS.VENDOR_RETURNS, element: withSuspense(VendorReturnsPage) },
-              { path: ROUTE_PATHS.VENDOR_REVIEWS, element: withSuspense(VendorReviewsPage) },
               { path: ROUTE_PATHS.VENDOR_PROFILE, element: withSuspense(VendorProfilePage) },
+              {
+                element: <ProtectedRoute approvedVendor />,
+                children: [
+                  { path: ROUTE_PATHS.VENDOR_DASHBOARD, element: withSuspense(VendorDashboardPage) },
+                  { path: ROUTE_PATHS.VENDOR_STORE, element: withSuspense(VendorStorePage) },
+                  { path: ROUTE_PATHS.VENDOR_PRODUCTS, element: withSuspense(VendorProductsPage) },
+                  { path: ROUTE_PATHS.VENDOR_PRODUCT_NEW, element: withSuspense(VendorProductFormPage) },
+                  { path: ROUTE_PATHS.VENDOR_PRODUCT_EDIT, element: withSuspense(VendorProductFormPage) },
+                  { path: ROUTE_PATHS.VENDOR_ORDERS, element: withSuspense(VendorOrdersPage) },
+                  { path: ROUTE_PATHS.VENDOR_RETURNS, element: withSuspense(VendorReturnsPage) },
+                  { path: ROUTE_PATHS.VENDOR_REVIEWS, element: withSuspense(VendorReviewsPage) },
+                ],
+              },
             ],
           },
-          { path: ROUTE_PATHS.VENDOR_PUBLIC, element: withSuspense(VendorPublicPage) },
         ],
       },
 

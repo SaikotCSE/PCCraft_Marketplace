@@ -1,300 +1,238 @@
-// AdminCategoryFormPage — Module 9 admin create/edit form for Category.
-//
-// Mounted at /admin/categories/new (create) and /admin/categories/:slug/edit.
-// Backend `parent` field accepts the Category PK (UUID); the dropdown
-// shows name + slug and submits the selected UUID.
-import { useEffect, useMemo, useState } from 'react';
+// AdminCategoryFormPage — create a category (/admin/categories/new) or edit one
+// (/admin/categories/:slug/edit).
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Save } from 'lucide-react';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { ArrowDown, ArrowLeft, ArrowUp, Plus, Save, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 
-import { usePageTitle } from '@/hooks/usePageTitle';
+import {
+  appendImage,
+  Field,
+  ImagePicker,
+  imageValue,
+  INPUT,
+  Toggle,
+} from '@components/common/FormControls';
 import ErrorState from '@components/common/ErrorState';
-import FileUpload from '@components/common/FileUpload';
+import Skeleton from '@components/common/Skeleton';
+import { useArchiveActions } from '@hooks/useArchiveActions';
+import { usePageTitle } from '@hooks/usePageTitle';
+import { paths } from '@routes/routePaths';
 import { adminService } from '@services/adminService';
-import { paths } from '@/routes/routePaths';
+import { cn } from '@utils/cn';
 
 const EMPTY = {
   name: '',
   slug: '',
   parent: '',
   description: '',
-  icon: null,
-  image: null,
   display_order: 0,
   is_active: true,
-  spec_template: {},
+  icon: imageValue(null),
+  image: imageValue(null),
+  spec_template: [],
+};
+const SPEC_TYPES = [
+  { value: 'str', label: 'Text' },
+  { value: 'int', label: 'Whole number' },
+  { value: 'float', label: 'Decimal number' },
+  { value: 'bool', label: 'Yes / no' },
+  { value: 'list[str]', label: 'List' },
+  { value: 'dict', label: 'Named values' },
+];
+
+const toBody = ({ icon, image, spec_template: specs, ...fields }) => {
+  const body = new FormData(); // the images need a multipart request
+  Object.entries(fields).forEach(([key, value]) => body.append(key, String(value)));
+  body.append('spec_template', JSON.stringify(specs));
+  appendImage(body, 'icon', icon);
+  appendImage(body, 'image', image);
+  return body;
 };
 
 const AdminCategoryFormPage = () => {
-  usePageTitle('Category · Admin · PCCraft');
-  const navigate = useNavigate();
   const { slug } = useParams();
-  const isEdit = Boolean(slug);
-  const queryClient = useQueryClient();
-
+  usePageTitle(`${slug ? 'Edit' : 'New'} category · Admin · PCCraft`);
+  const navigate = useNavigate();
+  const { refresh } = useArchiveActions('category');
   const [form, setForm] = useState(EMPTY);
-  const [specJson, setSpecJson] = useState('{}');
+  const set = (patch) => setForm((current) => ({ ...current, ...patch }));
 
   const detail = useQuery({
     queryKey: ['admin', 'category', slug],
     queryFn: () => adminService.getCategory(slug),
-    enabled: isEdit,
+    enabled: Boolean(slug),
   });
-
   const tree = useQuery({
     queryKey: ['admin', 'categories', 'tree'],
-    queryFn: () => adminService.categoryTree(),
+    queryFn: adminService.categoryTree,
   });
-
-  const parentOptions = useMemo(() => {
-    const roots = Array.isArray(tree.data) ? tree.data : [];
-    const out = [];
-    const visit = (node, depth) => {
-      if (isEdit && node.slug === slug) return; // can't parent to self
-      out.push({ id: node.id, label: `${'— '.repeat(depth)}${node.name} (${node.slug})` });
-      (node.children || []).forEach((c) => visit(c, depth + 1));
-    };
-    roots.forEach((r) => visit(r, 0));
-    return out;
-  }, [tree.data, isEdit, slug]);
 
   useEffect(() => {
-    if (detail.data && isEdit) {
-      const d = detail.data;
-      setForm({
-        name: d.name || '',
-        slug: d.slug || '',
-        parent: d.parent?.id || '',
-        description: d.description || '',
-        icon: d.icon || null,
-        image: d.image || null,
-        display_order: d.display_order ?? 0,
-        is_active: d.is_active !== false,
-        spec_template: d.spec_template || {},
-      });
-      setSpecJson(JSON.stringify(d.spec_template || {}, null, 2));
-    }
-  }, [detail.data, isEdit]);
+    const category = detail.data;
+    if (!category) return;
+    setForm({
+      name: category.name,
+      slug: category.slug,
+      parent: category.parent?.id ?? '',
+      description: category.description,
+      display_order: category.display_order,
+      is_active: category.is_active,
+      icon: imageValue(category.icon),
+      image: imageValue(category.image),
+      spec_template: category.spec_template ?? [],
+    });
+  }, [detail.data]);
 
-  const saveMutation = useMutation({
-    mutationFn: (payload) =>
-      isEdit
-        ? adminService.updateCategory(slug, payload)
-        : adminService.createCategory(payload),
+  const save = useMutation({
+    mutationFn: () =>
+      slug
+        ? adminService.updateCategory(slug, toBody(form))
+        : adminService.createCategory(toBody(form)),
     onSuccess: () => {
-      toast.success(isEdit ? 'Category updated' : 'Category created');
-      queryClient.invalidateQueries({ queryKey: ['admin', 'categories'] });
+      toast.success(slug ? 'Category updated' : 'Category created');
+      refresh();
       navigate(paths.adminCategories());
-    },
-    onError: (err) => {
-      const message =
-        err?.response?.data?.error?.message ||
-        Object.values(err?.response?.data?.error?.details || {})?.[0]?.[0] ||
-        'Save failed';
-      toast.error(message);
     },
   });
 
-  const set = (key) => (e) => {
-    const v = e?.target?.type === 'checkbox' ? e.target.checked : e?.target?.value ?? e;
-    setForm((p) => ({ ...p, [key]: v }));
-  };
-
-  const onSubmit = (e) => {
-    e.preventDefault();
-    let parsedSpec = {};
-    try {
-      parsedSpec = JSON.parse(specJson || '{}');
-    } catch {
-      toast.error('Spec template must be valid JSON');
-      return;
-    }
-    const payload = {
-      ...form,
-      parent: form.parent || null,
-      spec_template: parsedSpec,
-    };
-    saveMutation.mutate(payload);
-  };
-
-  if (isEdit && detail.isLoading) {
-    return <div className="p-8 text-text-secondary">Loading category…</div>;
-  }
-
-  if (isEdit && detail.isError) {
+  if (slug && detail.isPending) return <Skeleton className="h-96 w-full" rounded="rounded-2xl" />;
+  if (detail.isError) {
     return (
-      <div className="mx-auto max-w-3xl p-8">
-        <ErrorState
-          title="Could not load category"
-          description="We couldn't fetch this category. It may have been removed."
-          onRetry={() => detail.refetch()}
-        >
-          <Link
-            to={paths.adminCategories()}
-            className="mt-3 inline-block text-sm font-medium text-accent-500 hover:text-accent-600"
-          >
-            ← Back to categories
-          </Link>
-        </ErrorState>
-      </div>
+      <ErrorState
+        title="Could not load the category"
+        description="It may have been deleted."
+        onRetry={detail.refetch}
+      >
+        <Link to={paths.adminCategories()} className="mt-3 text-sm font-medium text-accent-600">
+          Back to categories
+        </Link>
+      </ErrorState>
     );
   }
 
+  // Categories nest one level deep: only a top-level one can be a parent, and
+  // one that has children has to stay at the top itself.
+  const roots = tree.data ?? [];
+  const hasChildren = roots.some((root) => root.slug === slug && root.children?.length > 0);
+
   return (
     <div className="mx-auto max-w-3xl space-y-5">
-      <header className="flex items-center justify-between gap-3">
-        <div>
-          <Link
-            to={paths.adminCategories()}
-            className="inline-flex items-center gap-1 text-xs font-medium text-text-secondary hover:text-text-primary"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" /> Back to categories
-          </Link>
-          <h1 className="mt-1 font-heading text-2xl font-bold text-text-primary">
-            {isEdit ? `Edit category · ${slug}` : 'New category'}
-          </h1>
-        </div>
+      <header>
+        <Link
+          to={paths.adminCategories()}
+          className="inline-flex items-center gap-1 text-xs font-medium text-text-secondary hover:text-text-primary"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" /> Back to categories
+        </Link>
+        <h1 className="mt-1 font-heading text-2xl font-bold text-text-primary">
+          {detail.data ? `Edit ${detail.data.name}` : 'New category'}
+        </h1>
       </header>
 
       <form
-        onSubmit={onSubmit}
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate();
+        }}
         className="space-y-5 rounded-xl border border-surface-200 bg-surface p-5 shadow-sm"
       >
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Name" required>
             <input
               required
-              type="text"
               value={form.name}
-              onChange={set('name')}
-              className="input"
+              onChange={(e) => set({ name: e.target.value })}
               maxLength={120}
+              className={INPUT}
             />
           </Field>
-          <Field label="Slug" hint="Leave blank to auto-generate from name.">
+          <Field
+            label="Slug"
+            hint={
+              slug
+                ? 'The PC builder finds its parts by slug, so take care when you change it.'
+                : 'Leave blank to make it from the name.'
+            }
+          >
             <input
-              type="text"
               value={form.slug}
-              onChange={set('slug')}
-              className="input"
+              onChange={(e) => set({ slug: e.target.value })}
               maxLength={140}
+              pattern="[a-zA-Z0-9_\-]*"
+              title="Letters, numbers, hyphens and underscores"
               placeholder="auto"
+              className={INPUT}
             />
           </Field>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Parent category" hint="Leave blank for a top-level node.">
+          <Field
+            label="Parent category"
+            hint={hasChildren ? 'It has subcategories, so it stays at the top level.' : undefined}
+          >
             <select
               value={form.parent}
-              onChange={set('parent')}
-              className="input"
+              onChange={(e) => set({ parent: e.target.value })}
+              disabled={hasChildren}
+              className={INPUT}
             >
-              <option value="">— (top level)</option>
-              {parentOptions.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
+              <option value="">None (top level)</option>
+              {roots
+                .filter((root) => root.slug !== slug && (root.is_active || root.id === form.parent))
+                .map((root) => (
+                  <option key={root.id} value={root.id}>
+                    {root.name}
+                  </option>
+                ))}
             </select>
           </Field>
-          <Field label="Display order">
+          <Field label="Display order" hint="Lower comes first.">
             <input
               type="number"
               min="0"
               value={form.display_order}
-              onChange={(e) =>
-                setForm((p) => ({ ...p, display_order: Number(e.target.value) || 0 }))
-              }
-              className="input"
+              onChange={(e) => set({ display_order: Number(e.target.value) || 0 })}
+              className={INPUT}
             />
           </Field>
         </div>
-
         <Field label="Description">
           <textarea
-            rows={4}
+            rows={3}
             value={form.description}
-            onChange={set('description')}
-            className="input"
+            onChange={(e) => set({ description: e.target.value })}
             placeholder="What products belong in this category?"
+            className={INPUT}
           />
         </Field>
-
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Icon" hint="Square icon, optional.">
-            <FileUpload
-              value={form.icon}
-              onChange={(file) =>
-                setForm((p) => ({ ...p, icon: typeof file === 'string' ? file : null }))
-              }
-              accept="image/*"
-            />
-            {form.icon && typeof form.icon === 'string' && (
-              <img
-                src={form.icon}
-                alt="Icon preview"
-                className="mt-2 h-16 w-16 rounded border border-surface-200 object-contain bg-surface-50"
-              />
-            )}
-          </Field>
-          <Field label="Banner image" hint="Wide hero, optional.">
-            <FileUpload
-              value={form.image}
-              onChange={(file) =>
-                setForm((p) => ({ ...p, image: typeof file === 'string' ? file : null }))
-              }
-              accept="image/*"
-            />
-            {form.image && typeof form.image === 'string' && (
-              <img
-                src={form.image}
-                alt="Banner preview"
-                className="mt-2 h-16 w-full rounded border border-surface-200 object-cover"
-              />
-            )}
-          </Field>
-        </div>
-
-        <Field label="Active">
-          <button
-            type="button"
-            role="switch"
-            aria-checked={form.is_active}
-            onClick={() =>
-              setForm((p) => ({ ...p, is_active: !p.is_active }))
-            }
-            className={
-              'inline-flex h-7 w-12 items-center rounded-full transition-colors ' +
-              (form.is_active ? 'bg-accent-500' : 'bg-surface-300')
-            }
-          >
-            <span
-              className={
-                'inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ' +
-                (form.is_active ? 'translate-x-6' : 'translate-x-1')
-              }
-            />
-          </button>
-          <span className="ml-2 text-xs text-text-secondary">
-            {form.is_active ? 'Visible in the catalog' : 'Hidden from the catalog'}
-          </span>
-        </Field>
-
-        <Field
-          label="Spec template (JSON)"
-          hint="Defines the per-product spec fields rendered in the vendor form. E.g. { 'cores': { 'type': 'integer' }, 'tdp_w': { 'type': 'number' } }"
-        >
-          <textarea
-            rows={8}
-            value={specJson}
-            onChange={(e) => setSpecJson(e.target.value)}
-            className="input font-mono text-xs"
-            spellCheck={false}
+          <ImagePicker
+            label="Icon"
+            hint="Optional, square."
+            maxMb={2}
+            value={form.icon}
+            onChange={(icon) => set({ icon })}
           />
-        </Field>
+          <ImagePicker
+            label="Banner image"
+            hint="Optional, wide."
+            maxMb={8}
+            wide
+            value={form.image}
+            onChange={(image) => set({ image })}
+          />
+        </div>
+        <Toggle
+          label="Active"
+          checked={form.is_active}
+          onChange={(is_active) => set({ is_active })}
+          on="Shown in the shop"
+          off="Hidden from the shop"
+        />
+        <SpecTemplateEditor
+          value={form.spec_template}
+          onChange={(spec_template) => set({ spec_template })}
+        />
 
         <div className="flex items-center justify-end gap-2 border-t border-surface-200 pt-4">
           <Link
@@ -305,39 +243,115 @@ const AdminCategoryFormPage = () => {
           </Link>
           <button
             type="submit"
-            disabled={saveMutation.isLoading}
+            disabled={save.isPending}
             className="inline-flex items-center gap-1.5 rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <Save className="h-4 w-4" />
-            {saveMutation.isLoading ? 'Saving…' : isEdit ? 'Save changes' : 'Create category'}
+            <Save className="h-4 w-4" aria-hidden="true" />
+            {save.isPending ? 'Saving…' : slug ? 'Save changes' : 'Create category'}
           </button>
         </div>
       </form>
-
-      <style>{`
-        .input {
-          width: 100%;
-          border-radius: 0.375rem;
-          border: 1px solid rgb(226 232 240);
-          background: rgb(255 255 255);
-          padding: 0.5rem 0.75rem;
-          font-size: 0.875rem;
-          color: rgb(15 23 42);
-        }
-        .input:focus { outline: 2px solid rgb(250 204 21); outline-offset: 1px; }
-      `}</style>
     </div>
   );
 };
 
-const Field = ({ label, children, hint, required }) => (
-  <label className="block">
-    <span className="mb-1 block text-xs font-semibold uppercase tracking-wide text-text-secondary">
-      {label} {required && <span className="text-red-500">*</span>}
-    </span>
-    {children}
-    {hint && <span className="mt-1 block text-xs text-text-secondary">{hint}</span>}
-  </label>
-);
+/** The spec fields that vendors fill in for a product of this category. */
+const SpecTemplateEditor = ({ value, onChange }) => {
+  const update = (index, patch) =>
+    onChange(value.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const move = (index, by) => {
+    const next = [...value];
+    [next[index], next[index + by]] = [next[index + by], next[index]];
+    onChange(next);
+  };
+
+  return (
+    <fieldset>
+      <legend className="text-xs font-semibold uppercase tracking-wide text-text-secondary">
+        Spec fields
+      </legend>
+      <p className="mt-1 text-xs text-text-secondary">
+        What vendors fill in for each product. The PC builder’s compatibility rules look specs up by
+        key, so renaming a key can switch a check off. “Shop filter” lets shoppers narrow the
+        category down by that field.
+      </p>
+      <ul className="mt-3 space-y-2">
+        {value.map((row, index) => (
+          <li key={index} className="flex flex-wrap items-center gap-2">
+            <input
+              required
+              aria-label={`Key of spec field ${index + 1}`}
+              value={row.key}
+              onChange={(e) => update(index, { key: e.target.value })}
+              placeholder="key, e.g. tdp_w"
+              className={`${INPUT} min-w-32 flex-1 font-mono sm:w-auto`}
+            />
+            <input
+              aria-label={`Label of spec field ${index + 1}`}
+              value={row.label ?? ''}
+              onChange={(e) => update(index, { label: e.target.value })}
+              placeholder="Label, e.g. TDP (W)"
+              className={`${INPUT} min-w-32 flex-1 sm:w-auto`}
+            />
+            <select
+              aria-label={`Type of spec field ${index + 1}`}
+              value={row.type ?? 'str'}
+              onChange={(e) => update(index, { type: e.target.value })}
+              className={`${INPUT} !w-36`}
+            >
+              {SPEC_TYPES.map((type) => (
+                <option key={type.value} value={type.value}>
+                  {type.label}
+                </option>
+              ))}
+            </select>
+            <label
+              className={cn(
+                'inline-flex items-center gap-1.5 text-xs font-medium text-text-secondary',
+                row.type === 'dict' && 'opacity-50',
+              )}
+              title={row.type === 'dict' ? 'Named values can’t be a filter' : undefined}
+            >
+              <input
+                type="checkbox"
+                aria-label={`Offer spec field ${index + 1} as a shop filter`}
+                checked={Boolean(row.filter) && row.type !== 'dict'}
+                disabled={row.type === 'dict'}
+                onChange={(e) => update(index, { filter: e.target.checked })}
+                className="h-4 w-4 accent-accent-500"
+              />
+              Shop filter
+            </label>
+            <span className="flex">
+              {[
+                ['Move up', ArrowUp, () => move(index, -1), index === 0],
+                ['Move down', ArrowDown, () => move(index, 1), index === value.length - 1],
+                ['Remove', X, () => onChange(value.filter((_, i) => i !== index)), false],
+              ].map(([label, Icon, onClick, disabled]) => (
+                <button
+                  key={label}
+                  type="button"
+                  aria-label={`${label} spec field ${index + 1}`}
+                  onClick={onClick}
+                  disabled={disabled}
+                  className="rounded-md p-1.5 text-text-secondary hover:bg-surface-100 disabled:opacity-30"
+                >
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                </button>
+              ))}
+            </span>
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        onClick={() => onChange([...value, { key: '', label: '', type: 'str' }])}
+        className="mt-2 inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium hover:bg-surface-50"
+      >
+        <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add a spec field
+      </button>
+    </fieldset>
+  );
+};
 
 export default AdminCategoryFormPage;

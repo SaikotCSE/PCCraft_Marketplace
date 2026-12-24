@@ -1,79 +1,51 @@
-// HomePage — landing page.
-//
-// Redesign modelled on Newegg's homepage layout. Sections, top → bottom:
-//   1. HomePromoStrip            — thin utility ribbon (free delivery etc.)
-//   2. HomeHero                  — copy + dual CTA + 3-slide banner carousel
-//   3. HomeBento                 — category bento with PC Builder spotlight
-//   4. HomeFeatureStrip          — 4-tile trust / value props
-//   5. HomeDealsCarousel         — Today's Best Deals (Shell Shocker style)
-//   6. Trending Now              — Module 7 global trending
-//   7. HomeComponentsHubCarousel — PC Components Hub (multi-category rail)
-//   8. Recommended For You       — Module 7 personalized (auth)
-//   9. Recently Viewed           — Module 7 (auth)
-//  10. HomeComboBuilder          — AMD vs Intel combo pickers
-//  11. HomePCBuilderPromo        — compatibility engine spotlight
-//  12. HomeBrandStrip            — lazy-loaded brand logos
-//  13. HomeDownloadApp           — mobile-app CTA banner (footer-ish)
-//
-// Every async section uses its own skeleton/empty/error state. The
-// three recommendation carousels reuse the existing
-// `RecommendationCarousel` from Module 7 — no regressions.
-import { usePageTitle } from '@hooks/usePageTitle';
-import { useAuthStore } from '@context/useAuthStore';
+// HomePage — landing page. Sections with nothing to show leave themselves out.
+import PageMeta from '@components/common/PageMeta';
 import RecommendationCarousel from '@components/recommendation/RecommendationCarousel';
+import { useAuthStore } from '@context/useAuthStore';
+import { paths } from '@routes/routePaths';
 import { recommendationService } from '@services/recommendationService';
 import { getSessionKey } from '@utils/sessionKey';
 
-import HomePromoStrip from './HomePromoStrip';
-import HomeHero from './HomeHero';
-import HomeFeatureStrip from './HomeFeatureStrip';
 import HomeBento from './HomeBento';
-import HomeDealsCarousel from './HomeDealsCarousel';
-import HomeComponentsHubCarousel from './HomeComponentsHubCarousel';
-import HomeComboBuilder from './HomeComboBuilder';
-import HomePCBuilderPromo from './HomePCBuilderPromo';
 import HomeBrandStrip from './HomeBrandStrip';
-import HomeDownloadApp from './HomeDownloadApp';
+import HomeComboBuilder from './HomeComboBuilder';
+import HomeComponentsHubCarousel from './HomeComponentsHubCarousel';
+import HomeDealsCarousel from './HomeDealsCarousel';
+import HomeFeatureStrip from './HomeFeatureStrip';
+import HomeHero from './HomeHero';
+import HomePCBuilderPromo from './HomePCBuilderPromo';
 
 const HomePage = () => {
-  usePageTitle('PCCraft Marketplace');
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const sessionKey = getSessionKey();
+  const userId = useAuthStore((s) => (s.isAuthenticated ? s.user?.id : null));
 
   return (
     <div className="flex flex-col">
-      <HomePromoStrip />
+      <PageMeta title="PC parts, laptops and accessories in Bangladesh" path={paths.home()} />
       <HomeHero />
-
       <HomeBento />
       <HomeFeatureStrip />
-
       <HomeDealsCarousel />
-
       <RecommendationCarousel
-        title="Trending Now"
+        title="Trending now"
         fetchFn={() => recommendationService.getTrending({ limit: 10 })}
       />
-
       <HomeComponentsHubCarousel />
-
+      {userId && (
+        <RecommendationCarousel
+          key={`for-${userId}`}
+          title="Recommended for you"
+          fetchFn={() => recommendationService.getPersonalized({ limit: 10 })}
+        />
+      )}
       <RecommendationCarousel
-        title="Recommended For You"
-        fetchFn={() => recommendationService.getPersonalized({ limit: 10 })}
-        hidden={!isAuthenticated}
-      />
-
-      <RecommendationCarousel
-        title="Recently Viewed"
+        key={`seen-${userId}`}
+        title="Recently viewed"
         fetchFn={() =>
-          recommendationService.getRecentlyViewed({ limit: 10, sessionKey })
+          recommendationService.getRecentlyViewed({ limit: 10, sessionKey: getSessionKey() })
         }
-        hidden={!isAuthenticated}
       />
-
       <HomeComboBuilder />
       <HomePCBuilderPromo />
-      <HomeDownloadApp />
       <HomeBrandStrip />
     </div>
   );

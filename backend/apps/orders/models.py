@@ -27,13 +27,19 @@ Three concrete models:
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import PurePath
 
 from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils import timezone
 
 from apps.accounts.models import CustomUser, VendorProfile
+from apps.common.images import WebImageField
 from apps.common.models import TimeStampedModel
+from apps.common.storage import private_storage
+from apps.common.validators import ImageValidator
 from apps.products.models import Product
 
 
@@ -264,6 +270,10 @@ class Order(TimeStampedModel):
     # customer (bKash/Nagad use the same format as payment_trx_id).
     refunded_at = models.DateTimeField(null=True, blank=True)
     refund_reference = models.CharField(max_length=64, blank=True, default="")
+    refunded_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=0,
+        help_text="Total sent back to the buyer so far, over all refunds.",
+    )
 
     class Meta:
         verbose_name = "Order"
@@ -328,7 +338,8 @@ class OrderItem(TimeStampedModel):
 
     product_name_snapshot = models.CharField(max_length=255)
     product_slug_snapshot = models.CharField(max_length=255, blank=True, default="")
-    primary_image_url = models.URLField(blank=True, default="")
+    # The file name, not a URL: S3 links are signed and expire.
+    primary_image_url = models.CharField(max_length=500, blank=True, default="")
 
     unit_price = models.DecimalField(
         max_digits=12,
@@ -352,6 +363,10 @@ class OrderItem(TimeStampedModel):
         db_index=True,
     )
 
+    tracking_number = models.CharField(
+        max_length=120, blank=True, default="",
+        help_text="Courier tracking number; each vendor ships separately.",
+    )
     shipped_at = models.DateTimeField(null=True, blank=True)
     delivered_at = models.DateTimeField(null=True, blank=True)
 
@@ -374,11 +389,19 @@ class OrderItem(TimeStampedModel):
 
     # -- computed display helpers ---------------------------------------
     @property
-    def line_total(self):
+    def line_total(self) -> Decimal:
         """quantity * unit_price, snapshot-accurate."""
-        from decimal import Decimal
-
         return self.quantity * self.unit_price
+
+    @property
+    def refundable_amount(self) -> Decimal:
+        """What the buyer gets back for this line: its price plus its VAT.
+
+        The flat shipping fee is only refunded when the whole order is.
+        """
+        subtotal = self.order.subtotal
+        vat = self.order.tax * self.line_total / subtotal if subtotal else Decimal(0)
+        return (self.line_total + vat).quantize(Decimal("0.01"))
 
     @property
     def can_return(self) -> bool:
@@ -388,17 +411,18 @@ class OrderItem(TimeStampedModel):
 
         * the item is in ``DELIVERED`` status, AND
         * ``delivered_at`` (or, as a fallback, ``order.delivered_at``) is
-          no more than 7 days ago.
+          no more than 7 days ago, AND
+        * no return was opened for it before.
         """
-        from datetime import timedelta
-
         if self.item_status != OrderItemStatus.DELIVERED:
             return False
         delivered_at = self.delivered_at or self.order.delivered_at
         if delivered_at is None:
             return False
-        now = timezone.now()
-        return (now - delivered_at) <= timedelta(days=RETURN_WINDOW_DAYS)
+        if timezone.now() - delivered_at > timedelta(days=RETURN_WINDOW_DAYS):
+            return False
+        # One return per line, so a rejected one can't be opened again.
+        return getattr(self, "return_request", None) is None
 
 
 # Number of days a delivered item is eligible for return -- spec §5.
@@ -516,6 +540,10 @@ class ReturnRequest(TimeStampedModel):
     received_at = models.DateTimeField(null=True, blank=True)
     refund_initiated_at = models.DateTimeField(null=True, blank=True)
     refunded_at = models.DateTimeField(null=True, blank=True)
+    refund_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True,
+        help_text="Money sent back. Empty when the order was never paid.",
+    )
 
     class Meta:
         verbose_name = "Return request"
@@ -542,6 +570,12 @@ class ReturnRequest(TimeStampedModel):
         return self.status == ReturnStatus.APPROVED
 
 
+def _evidence_image_path(instance: ReturnEvidence, filename: str) -> str:
+    """Random names, so one photo can't overwrite another."""
+    suffix = PurePath(filename).suffix.lower()
+    return timezone.now().strftime("returns/evidence/%Y/%m/") + uuid.uuid4().hex + suffix
+
+
 class ReturnEvidence(TimeStampedModel):
     """A single photo attached to a ``ReturnRequest``.
 
@@ -556,9 +590,10 @@ class ReturnEvidence(TimeStampedModel):
         related_name="evidence",
         related_query_name="evidence",
     )
-    image = models.ImageField(
-        upload_to="returns/evidence/%Y/%m/",
-        help_text="Stored under MEDIA_ROOT/returns/evidence/YYYY/MM/.",
+    image = WebImageField(
+        upload_to=_evidence_image_path,
+        storage=private_storage,
+        validators=[ImageValidator(max_size_mb=5)],
     )
     caption = models.CharField(max_length=200, blank=True, default="")
 
@@ -589,3 +624,21 @@ class ReturnSequence(TimeStampedModel):
 
     def __str__(self) -> str:  # pragma: no cover -- debug aid
         return "ReturnSequence(last=%d)" % self.last_value
+
+
+class OrderSequence(models.Model):
+    """Per-day counter behind ``Order.order_number``.
+
+    ``OrderService.generate_order_number`` locks the day's row, so two
+    checkouts can never be given the same number.
+    """
+
+    day = models.DateField(primary_key=True)
+    last_value = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "Order number sequence"
+        verbose_name_plural = "Order number sequences"
+
+    def __str__(self) -> str:  # pragma: no cover -- debug aid
+        return "OrderSequence(%s, last=%d)" % (self.day, self.last_value)

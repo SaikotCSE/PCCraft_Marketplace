@@ -19,7 +19,7 @@
  * Phone validation matches the backend BDPhoneValidator (E.164-compatible).
  */
 
-import { z } from 'zod';
+import { z } from './zod';
 
 // Bangladesh mobile: local 01XXXXXXXXX (11 digits) or international
 // +8801XXXXXXXXX / 8801XXXXXXXXX (13 digits). The leading 0 / +880 prefix is
@@ -37,7 +37,7 @@ export const emailSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .email('Enter a valid email address');
+  .pipe(z.email('Enter a valid email address'));
 
 export const passwordSchema = z
   .string()
@@ -78,9 +78,7 @@ export const customerRegisterSchema = z
       .enum(['MALE', 'FEMALE', 'PREFER_NOT_TO_SAY'])
       .optional()
       .or(z.literal('')),
-    accept_terms: z.literal(true, {
-      errorMap: () => ({ message: 'You must accept the terms to continue' }),
-    }),
+    accept_terms: z.literal(true, 'You must accept the terms to continue'),
   })
   .refine((d) => d.password === d.confirm_password, {
     path: ['confirm_password'],
@@ -95,8 +93,8 @@ const businessAddressSchema = z.object({
   postal_code: z.string().trim().max(20).optional().default(''),
 });
 
-const fileSchema = z
-  .instanceof(File, { message: 'Please attach a file' })
+const documentSchema = z
+  .instanceof(File, { error: 'Please attach a file' })
   .refine((f) => f.size <= 5 * 1024 * 1024, {
     message: 'File must be 5 MB or smaller',
   })
@@ -129,60 +127,40 @@ export const vendorBusinessSchema = z.object({
 export const vendorAddressSchema = businessAddressSchema;
 
 export const vendorDocumentsSchema = z.object({
-  trade_license_doc: fileSchema,
+  trade_license_doc: documentSchema,
   nid_number: z.string().trim().min(4, 'NID number is required').max(40),
-  nid_doc: fileSchema,
+  nid_doc: documentSchema,
   // Backend BooleanField requires `accept_vendor_terms` on the multipart
   // POST; we mirror that here so the user gets an inline error before the
   // request leaves the browser.
-  accept_vendor_terms: z.literal(true, {
-    errorMap: () => ({ message: 'You must accept the vendor agreement' }),
-  }),
+  accept_vendor_terms: z.literal(true, 'You must accept the vendor agreement'),
 });
 
-export const vendorStorefrontSchema = z.object({
-  store_name: z.string().trim().min(2, 'Store name is required').max(120),
-  store_description: z.string().trim().max(2000).optional().default(''),
-  store_contact_email: z
-    .string()
-    .trim()
-    .email('Enter a valid email')
-    .optional()
-    .or(z.literal('')),
-  vendor_return_policy: z.string().trim().max(2000).optional().default(''),
-  low_stock_threshold: z.coerce.number().int().min(1).max(32767).default(5),
-  accept_vendor_terms: z.literal(true, {
-    errorMap: () => ({ message: 'You must accept the vendor agreement' }),
-  }),
+/** Documents a vendor sends again: at least one. */
+export const vendorResubmitSchema = z
+  .object({
+    trade_license_doc: documentSchema.nullable(),
+    nid_doc: documentSchema.nullable(),
+  })
+  .refine((d) => d.trade_license_doc || d.nid_doc, {
+    path: ['trade_license_doc'],
+    message: 'Choose at least one document',
+  });
+
+export const storeSettingsSchema = z.object({
+  store_description: z.string().trim().max(2000),
+  store_contact_email: emailSchema.or(z.literal('')),
+  vendor_return_policy: z.string().trim().max(2000),
+  low_stock_threshold: z.coerce
+    .number('Enter a number')
+    .int('Use a whole number')
+    .min(1, 'At least 1')
+    .max(32767),
 });
-
-// Module 10 — logo + banner uploads. Spec caps logo at 2 MB and banner
-// at 5 MB; backend validators allow up to 5 MB / 10 MB respectively so
-// anything we send through here also passes server-side validation.
-const MAX_LOGO_BYTES = 2 * 1024 * 1024;
-const MAX_BANNER_BYTES = 5 * 1024 * 1024;
-const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-
-const imageFileSchema = (maxBytes, kind) =>
-  z
-    .instanceof(File, { message: 'Please attach an image file' })
-    .refine((f) => f.size <= maxBytes, {
-      message: `${kind} must be ${maxBytes / (1024 * 1024)} MB or smaller`,
-    })
-    .refine((f) => IMAGE_TYPES.includes(f.type), {
-      message: `${kind} must be a JPG, PNG, or WEBP`,
-    });
-
-export const vendorStoreAssetsSchema = z.object({
-  store_logo: imageFileSchema(MAX_LOGO_BYTES, 'Logo'),
-  store_banner: imageFileSchema(MAX_BANNER_BYTES, 'Banner'),
-});
-
-export { MAX_LOGO_BYTES, MAX_BANNER_BYTES };
 
 // ─── Profile / password change ───────────────────────────────────────
 export const profileUpdateSchema = z.object({
-  full_name: z.string().trim().min(2).max(150).optional(),
+  full_name: z.string().trim().min(2, 'Enter your name').max(150),
   phone: bdPhoneSchema.optional().or(z.literal('')),
   date_of_birth: z.string().optional(),
   gender: z.enum(['MALE', 'FEMALE', 'PREFER_NOT_TO_SAY']).optional().or(z.literal('')),
@@ -199,18 +177,33 @@ export const passwordChangeSchema = z
     message: 'Passwords do not match',
   });
 
+export const forgotPasswordSchema = z.object({ email: emailSchema });
+
+export const passwordResetSchema = z
+  .object({
+    email: emailSchema,
+    code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from the email'),
+    new_password: passwordSchema,
+    confirm_new_password: z.string(),
+  })
+  .refine((d) => d.new_password === d.confirm_new_password, {
+    path: ['confirm_new_password'],
+    message: 'Passwords do not match',
+  });
+
 // ─── Shipping address (Module 4) ─────────────────────────────────────
 // Mirrors `backend/apps/orders/serializers.py::ShippingAddressSerializer`.
 // Phone is relaxed (backend only rejects <7 chars) so customers who saved
 // a non-BD number earlier are not locked out.
 export const addressSchema = z.object({
   label: z.string().trim().min(1, 'Label is required').max(80),
-  // full_name + phone come from the user profile (auto-filled by the
-  // address form). Optional here so the form can be submitted without
-  // surfacing them as required fields; the form layer merges in the
-  // profile values before sending to the backend.
-  full_name: z.string().trim().min(2).max(150).optional().default(''),
-  phone: z.string().trim().min(7).max(20).optional().default(''),
+  full_name: z.string().trim().min(2, 'Who should receive it?').max(150),
+  phone: z
+    .string()
+    .trim()
+    .max(20)
+    .regex(/^[\d+\-() ]+$/, 'Enter a valid phone number')
+    .refine((v) => v.replace(/\D/g, '').length >= 7, 'Enter a valid phone number'),
   street_address: z
     .string()
     .trim()
@@ -220,7 +213,7 @@ export const addressSchema = z.object({
   city: z.string().trim().min(2, 'City is required').max(80),
   district: z.string().trim().min(2, 'District is required').max(80),
   postal_code: z.string().trim().max(20).optional().default(''),
-  country: z.string().trim().max(80).optional().default('Bangladesh'),
+  country: z.string().trim().min(2, 'Country is required').max(80),
   is_default: z.boolean().optional().default(false),
 });
 

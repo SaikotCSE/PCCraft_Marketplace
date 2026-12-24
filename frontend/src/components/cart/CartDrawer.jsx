@@ -1,19 +1,20 @@
 // CartDrawer — slide-over panel mounted in AppLayout.
 //
 // Opens from the right when useUIStore.isCartDrawerOpen is true.
-// Closes on backdrop click, ESC key, or the explicit close button.
+// Closes on backdrop click, ESC key, the close button, or a change of page.
 //
-// Renders the same <CartItem> rows + <CartSummary> the CartPage uses;
-// the summary is in `compact` mode so it fits the drawer width.
+// Renders the same <CartItem> rows + <CartSummary> the CartPage uses. The
+// rows scroll; the summary is in `compact` mode and stays in view below them.
 //
-// Auth flow: anonymous users see a friendly login CTA instead of items.
-import { useEffect } from 'react';
-import { Link } from 'react-router-dom';
+// Visitors see the cart this browser remembers; checkout asks them to sign in.
+import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { X, ShoppingBag } from 'lucide-react';
 
 import { useUIStore } from '@context/useUIStore';
 import { useCartStore } from '@context/useCartStore';
-import { useAuthStore } from '@context/useAuthStore';
+import { useDialog } from '@hooks/useDialog';
 import CartItem from '@components/cart/CartItem';
 import CartSummary from '@components/cart/CartSummary';
 import Skeleton from '@components/common/Skeleton';
@@ -22,44 +23,34 @@ import RecommendationCarousel from '@components/recommendation/RecommendationCar
 import { recommendationService } from '@services/recommendationService';
 import { paths } from '@routes/routePaths';
 
+const fetchPopular = () => recommendationService.getTrending({ limit: 10 });
+
 const CartDrawer = () => {
   const isOpen = useUIStore((s) => s.isCartDrawerOpen);
   const close = useUIStore((s) => s.closeCartDrawer);
   const items = useCartStore((s) => s.items);
   const isLoading = useCartStore((s) => s.isLoading);
   const fetch = useCartStore((s) => s.fetch);
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  const ref = useDialog(close, isOpen);
+
+  // The closed drawer waits just outside the screen. Its suggestions are only
+  // worth loading once somebody has opened it.
+  const [wasOpened, setWasOpened] = useState(false);
+  if (isOpen && !wasOpened) setWasOpened(true);
+
+  useEffect(() => {
+    close();
+  }, [pathname, close]);
 
   // Pull fresh cart whenever the drawer opens (server is source of truth).
   useEffect(() => {
-    if (isOpen && isAuthenticated) {
-      fetch().catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, isAuthenticated]);
+    if (isOpen) fetch().catch(() => {});
+  }, [isOpen, fetch]);
 
-  // ESC closes the drawer.
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKey = (e) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, close]);
-
-  // Lock body scroll while the drawer is open.
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = prev;
-    };
-  }, [isOpen]);
-
-  return (
-    <>
+  return createPortal(
+    <div>
       <div
         onClick={close}
         className={`fixed inset-0 z-40 bg-black/50 backdrop-blur-sm transition-opacity duration-200 ${
@@ -68,12 +59,15 @@ const CartDrawer = () => {
         aria-hidden="true"
       />
 
-      <aside
+      <div
+        ref={ref}
         role="dialog"
         aria-modal="true"
         aria-label="Shopping cart"
-        className={`fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col bg-surface shadow-2xl transition-transform duration-300 sm:max-w-lg ${
-          isOpen ? 'translate-x-0' : 'translate-x-full'
+        inert={!isOpen}
+        tabIndex={-1}
+        className={`fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col bg-surface outline-none transition-transform duration-300 sm:max-w-lg ${
+          isOpen ? 'translate-x-0 shadow-2xl' : 'translate-x-full'
         }`}
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-4">
@@ -92,24 +86,7 @@ const CartDrawer = () => {
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4">
-          {!isAuthenticated ? (
-            <div className="flex h-full flex-col items-center justify-center text-center">
-              <EmptyState
-                icon={ShoppingBag}
-                title="Sign in to see your cart"
-                description="Log in or create an account to start shopping — your items will sync across devices."
-                actionLabel="Log in"
-                onAction={close}
-              />
-              <Link
-                to={paths.login()}
-                onClick={close}
-                className="mt-3 text-sm text-text-secondary underline hover:text-accent-500"
-              >
-                Don't have an account? Register →
-              </Link>
-            </div>
-          ) : isLoading && items.length === 0 ? (
+          {isLoading && items.length === 0 ? (
             <ul className="space-y-3">
               {[0, 1, 2].map((i) => (
                 <li key={i} className="flex gap-3 rounded-lg border border-border p-3">
@@ -130,6 +107,7 @@ const CartDrawer = () => {
               actionLabel="Browse products"
               onAction={() => {
                 close();
+                navigate(paths.products());
               }}
             />
           ) : (
@@ -139,34 +117,29 @@ const CartDrawer = () => {
               ))}
             </ul>
           )}
+
+          {wasOpened && (
+            <div className="-mx-5 mt-4 border-t border-border">
+              <RecommendationCarousel title="Popular right now" fetchFn={fetchPopular} />
+            </div>
+          )}
         </div>
 
-        {isAuthenticated && items.length > 0 && (
+        {items.length > 0 && (
           <div className="border-t border-border bg-surface-50 px-5 py-4">
             <CartSummary compact />
             <Link
               to={paths.cart()}
               onClick={close}
-              className="mt-3 block text-center text-xs font-medium text-accent-500 hover:text-accent-600"
+              className="mt-3 block text-center text-sm font-medium text-accent-500 hover:text-accent-600"
             >
-              View full cart →
+              View full cart
             </Link>
           </div>
         )}
-
-        {/* Module 7 — recommendation strip inside the drawer (compact
-            margin overrides so it sits flush against the panel sides). */}
-        <div className="border-t border-border bg-surface">
-          <div className="-mx-5">
-            <RecommendationCarousel
-              title="You Might Also Need"
-              fetchFn={() => recommendationService.getTrending({ limit: 10 })}
-              hidden={!isAuthenticated}
-            />
-          </div>
-        </div>
-      </aside>
-    </>
+      </div>
+    </div>,
+    document.body,
   );
 };
 

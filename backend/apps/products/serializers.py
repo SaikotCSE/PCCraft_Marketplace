@@ -1,12 +1,16 @@
 """Serializers for the products app."""
 from __future__ import annotations
 
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.brands.models import Brand
-from apps.brands.serializers import BrandListSerializer
+from apps.brands.serializers import BrandInlineSerializer
 from apps.categories.models import Category
-from apps.categories.serializers import CategoryListSerializer
+from apps.categories.serializers import (
+    CategoryInlineSerializer,
+    CategoryWithSpecsSerializer,
+)
 from apps.products.models import Product, ProductImage, ProductStatus
 
 
@@ -28,22 +32,41 @@ class VendorInlineSerializer(serializers.Serializer):
 
 
 class ProductImageSerializer(serializers.ModelSerializer):
+    thumbnail = serializers.ImageField(source="small", read_only=True)
+
     class Meta:
         model = ProductImage
-        fields = ("id", "image", "alt_text", "display_order", "is_primary")
+        fields = ("id", "image", "thumbnail", "alt_text", "display_order", "is_primary")
         read_only_fields = ("id",)
+
+
+def _primary_image_url(serializer: serializers.BaseSerializer, product: Product):
+    image = product.primary_image_file
+    if image is None:
+        return None
+    request = serializer.context.get("request")
+    return request.build_absolute_uri(image.url) if request else image.url
+
+
+class HighlightSerializer(serializers.Serializer):
+    label = serializers.CharField()
+    value = serializers.JSONField()
 
 
 class ProductListSerializer(serializers.ModelSerializer):
     """Used for grid/card views in the catalog."""
 
-    brand = BrandListSerializer(read_only=True)
-    category = CategoryListSerializer(read_only=True)
+    brand = BrandInlineSerializer(read_only=True)
+    category = CategoryInlineSerializer(read_only=True)
     primary_image = serializers.SerializerMethodField()
-    effective_price = serializers.SerializerMethodField()
+    effective_price = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True,
+    )
     discount_percent = serializers.IntegerField(read_only=True)
     stock_status = serializers.CharField(read_only=True)
-    in_stock = serializers.BooleanField(read_only=True)
+    in_stock = serializers.BooleanField(source="is_in_stock", read_only=True)
+
+    highlights = serializers.SerializerMethodField()
 
     class Meta:
         model = Product
@@ -67,28 +90,27 @@ class ProductListSerializer(serializers.ModelSerializer):
             "is_featured",
             "status",
             "primary_image",
+            "highlights",
         )
 
-    def get_primary_image(self, obj: Product):
-        img = obj.images.filter(is_active=True, is_primary=True).first()
-        if img is None:
-            img = obj.images.filter(is_active=True).order_by("display_order").first()
-        if img is None:
-            return None
-        request = self.context.get("request")
-        url = img.image.url
-        return request.build_absolute_uri(url) if request else url
+    def get_primary_image(self, obj: Product) -> str | None:
+        return _primary_image_url(self, obj)
 
-    def get_effective_price(self, obj: Product):
-        # Prefer the DB-annotated value when present (avoids re-evaluating
-        # the discount window in Python for every list row).
-        annotated = getattr(obj, "effective_price_db", None)
-        return str(annotated) if annotated is not None else str(obj.effective_price)
+    @extend_schema_field(HighlightSerializer(many=True))
+    def get_highlights(self, obj: Product):
+        """The specs people compare first: the ones the shop filters by."""
+        specs = obj.specs or {}
+        return [
+            {"label": entry.get("label") or entry["key"], "value": specs[entry["key"]]}
+            for entry in obj.category.spec_template or []
+            if entry.get("filter") and specs.get(entry["key"]) not in (None, "", [])
+        ][:4]
 
 
 class ProductDetailSerializer(ProductListSerializer):
     """Used for the public product page; superset of the list shape."""
 
+    category = CategoryWithSpecsSerializer(read_only=True)
     images = ProductImageSerializer(many=True, read_only=True)
     vendor = VendorInlineSerializer(read_only=True)
     description = serializers.CharField(read_only=True)
@@ -106,7 +128,6 @@ class ProductDetailSerializer(ProductListSerializer):
             "sku",
             "warranty_months",
             "weight_kg",
-            "stock_quantity",
             "low_stock_threshold",
             "vendor",
             "images",
@@ -154,7 +175,6 @@ class ProductWriteSerializer(serializers.ModelSerializer):
             "stock_quantity",
             "low_stock_threshold",
             "status",
-            "is_featured",
             "weight_kg",
             "dimensions_cm",
             "warranty_months",
@@ -164,40 +184,40 @@ class ProductWriteSerializer(serializers.ModelSerializer):
             "discounted_price": {"required": False, "allow_null": True},
             "discount_start": {"required": False, "allow_null": True},
             "discount_end": {"required": False, "allow_null": True},
-            "is_featured": {"required": False},
         }
 
     def validate_status(self, value):
-        if value not in ProductStatus.values:
-            raise serializers.ValidationError("Invalid status.")
+        if value == ProductStatus.HIDDEN:
+            raise serializers.ValidationError("Only a moderator can hide a product.")
+        return value
+
+    def validate_specs(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Must be an object of spec names and values.")
+        return value
+
+    def validate_dimensions_cm(self, value):
+        if value is not None and not isinstance(value, dict):
+            raise serializers.ValidationError("Must be an object with l, w and h.")
         return value
 
     def validate(self, attrs):
-        bp = attrs.get("base_price")
-        dp = attrs.get("discounted_price")
-        if dp is not None and bp is not None and dp >= bp:
+        # On a PATCH, compare against what is already stored.
+        def current(field):
+            return attrs[field] if field in attrs else getattr(self.instance, field, None)
+
+        base, discounted = current("base_price"), current("discounted_price")
+        if discounted is not None and base is not None and discounted >= base:
             raise serializers.ValidationError({
                 "discounted_price": "Must be strictly less than base_price.",
             })
+        start, end = current("discount_start"), current("discount_end")
+        if start and end and end <= start:
+            raise serializers.ValidationError({
+                "discount_end": "Must be after the discount starts.",
+            })
         return attrs
 
-
-class ProductUpdateSerializer(ProductWriteSerializer):
-    """For PATCH; all fields optional."""
-
-    class Meta(ProductWriteSerializer.Meta):
-        fields = ProductWriteSerializer.Meta.fields
-        extra_kwargs = {
-            field: {"required": False, "allow_null": True}
-            for field in ProductWriteSerializer.Meta.fields
-        }
-
-
-class ProductImageWriteSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = ProductImage
-        fields = ("id", "image", "alt_text", "display_order", "is_primary")
-        read_only_fields = ("id",)
 
 class ProductInlineSerializer(serializers.ModelSerializer):
     """Smallest possible product shape -- used when a foreign key to
@@ -220,16 +240,8 @@ class ProductInlineSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
-    def get_primary_image(self, obj: Product):
-        img = (
-            obj.images.filter(is_active=True, is_primary=True).first()
-            or obj.images.filter(is_active=True).order_by("display_order").first()
-        )
-        if img is None:
-            return None
-        request = self.context.get("request")
-        url = img.image.url
-        return request.build_absolute_uri(url) if request else url
+    def get_primary_image(self, obj: Product) -> str | None:
+        return _primary_image_url(self, obj)
 
 
 # ====================================================================
@@ -244,10 +256,12 @@ class AdminProductListSerializer(serializers.ModelSerializer):
 
     brand = serializers.SerializerMethodField()
     category = serializers.SerializerMethodField()
-    vendor_id = serializers.UUIDField(read_only=True)
+    vendor_id = serializers.IntegerField(read_only=True)
     vendor_name = serializers.SerializerMethodField()
     primary_image = serializers.SerializerMethodField()
-    effective_price = serializers.SerializerMethodField()
+    effective_price = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True,
+    )
 
     class Meta:
         model = Product
@@ -270,6 +284,7 @@ class AdminProductListSerializer(serializers.ModelSerializer):
             "review_count",
             "total_sold",
             "is_featured",
+            "is_active",
             "created_at",
             "updated_at",
             "primary_image",
@@ -293,21 +308,8 @@ class AdminProductListSerializer(serializers.ModelSerializer):
             return None
         return getattr(obj.vendor, "store_name", None)
 
-    def get_primary_image(self, obj: Product):
-        img = (
-            obj.images.filter(is_active=True, is_primary=True).first()
-            or obj.images.filter(is_active=True).order_by("display_order").first()
-        )
-        if img is None:
-            return None
-        request = self.context.get("request")
-        url = img.image.url
-        return request.build_absolute_uri(url) if request else url
-
-    def get_effective_price(self, obj: Product):
-        annotated = getattr(obj, "effective_price_db", None)
-        return str(annotated) if annotated is not None else str(obj.effective_price)
-
+    def get_primary_image(self, obj: Product) -> str | None:
+        return _primary_image_url(self, obj)
 
 class AdminProductModerateSerializer(serializers.Serializer):
     """Body for ``POST /admin/products/{id}/moderate/``."""
@@ -377,9 +379,6 @@ class ProductComparisonSerializer(serializers.Serializer):
         compare page preserves the order of the URL's ``ids`` query
         param so columns line up with how the user added them).
         """
-        slugs = [p.slug for p in products]
-        slug_set = set(slugs)
-
         # ---- spec rows ------------------------------------------------
         # Combine the category spec_template (canonical order) with
         # any ad-hoc fields a vendor entered on each product.
@@ -458,8 +457,6 @@ class ProductComparisonSerializer(serializers.Serializer):
             "spec_rows": spec_rows,
             "common_rows": common_rows,
             "field_groups": field_groups,
-            "slugs": slugs,
-            "_slug_set": slug_set,  # internal — stripped before serialization
         }
 
 

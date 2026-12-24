@@ -5,9 +5,8 @@
  *   • baseURL is `import.meta.env.VITE_API_BASE_URL` (default `/api/v1`).
  *   • Request interceptor attaches `Authorization: Bearer <token>` from the
  *     auth store and `X-Session-Key: <session_key>` for anonymous tracking.
- *   • Response interceptor catches 401, calls `/auth/token/refresh/`, updates
- *     the store, and retries the original request. On refresh failure it
- *     clears auth and redirects to /login.
+ *   • Response interceptor catches 401, has the auth store refresh the
+ *     session, and retries the original request once.
  *
  * Every backend endpoint returns the APIResponse envelope
  *   { success, data, meta, error }
@@ -22,7 +21,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 
 import { useAuthStore } from '@context/useAuthStore';
-import { STORAGE_KEYS } from '@utils/constants';
+import { getSessionKey } from '@utils/sessionKey';
 
 const baseURL = import.meta.env.VITE_API_BASE_URL || '/api/v1';
 
@@ -46,7 +45,7 @@ api.interceptors.request.use(
       config.headers.Authorization = `Bearer ${accessToken}`;
     }
 
-    const sessionKey = window.localStorage.getItem(STORAGE_KEYS.SESSION_KEY);
+    const sessionKey = getSessionKey();
     if (sessionKey) {
       config.headers['X-Session-Key'] = sessionKey;
     }
@@ -74,18 +73,7 @@ api.interceptors.request.use(
 );
 
 // ── Response interceptor ─────────────────────────────────────────────
-let isRefreshing = false;
-let pendingQueue = [];
-
-function flushQueue(error, token = null) {
-  pendingQueue.forEach(({ resolve, reject }) => {
-    if (error) reject(error);
-    else resolve(token);
-  });
-  pendingQueue = [];
-}
-
-/** True for paths that should NEVER trigger the silent-refresh dance. */
+/** True for paths whose 401 is a real answer, not an expired session. */
 const isAuthPath = (url = '') =>
   url.includes('/auth/login/') ||
   url.includes('/auth/register/') ||
@@ -101,57 +89,29 @@ api.interceptors.response.use(
 
     // No response at all (network down, CORS preflight fail, etc.)
     if (!error.response) {
-      toast.error('Network error — please check your connection.');
+      if (!original.suppressToast && !axios.isCancel(error)) {
+        // One id, so a page with ten failing requests shows one toast.
+        toast.error('Network error — please check your connection.', { id: 'network' });
+        error.reported = true;
+      }
       return Promise.reject(error);
     }
 
-    // 401 on a protected endpoint → try refresh once.
+    // 401 on a protected endpoint → refresh the session and retry once.
     if (status === 401 && !original._retry && !isAuthPath(original.url)) {
-      if (isRefreshing) {
-        // Another request is already refreshing; queue this one.
-        return new Promise((resolve, reject) => {
-          pendingQueue.push({ resolve, reject });
-        }).then((token) => {
-          original.headers = original.headers || {};
-          original.headers.Authorization = `Bearer ${token}`;
-          return api(original);
-        });
-      }
-
       original._retry = true;
-      isRefreshing = true;
-
-      try {
-        const { refreshToken } = useAuthStore.getState();
-        if (!refreshToken) throw new Error('No refresh token');
-
-        // Use a bare axios (not `api`) to avoid re-entering this interceptor.
-        const { data } = await axios.post(`${baseURL}/auth/token/refresh/`, {
-          refresh: refreshToken,
-        });
-        const tokens = data?.data || data; // envelope or bare
-        useAuthStore.getState().setTokens({
-          access: tokens.access,
-          refresh: tokens.refresh ?? refreshToken,
-        });
-
-        flushQueue(null, tokens.access);
-        original.headers = original.headers || {};
-        original.headers.Authorization = `Bearer ${tokens.access}`;
-        return api(original);
-      } catch (refreshError) {
-        flushQueue(refreshError, null);
-        useAuthStore.getState().clearAuth();
-        toast.error('Session expired — please sign in again.');
-        if (
-          typeof window !== 'undefined' &&
-          !window.location.pathname.startsWith('/login')
-        ) {
-          window.location.assign('/login');
+      const { isAuthenticated, refreshSession } = useAuthStore.getState();
+      if (isAuthenticated) {
+        const token = await refreshSession(original.headers.Authorization?.replace('Bearer ', ''));
+        if (!token && !useAuthStore.getState().isAuthenticated) {
+          // Pages that need a login redirect by themselves (ProtectedRoute).
+          toast.error('Session expired — please sign in again.', { id: 'session' });
         }
-        return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
+        // Without a token this is an anonymous retry, which public pages
+        // answer. The request interceptor sets the header.
+        original.suppressToast = original.suppressToast || !token;
+        delete original.headers?.Authorization;
+        return api(original);
       }
     }
 
@@ -166,13 +126,15 @@ api.interceptors.response.use(
     // merge on sign-in) set `config.suppressToast = true` so their
     // expected-validation failures don't spam the user with toasts.
     // The promise still rejects so call-site catch blocks can react.
-    const suppress = original?.suppressToast === true;
+    // Pages explain by themselves that what they show doesn't exist.
+    const isMissingPage = status === 404 && original.method === 'get';
+    const suppress = original.suppressToast === true || isMissingPage;
     if (!suppress) {
-      if (envelope?.error?.message) {
-        toast.error(envelope.error.message);
-      } else if (typeof envelope === 'string') {
-        toast.error(envelope);
-      }
+      // Anything without our envelope is an HTML error page or a proxy.
+      const message =
+        envelope?.error?.message || 'Something went wrong. Please try again in a moment.';
+      toast.error(message, { id: message });
+      error.reported = true;
     }
 
     return Promise.reject(error);

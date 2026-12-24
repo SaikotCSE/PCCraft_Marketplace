@@ -6,7 +6,7 @@ A vendor additionally tracks ``vendor_profile.is_approved`` which
 """
 from __future__ import annotations
 
-from rest_framework.permissions import BasePermission, SAFE_METHODS
+from rest_framework.permissions import SAFE_METHODS, BasePermission
 
 
 def _role(user) -> str | None:

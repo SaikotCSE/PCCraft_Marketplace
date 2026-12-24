@@ -19,26 +19,33 @@ Stock handling notes:
 """
 from __future__ import annotations
 
-import logging
 import datetime
+import logging
+import secrets
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Exists, F, OuterRef, Q
+from django.db.models.functions import Greatest
 from django.utils import timezone
+from rest_framework.exceptions import NotFound
 
 from apps.cart.models import Cart
 from apps.cart.services import CartService
+from apps.common.audit import log_action
+from apps.common.jobs import enqueue
+from apps.common.validators import ImageValidator
 from apps.orders.models import (
     CANCELLABLE_ORDER_STATUSES,
+    RETURN_WINDOW_DAYS,
     Order,
     OrderItem,
     OrderItemStatus,
+    OrderSequence,
     OrderStatus,
     PaymentMethod,
     PaymentStatus,
-    RETURN_WINDOW_DAYS,
     ReturnEvidence,
     ReturnReason,
     ReturnRequest,
@@ -48,6 +55,12 @@ from apps.orders.models import (
 from apps.products.models import Product
 
 logger = logging.getLogger(__name__)
+
+# Everything ``OrderSerializer`` reads, so a page of orders costs a fixed
+# number of queries.
+ORDER_PREFETCH = (
+    "items", "items__vendor", "items__product", "items__return_request",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +189,7 @@ class AddressService:
                 pk=address_id, user=user,
             )
         except ShippingAddress.DoesNotExist as exc:
-            raise ValidationError("Address not found.") from exc
+            raise NotFound("Address not found.") from exc
         address.is_default = True
         address.save()  # save() unsets siblings
         return address
@@ -202,34 +215,22 @@ class OrderService:
     # Per spec: PCM-YYYYMMDD-NNNNN (5-digit zero-padded per-day sequence).
     @staticmethod
     def _today_prefix() -> str:
-        return "PCM-" + timezone.now().strftime("%Y%m%d") + "-"
+        return "PCM-" + timezone.localdate().strftime("%Y%m%d") + "-"
 
     @staticmethod
+    @transaction.atomic
     def generate_order_number() -> str:
         """Return the next ``PCM-YYYYMMDD-NNNNN`` identifier.
 
-        Uses a single ``SELECT MAX(...)`` query under transaction so two
-        concurrent callers cannot collide.  We bump the row's counter
-        atomically by inserting then reading.
+        The day's counter row is locked until the caller's transaction ends,
+        so concurrent checkouts queue up instead of reading the same number.
         """
-        prefix = OrderService._today_prefix()
-        with transaction.atomic():
-            latest = (
-                Order.objects
-                .select_for_update()
-                .filter(order_number__startswith=prefix)
-                .order_by("-order_number")
-                .values_list("order_number", flat=True)
-                .first()
-            )
-            if latest is None:
-                seq = 1
-            else:
-                try:
-                    seq = int(latest.rsplit("-", 1)[-1]) + 1
-                except (ValueError, IndexError):
-                    seq = 1
-            return "%s%05d" % (prefix, seq)
+        day = timezone.localdate()
+        OrderSequence.objects.get_or_create(day=day)
+        sequence = OrderSequence.objects.select_for_update().get(day=day)
+        sequence.last_value += 1
+        sequence.save(update_fields=["last_value"])
+        return "%s%05d" % (OrderService._today_prefix(), sequence.last_value)
 
     # -- order placement ------------------------------------------------
     @staticmethod
@@ -254,13 +255,10 @@ class OrderService:
         6. ``CartService.clear_cart(cart)``.
         7. Return created order.
 
-        COD-only mode: we always coerce ``payment_method`` to
-        :attr:`PaymentMethod.COD` and start the order in
-        :attr:`OrderStatus.CONFIRMED` with :attr:`PaymentStatus.PENDING`
-        so vendors can immediately move the items forward in
-        PROCESSING -> SHIPPED -> DELIVERED without waiting for a gateway
-        callback.  The model keeps the full payment-method enum so the
-        gateway flow can be added later without a schema change.
+        Every order starts as ``PENDING_PAYMENT``. A cash order moves on when
+        the vendor accepts it; an online order moves to ``CONFIRMED`` when it
+        is paid, and is cancelled by ``auto_cancel_stale_pending_payments``
+        when it isn't.
         """
         # -- 1. cart & address fetch -----------------------------------
         cart = (
@@ -278,61 +276,42 @@ class OrderService:
         if not items:
             raise ValidationError("Your cart is empty.")
 
-        unavailable = [it for it in items if it.is_unavailable]
-        if unavailable:
-            names = ", ".join(it.product.name for it in unavailable[:3])
-            raise ValidationError(
-                "Some items are out of stock: %s%s" % (
-                    names, "..." if len(unavailable) > 3 else ""
-                )
-            )
-
         try:
             address = ShippingAddress.objects.get(pk=address_id, user=user)
         except ShippingAddress.DoesNotExist as exc:
             raise ValidationError("Shipping address not found.") from exc
 
         # -- 2. lock products & validate stock -------------------------
-        locked_products: dict = {}
-        for it in items:
-            if it.product_id in locked_products:
-                continue
-            product = (
+        # Locked in primary-key order, so two checkouts that share products
+        # can't deadlock. The cart's ``is_unavailable`` flag is ignored: it
+        # may be stale, and the locked rows are the truth.
+        locked_products = {
+            product.pk: product
+            for product in (
                 Product.objects
-                .select_for_update()
-                .get(pk=it.product_id)
+                .select_for_update(of=("self",))
+                .select_related("vendor", "vendor__user")
+                .prefetch_related("images")
+                .filter(pk__in=[it.product_id for it in items])
+                .order_by("pk")
             )
-            if product.status != "ACTIVE" or not product.is_active:
+        }
+        for it in items:
+            product = locked_products.get(it.product_id)
+            if product is None or not product.is_on_sale_to_public:
                 raise ValidationError(
-                    "Product '%s' is no longer available." % product.name
+                    "Product '%s' is no longer available." % it.product.name
                 )
             if product.stock_quantity < it.quantity:
                 raise ValidationError(
                     "Insufficient stock for '%s' (requested %d, available %d)."
                     % (product.name, it.quantity, product.stock_quantity)
                 )
-            locked_products[it.product_id] = product
 
         # -- 3. order header -------------------------------------------
-        # Phase 1 of the redesigned checkout/payment flow: every order
-        # starts life in ``PENDING_PAYMENT`` so the timeline accurately
-        # reflects "the buyer clicked Place Order, but money has not
-        # moved yet". The chosen ``payment_method`` is stamped on the
-        # row and drives the close-out path:
-        #
-        # * COD: vendor collects the cash on delivery and flips the
-        #   parent ``payment_status`` to ``PAID``.
-        # * BKASH / NAGAD / CARD: the customer submits the gateway
-        #   trx id, which ``pay_online`` records and flips to ``PAID``.
-        #
-        # The order moves to ``CONFIRMED`` when the vendor accepts
-        # (item-level transition out of ``OrderItemStatus.CONFIRMED``
-        # is unchanged), so we deliberately do *not* stamp
-        # ``confirmed_at`` here -- that belongs to the vendor's first
-        # accept.
         chosen_method = (payment_method or "").strip().upper() or PaymentMethod.COD
-        if chosen_method not in {m.value for m in PaymentMethod}:
-            chosen_method = PaymentMethod.COD
+        if chosen_method not in PaymentMethod.values:
+            raise ValidationError("Unsupported payment method '%s'." % chosen_method)
         order = Order.objects.create(
             user=user,
             order_number=OrderService.generate_order_number(),
@@ -351,26 +330,14 @@ class OrderService:
             base = product.base_price
             discount = max(Decimal("0.00"), base - effective)
 
-            primary_image = None
-            if hasattr(product, "images"):
-                primary_image = (
-                    product.images.filter(is_active=True, is_primary=True).first()
-                    or product.images.filter(is_active=True).order_by("display_order").first()
-                )
-            image_url = ""
-            if primary_image and getattr(primary_image, "image", None):
-                try:
-                    image_url = primary_image.image.url
-                except ValueError:
-                    image_url = ""
-
+            image = product.primary_image_file
             OrderItem.objects.create(
                 order=order,
                 product=product,
                 vendor=product.vendor,
                 product_name_snapshot=product.name,
                 product_slug_snapshot=product.slug,
-                primary_image_url=image_url,
+                primary_image_url=image.name if image else "",
                 unit_price=effective,
                 discount_snapshot=discount * it.quantity,
                 quantity=it.quantity,
@@ -378,28 +345,12 @@ class OrderService:
             )
             subtotal += effective * it.quantity
 
-            # Atomic stock decrement.  We re-fetch with the row lock we
-            # already hold to avoid the F() race vs. concurrent reads.
             Product.objects.filter(pk=product.pk).update(
                 stock_quantity=F("stock_quantity") - it.quantity,
                 total_sold=F("total_sold") + it.quantity,
             )
 
-        # -- totals
-        # Shipping is a flat fee (FLAT_SHIPPING_FEE) and VAT is
-        # VAT_RATE × subtotal. These rules mirror the frontend cart
-        # store, so the price summary the buyer saw at checkout
-        # matches the price summary that lands on the saved order.
-        # If the cart is empty we still create the order with zero
-        # fees (defensive — shouldn't happen because view guards on
-        # non-empty carts).
-        shipping = FLAT_SHIPPING_FEE if subtotal > 0 else Decimal("0.00")
-        tax = (subtotal * VAT_RATE).quantize(Decimal("0.01"))
-        order.subtotal = subtotal
-        order.shipping_fee = shipping
-        order.tax = tax
-        order.total = subtotal + order.shipping_fee + order.tax - order.discount
-        order.save(update_fields=("subtotal", "shipping_fee", "tax", "total", "updated_at"))
+        OrderService._set_totals(order, subtotal)
 
         # -- 6. clear cart ---------------------------------------------
         CartService.clear_cart(cart)
@@ -409,88 +360,152 @@ class OrderService:
             order.pk, order.order_number, len(items), order.total,
         )
 
+        from apps.orders.tasks import notify_order_placed
+        enqueue(notify_order_placed, str(order.pk))
+
         # -- 7. return -------------------------------------------------
         return order
+
+    # -- shared helpers ------------------------------------------------
+    @staticmethod
+    def _lock_order(order_id) -> Order:
+        """Lock and return the order. Every change to an order starts here."""
+        order = Order.objects.select_for_update().filter(pk=order_id).first()
+        if order is None:
+            raise NotFound("Order not found.")
+        return order
+
+    @staticmethod
+    def _restock(item: OrderItem) -> None:
+        """Put one line's units back on sale."""
+        if item.product_id is None:
+            return
+        Product.all_objects.filter(pk=item.product_id).update(
+            stock_quantity=F("stock_quantity") + item.quantity,
+            total_sold=Greatest(F("total_sold") - item.quantity, 0),
+        )
+
+    @staticmethod
+    def _sync_order_status(order: Order) -> None:
+        """Derive the order's status from its lines and save it.
+
+        An order can hold lines from several vendors, so it only counts as
+        shipped or delivered once every line that wasn't cancelled is.
+        """
+        items = list(order.items.all())
+        open_items = [i for i in items if i.item_status != OrderItemStatus.CANCELLED]
+        statuses = {i.item_status for i in open_items}
+        now = timezone.now()
+
+        if not open_items:
+            new_status = OrderStatus.CANCELLED
+        elif statuses == {OrderItemStatus.DELIVERED}:
+            new_status = OrderStatus.DELIVERED
+            returns = set(
+                ReturnRequest.objects
+                .filter(order_item__in=open_items)
+                .exclude(status=ReturnStatus.REJECTED)
+                .values_list("status", "order_item_id")
+            )
+            if any(state != ReturnStatus.REFUNDED for state, _ in returns):
+                new_status = OrderStatus.RETURN_REQUESTED
+            elif len(returns) == len(open_items):
+                new_status = OrderStatus.RETURNED
+        elif statuses <= {OrderItemStatus.SHIPPED, OrderItemStatus.DELIVERED}:
+            new_status = OrderStatus.SHIPPED
+        elif statuses != {OrderItemStatus.CONFIRMED}:
+            new_status = OrderStatus.PROCESSING
+        else:
+            # No vendor has started yet; payment decides between the two.
+            new_status = order.status
+
+        order.status = new_status
+        progressed = new_status not in {OrderStatus.PENDING_PAYMENT, OrderStatus.CANCELLED}
+        if progressed and order.confirmed_at is None:
+            order.confirmed_at = now
+        if new_status == OrderStatus.CANCELLED and order.cancelled_at is None:
+            order.cancelled_at = now
+        shipped = [i.shipped_at for i in open_items if i.shipped_at]
+        if open_items and len(shipped) == len(open_items) and order.shipped_at is None:
+            order.shipped_at = max(shipped)
+        delivered = [i.delivered_at for i in open_items if i.delivered_at]
+        if open_items and len(delivered) == len(open_items) and order.delivered_at is None:
+            order.delivered_at = max(delivered)
+        order.save(update_fields=(
+            "status", "confirmed_at", "cancelled_at", "shipped_at", "delivered_at", "updated_at",
+        ))
+
+    @staticmethod
+    def _queue_refund_if_paid(order: Order) -> None:
+        """Refund a fully cancelled order, if money was taken for it."""
+        if order.payment_status == PaymentStatus.PAID:
+            from apps.orders.tasks import process_refund_after_cancel
+            enqueue(process_refund_after_cancel, str(order.pk))
+
+    @staticmethod
+    def record_refund(order: Order, amount: Decimal, reference: str) -> None:
+        """Record money sent back to the buyer of a locked, paid order.
+
+        Simulated, like ``pay_online``: a real gateway call belongs here. The
+        payment turns REFUNDED once the buyer keeps nothing from the order; a
+        partial refund leaves it PAID.
+        """
+        order.refunded_amount += amount
+        order.refunded_at = timezone.now()
+        order.refund_reference = reference[:64]
+        if order.status in {OrderStatus.CANCELLED, OrderStatus.RETURNED}:
+            order.payment_status = PaymentStatus.REFUNDED
+        order.save(update_fields=(
+            "refunded_amount", "refunded_at", "refund_reference",
+            "payment_status", "updated_at",
+        ))
+
+    @staticmethod
+    def _set_totals(order: Order, subtotal: Decimal) -> None:
+        """Price the order. ``useCartStore.js`` mirrors these rules."""
+        order.subtotal = subtotal
+        order.shipping_fee = FLAT_SHIPPING_FEE
+        order.tax = (subtotal * VAT_RATE).quantize(Decimal("0.01"))
+        order.total = subtotal + order.shipping_fee + order.tax - order.discount
+        order.save(update_fields=("subtotal", "shipping_fee", "tax", "total", "updated_at"))
+
+    @staticmethod
+    def _settle_cancelled_line(order: Order, item: OrderItem) -> None:
+        """Put the money right after a vendor cancelled one line."""
+        if order.status == OrderStatus.CANCELLED:
+            OrderService._queue_refund_if_paid(order)
+        elif order.payment_status == PaymentStatus.PAID:
+            OrderService.record_refund(
+                order, item.refundable_amount, "RFN-" + secrets.token_hex(4).upper(),
+            )
+        else:
+            # Not paid yet: the buyer simply owes less.
+            remaining = order.items.exclude(item_status=OrderItemStatus.CANCELLED)
+            OrderService._set_totals(order, sum(i.line_total for i in remaining))
 
     # -- cancel --------------------------------------------------------
     @staticmethod
     @transaction.atomic
     def cancel_order(order_id, user) -> Order:
-        """Cancel an order and restore stock.
+        """Cancel a whole order, restore its stock and refund it if paid.
 
-        Phase A of the redesigned order/payment flow tightens cancel
-        rules so the frontend Cancel button mirrors the can_cancel
-        helper: cancellation is allowed only while no item has been
-        handed to the courier.  ``SHIPPED`` and later are final.
-
-        ``user`` must be the buyer (or staff).  Paid online-method
-        orders enqueue a refund via :func:`_queue_refund` (Phase D
-        will wire the actual Celery task; until then the refund field
-        is set to ``REFUND_PENDING`` and a manual reconciliation is
-        left to admin tools).
+        Allowed for the buyer or staff, and only until a vendor starts working
+        on it (see ``CANCELLABLE_ORDER_STATUSES``).
         """
-        order = (
-            Order.objects
-            .select_for_update()
-            .select_related("user")
-            .filter(pk=order_id)
-            .first()
-        )
-        if order is None:
-            raise ValidationError("Order not found.")
+        order = OrderService._lock_order(order_id)
         if order.user_id != user.pk and not (user.is_staff or user.is_superuser):
             raise ValidationError("You cannot cancel this order.")
         if order.status not in CANCELLABLE_ORDER_STATUSES:
             raise ValidationError(
                 "Order cannot be cancelled in status '%s'." % order.status
             )
-        # Defensive second-line check: if any line has already moved
-        # to SHIPPED (vendor handed it to the courier), refuse the
-        # cancel even if the parent status would otherwise allow it.
-        # This catches edge cases where the parent is in PROCESSING
-        # but one item is already in transit.
-        if order.items.filter(item_status=OrderItemStatus.SHIPPED).exists():
-            raise ValidationError(
-                "Order cannot be cancelled because at least one item "
-                "has already been handed to the courier."
-            )
-
-        # Restore stock for every line that still has a product FK.
-        items = list(order.items.select_for_update().all())
-        for item in items:
-            if item.product_id is None:
-                continue
-            Product.objects.filter(pk=item.product_id).update(
-                stock_quantity=F("stock_quantity") + item.quantity,
-                total_sold=F("total_sold") - item.quantity,
-            )
+        # Lines a vendor already cancelled have had their stock restored.
+        for item in order.items.exclude(item_status=OrderItemStatus.CANCELLED):
+            OrderService._restock(item)
             item.item_status = OrderItemStatus.CANCELLED
             item.save(update_fields=("item_status", "updated_at"))
-
-        order.status = OrderStatus.CANCELLED
-        order.cancelled_at = timezone.now()
-        order.save(update_fields=("status", "cancelled_at", "updated_at"))
-
-        # If the order was already paid by an online method, queue a
-        # refund task. COD orders have nothing to return to the buyer,
-        # so they're skipped. The task flips ``payment_status`` to
-        # ``REFUNDED`` once the gateway confirms, and stamps
-        # ``refunded_at`` / ``refund_reference`` for the timeline.
-        if (
-            order.payment_status == PaymentStatus.PAID
-            and order.payment_method in {
-                PaymentMethod.BKASH, PaymentMethod.NAGAD, PaymentMethod.CARD,
-            }
-        ):
-            try:
-                from apps.orders.tasks import process_refund_after_cancel
-                process_refund_after_cancel.delay(order.pk)
-            except Exception:  # pragma: no cover -- broker may be down
-                logger.exception(
-                    "order.cancel refund_enqueue_failed order_id=%s",
-                    order.pk,
-                )
-
+        OrderService._sync_order_status(order)
+        OrderService._queue_refund_if_paid(order)
         logger.info(
             "order.cancel ok order_id=%s order_number=%s",
             order.pk, order.order_number,
@@ -511,54 +526,21 @@ class OrderService:
     @staticmethod
     @transaction.atomic
     def mark_paid(order_id, user) -> Order:
-        """Defensive flip of ``payment_status`` to ``PAID``.
+        """Staff-only: record an online payment by hand, e.g. after an outage.
 
-        Phase A of the redesigned order/payment flow moves the COD
-        authority to the **vendor** (``mark_cod_collected_by_vendor``).
-        This method now only exists for two narrow cases:
-
-        * a staff user patching the row on behalf of a buyer (e.g. ops
-          reconciliation after a gateway outage);
-        * legacy callers that may still be passing non-COD orders in
-          edge states (the guard below makes those fail loudly rather
-          than silently).
-
-        For all normal customer-driven flows the online methods go
-        through :func:`pay_online` and COD goes through the vendor's
-        collect-cod endpoint.
+        Buyers pay through ``pay_online``; cash is recorded by the vendor
+        through ``mark_cod_collected_by_vendor``.
         """
-        order = (
-            Order.objects
-            .select_for_update()
-            .filter(pk=order_id)
-            .first()
-        )
-        if order is None:
-            raise ValidationError("Order not found.")
-        if order.user_id != user.pk and not (user.is_staff or user.is_superuser):
-            raise ValidationError("You cannot update this order.")
+        if not (user.is_staff or user.is_superuser):
+            raise ValidationError("Only staff can record a payment by hand.")
+        order = OrderService._lock_order(order_id)
         if order.payment_method == PaymentMethod.COD:
             raise ValidationError(
-                "COD orders are reconciled by the vendor on delivery; "
-                "this endpoint no longer accepts COD orders."
+                "Cash on delivery is recorded by the vendor when it is collected."
             )
         if order.payment_status == PaymentStatus.PAID:
-            # Idempotent re-click — return current state instead of error.
             return order
-        if order.payment_status != PaymentStatus.PENDING:
-            raise ValidationError(
-                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
-            )
-        # Online-method orders may have been paid via ``pay_online`` on
-        # any of the forward statuses; we don't require ``DELIVERED`` here
-        # because this endpoint is now strictly a defensive fallback for
-        # staff-driven reconciliation, not the customer happy path.
-        OrderService._capture_payment(
-            order,
-            actor_label="staff.mark_paid",
-            actor_id=user.pk,
-        )
-
+        OrderService._capture_payment(order)
         logger.info(
             "order.mark_paid ok order_id=%s order_number=%s user_id=%s",
             order.pk, order.order_number, user.pk,
@@ -573,21 +555,10 @@ class OrderService:
         trx_id: str,
         gateway_ref: str = "",
     ) -> Order:
-        """Simulated online-gateway payment.
+        """Simulated bKash / Nagad / card payment by the buyer.
 
-        Used by the bKash / Nagad / Card payment modal on the order
-        detail page.  Records the customer-supplied transaction id and
-        flips ``payment_status`` to ``PAID`` plus stamps ``paid_at``.
-
-        Guards:
-            * the order must belong to ``user`` (or be staff);
-            * ``payment_method`` must be one of the gateways (any
-              non-COD value);
-            * ``payment_status`` must currently be ``PENDING``;
-            * the order must currently be in ``CONFIRMED`` (or any
-              forward-only vendor state).  A ``PENDING_PAYMENT`` order
-              has not even been placed yet; ``CANCELLED`` orders stay
-              cancelled.
+        There is no gateway behind this: the transaction id is recorded as
+        given. A real integration must verify it with the provider here.
         """
         trx_id = (trx_id or "").strip()
         gateway_ref = (gateway_ref or "").strip()
@@ -595,123 +566,48 @@ class OrderService:
             raise ValidationError(
                 "A transaction id is required to record an online payment."
             )
-
-        order = (
-            Order.objects
-            .select_for_update()
-            .filter(pk=order_id)
-            .first()
-        )
-        if order is None:
-            raise ValidationError("Order not found.")
-        if order.user_id != user.pk and not (user.is_staff or user.is_superuser):
+        order = OrderService._lock_order(order_id)
+        if order.user_id != user.pk:
             raise ValidationError("You cannot update this order.")
         if order.payment_method == PaymentMethod.COD:
-            raise ValidationError(
-                "COD orders are paid in person; use the 'Confirm cash "
-                "received' action after delivery."
-            )
+            raise ValidationError("Cash on delivery orders are paid to the courier.")
         if order.payment_status == PaymentStatus.PAID:
             # Idempotent re-submit (e.g. modal double-click).
             return order
-        if order.payment_status != PaymentStatus.PENDING:
-            raise ValidationError(
-                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
-            )
-        # Online payment is allowed from the moment the order is placed
-        # through to delivery. ``PENDING_PAYMENT`` is now reachable
-        # because ``create_order_from_cart`` no longer auto-promotes COD
-        # orders to ``CONFIRMED`` -- the customer can pay any online
-        # method immediately at checkout.
-        payable_statuses = {
-            OrderStatus.PENDING_PAYMENT,
-            OrderStatus.CONFIRMED,
-            OrderStatus.PROCESSING,
-            OrderStatus.SHIPPED,
-            OrderStatus.OUT_FOR_DELIVERY,
-            OrderStatus.DELIVERED,
-        }
-        if order.status not in payable_statuses:
-            raise ValidationError(
-                "Payment cannot be confirmed while the order is in status '%s'."
-                % order.status
-            )
-
         order.payment_trx_id = trx_id[:64]
-        if gateway_ref:
-            order.payment_gateway_ref = gateway_ref[:128]
-        OrderService._capture_payment(
-            order,
-            actor_label="customer.gateway.pay",
-            actor_id=user.pk,
-        )
-
+        order.payment_gateway_ref = gateway_ref[:128]
+        OrderService._capture_payment(order)
         logger.info(
-            "order.pay_online ok order_id=%s order_number=%s method=%s "
-            "user_id=%s trx_id=%s",
-            order.pk, order.order_number, order.payment_method,
-            user.pk, order.payment_trx_id,
+            "order.pay_online ok order_id=%s order_number=%s method=%s user_id=%s",
+            order.pk, order.order_number, order.payment_method, user.pk,
         )
         return order
 
     @staticmethod
     @transaction.atomic
     def mark_cod_collected_by_vendor(order_id, vendor_profile) -> Order:
-        """Vendor-side COD collection acknowledgement.
+        """Vendor records that the courier collected the cash.
 
-        The vendor (delivering or dispatching the courier) records that
-        the cash actually changed hands.  Functionally equivalent to the
-        customer-side :func:`mark_paid` flip — both write the same
-        ``PAID`` + ``paid_at`` state — so either side of the handshake
-        drives the order to terminal payment.
-
-        Guards:
-            * ``vendor_profile`` must own at least one ``OrderItem`` on
-              the order (otherwise the vendor has no business here);
-            * the order must currently be in ``DELIVERED``;
-            * ``payment_status`` must currently be ``PENDING``.
+        The order must be fully delivered, and the vendor must have delivered
+        at least one of its lines.
         """
-        from apps.accounts.models import VendorProfile  # local import to avoid cycle
-
-        order = (
-            Order.objects
-            .select_for_update()
-            .filter(pk=order_id)
-            .first()
-        )
-        if order is None:
-            raise ValidationError("Order not found.")
+        order = OrderService._lock_order(order_id)
         if order.payment_method != PaymentMethod.COD:
             raise ValidationError(
                 "Only COD orders can be 'collected' on the vendor side."
             )
-        if not isinstance(vendor_profile, VendorProfile):
-            raise ValidationError("A vendor profile is required.")
-        owns_item = order.items.filter(vendor=vendor_profile).exists()
-        if not owns_item and not (
-            vendor_profile.user.is_staff or vendor_profile.user.is_superuser
-        ):
-            raise ValidationError(
-                "You don't have any items on this order."
-            )
+        if not order.items.filter(
+            vendor=vendor_profile, item_status=OrderItemStatus.DELIVERED,
+        ).exists():
+            raise ValidationError("You haven't delivered any items on this order.")
         if order.payment_status == PaymentStatus.PAID:
             return order
-        if order.payment_status != PaymentStatus.PENDING:
+        if order.delivered_at is None:
             raise ValidationError(
-                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
-            )
-        if order.status != OrderStatus.DELIVERED:
-            raise ValidationError(
-                "COD can only be marked collected once the order is "
+                "COD can only be marked collected once the whole order is "
                 "delivered. Current status: '%s'." % order.status
             )
-
-        OrderService._capture_payment(
-            order,
-            actor_label="vendor.cod.collect",
-            actor_id=vendor_profile.user.pk,
-        )
-
+        OrderService._capture_payment(order)
         logger.info(
             "order.cod_collected ok order_id=%s order_number=%s vendor_id=%s",
             order.pk, order.order_number, vendor_profile.pk,
@@ -719,24 +615,24 @@ class OrderService:
         return order
 
     @staticmethod
-    def _capture_payment(order: "Order", actor_label: str, actor_id: int) -> None:
-        """Apply the PAID-state mutation the three pay-actions share.
-
-        Keeping this in one place so the three call-sites
-        (``mark_paid``, ``pay_online``, ``mark_cod_collected_by_vendor``)
-        stay byte-identical on the persisted fields.
-        """
-        order.payment_status = PaymentStatus.PAID
-        order.paid_at = timezone.now()
-        order.save(
-            update_fields=(
-                "payment_status",
-                "paid_at",
-                "payment_trx_id",
-                "payment_gateway_ref",
-                "updated_at",
+    def _capture_payment(order: Order) -> None:
+        """Move a locked order to PAID; the three pay actions share this."""
+        if order.payment_status not in {PaymentStatus.PENDING, PaymentStatus.FAILED}:
+            raise ValidationError(
+                "Payment cannot move from '%s' to 'PAID'." % order.payment_status
             )
-        )
+        if order.status in {OrderStatus.CANCELLED, OrderStatus.RETURNED}:
+            raise ValidationError("This order is closed and can't be paid.")
+        now = timezone.now()
+        order.payment_status = PaymentStatus.PAID
+        order.paid_at = now
+        if order.status == OrderStatus.PENDING_PAYMENT:
+            order.status = OrderStatus.CONFIRMED
+            order.confirmed_at = now
+        order.save(update_fields=(
+            "payment_status", "paid_at", "payment_trx_id", "payment_gateway_ref",
+            "status", "confirmed_at", "updated_at",
+        ))
 
     @staticmethod
     @transaction.atomic
@@ -746,93 +642,74 @@ class OrderService:
         new_status: str,
         tracking_number: str = "",
     ) -> OrderItem:
-        """Vendor-controlled per-item status update.
+        """Move one line forward, or cancel it before work has started.
 
-        Raises ``ValidationError`` on:
-
-        * unknown item id,
-        * item does not belong to this vendor,
-        * ``new_status`` is not in the forward-only flow.
+        Cancelling restores the line's stock and, once nothing is left on the
+        order, cancels and refunds the order itself.
         """
-        item = (
+        order_id = (
             OrderItem.objects
-            .select_for_update()
-            .select_related("order", "vendor")
-            .filter(pk=item_id)
+            .filter(pk=item_id, vendor=vendor_profile)
+            .values_list("order_id", flat=True)
             .first()
         )
-        if item is None:
-            raise ValidationError("Order item not found.")
-        if item.vendor_id != vendor_profile.pk:
-            raise ValidationError("This item does not belong to your store.")
+        if order_id is None:
+            raise NotFound("Order item not found in your store.")
+        # The order first, then its line: the same lock order as cancel_order.
+        order = OrderService._lock_order(order_id)
+        item = OrderItem.objects.select_for_update().get(pk=item_id)
+        item.order = order
 
         current = item.item_status
-        allowed = OrderService._ITEM_STATUS_FLOW.get(current, set())
-        if new_status not in {s.value for s in allowed}:
+        if new_status not in OrderService._ITEM_STATUS_FLOW.get(current, set()):
             raise ValidationError(
                 "Invalid transition: %s -> %s is not allowed."
                 % (current, new_status)
             )
+        awaiting_payment = (
+            order.payment_method != PaymentMethod.COD
+            and order.payment_status != PaymentStatus.PAID
+        )
+        if awaiting_payment and new_status == OrderItemStatus.PROCESSING:
+            raise ValidationError(
+                "This order is still waiting for the customer's online payment."
+            )
 
         now = timezone.now()
         item.item_status = new_status
-
-        # Promote the *parent* order's status to track the vendor's
-        # progress. New orders sit at ``PENDING_PAYMENT`` until the
-        # vendor takes any forward action; the moment they do (item
-        # moves out of the initial CONFIRMED state) the parent flips
-        # to CONFIRMED so the buyer's timeline lights up the
-        # "Vendor accepted" step. Subsequent transitions bump the
-        # parent to PROCESSING / SHIPPED / DELIVERED respectively.
-        parent_updates = []
-        if item.order.status == OrderStatus.PENDING_PAYMENT and new_status in {
-            OrderItemStatus.PROCESSING,
-            OrderItemStatus.SHIPPED,
-            OrderItemStatus.DELIVERED,
-        }:
-            item.order.status = OrderStatus.CONFIRMED
-            item.order.confirmed_at = now
-            parent_updates.extend(("status", "confirmed_at"))
-
         if new_status == OrderItemStatus.SHIPPED:
             item.shipped_at = now
-            item.order.status = OrderStatus.SHIPPED
-            item.order.shipped_at = now
-            if tracking_number:
-                item.order.tracking_number = tracking_number
-            parent_updates.extend(("status", "shipped_at", "tracking_number"))
+            item.tracking_number = (tracking_number or "").strip()
+            if item.tracking_number:
+                order.tracking_number = item.tracking_number
+                order.save(update_fields=("tracking_number", "updated_at"))
         elif new_status == OrderItemStatus.DELIVERED:
             item.delivered_at = now
-            item.order.status = OrderStatus.DELIVERED
-            item.order.delivered_at = now
-            parent_updates.extend(("status", "delivered_at"))
-        elif new_status == OrderItemStatus.PROCESSING and item.order.status == OrderStatus.CONFIRMED:
-            item.order.status = OrderStatus.PROCESSING
-            parent_updates.append("status")
+        item.save(update_fields=(
+            "item_status", "shipped_at", "delivered_at", "tracking_number", "updated_at",
+        ))
+        if new_status == OrderItemStatus.CANCELLED:
+            OrderService._restock(item)
 
-        if parent_updates:
-            item.order.save(update_fields=tuple(set(parent_updates + ["updated_at"])))
-
-        item.save(update_fields=("item_status", "shipped_at", "delivered_at", "updated_at"))
+        OrderService._sync_order_status(order)
+        if new_status == OrderItemStatus.CANCELLED:
+            OrderService._settle_cancelled_line(order, item)
         logger.info(
-            "order.update_item_status ok item_id=%s new=%s",
-            item.pk, new_status,
+            "order.update_item_status ok item_id=%s new=%s order_status=%s",
+            item.pk, new_status, order.status,
         )
         return item
 
     # -- vendor query helpers ------------------------------------------
     @staticmethod
-    def list_for_vendor(vendor_profile, status: str | None = None):
+    def list_for_vendor(vendor_profile):
         """Return ``OrderItem`` rows for a vendor, newest first."""
-        qs = (
+        return (
             OrderItem.objects
             .filter(vendor=vendor_profile)
-            .select_related("order", "order__user", "product")
+            .select_related("order", "order__user", "product", "vendor", "return_request")
             .order_by("-created_at")
         )
-        if status:
-            qs = qs.filter(item_status=status)
-        return qs
 
 
 # ===========================================================================
@@ -861,7 +738,7 @@ class ReturnService:
     # -- number generation ---------------------------------------------
     @staticmethod
     def _today_prefix() -> str:
-        return "RET-" + timezone.now().strftime("%Y%m%d") + "-"
+        return "RET-" + timezone.localdate().strftime("%Y%m%d") + "-"
 
     @staticmethod
     def generate_return_number() -> str:
@@ -893,75 +770,30 @@ class ReturnService:
 
     # -- helpers --------------------------------------------------------
     @staticmethod
-    def _get_request_for_customer(return_id, user) -> ReturnRequest:
-        """Fetch a return request owned by the requesting customer.
+    def _lock_return(return_id, **scope) -> ReturnRequest:
+        """Lock and return a return request, limited to ``scope``.
 
-        Args:
-            return_id: PK of the ``ReturnRequest``.
-            user: The authenticated ``CustomUser``.
-
-        Returns:
-            ``ReturnRequest`` with relations ``order_item``, ``order``
-            and ``customer`` pre-loaded.
-
-        Raises:
-            django.core.exceptions.ValidationError: If no return
-                request matching both ``return_id`` and ``user`` is
-                found (e.g. wrong customer or wrong ID).
+        ``scope`` keeps each caller to their own rows, e.g. ``customer=user``.
+        The order is locked first so refunds and vendor updates can't overlap.
         """
-        try:
-            return ReturnRequest.objects.select_related(
-                "order_item", "order_item__order", "customer",
-            ).get(pk=return_id, customer=user)
-        except ReturnRequest.DoesNotExist as exc:
-            raise ValidationError("Return request not found.") from exc
-
-    @staticmethod
-    def _get_request_for_vendor(return_id, vendor_profile) -> ReturnRequest:
-        """Fetch a return request whose item is sold by the vendor.
-
-        Args:
-            return_id: PK of the ``ReturnRequest``.
-            vendor_profile: ``VendorProfile`` of the authenticated vendor.
-
-        Returns:
-            ``ReturnRequest`` with ``order_item``, vendor and customer
-            relations pre-loaded.
-
-        Raises:
-            django.core.exceptions.ValidationError: If the return does
-                not exist or belongs to a different vendor.
-        """
-        try:
-            return ReturnRequest.objects.select_related(
-                "order_item", "order_item__vendor", "customer",
-            ).get(pk=return_id, order_item__vendor=vendor_profile)
-        except ReturnRequest.DoesNotExist as exc:
-            raise ValidationError(
-                "Return request not found in your store."
-            ) from exc
-
-    @staticmethod
-    def _get_request_for_admin(return_id) -> ReturnRequest:
-        """Fetch any return request by primary key (admin scope).
-
-        Args:
-            return_id: PK of the ``ReturnRequest``.
-
-        Returns:
-            ``ReturnRequest`` with relations ``order_item``, vendor and
-            customer pre-loaded.
-
-        Raises:
-            django.core.exceptions.ValidationError: If no return
-                request matches the given id.
-        """
-        try:
-            return ReturnRequest.objects.select_related(
-                "order_item", "order_item__vendor", "customer",
-            ).get(pk=return_id)
-        except ReturnRequest.DoesNotExist as exc:
-            raise ValidationError("Return request not found.") from exc
+        order_id = (
+            ReturnRequest.objects
+            .filter(pk=return_id, **scope)
+            .values_list("order_item__order_id", flat=True)
+            .first()
+        )
+        if order_id is None:
+            raise NotFound("Return request not found.")
+        order = OrderService._lock_order(order_id)
+        ret = (
+            ReturnRequest.objects
+            .select_for_update(of=("self",))
+            .select_related("order_item", "order_item__vendor", "customer")
+            .prefetch_related("evidence")
+            .get(pk=return_id)
+        )
+        ret.order_item.order = order
+        return ret
 
     # -- 1. initiate (customer) ----------------------------------------
     @staticmethod
@@ -990,19 +822,22 @@ class ReturnService:
         # raises ``FOR UPDATE cannot be applied to the nullable side of
         # an outer join`` because ``OrderItem.product`` is nullable
         # (ON DELETE SET NULL).
+        order_id = (
+            OrderItem.objects
+            .filter(pk=order_item_id, order__user=user)
+            .values_list("order_id", flat=True)
+            .first()
+        )
+        if order_id is None:
+            raise NotFound("Order item not found.")
+        order = OrderService._lock_order(order_id)
         item = (
             OrderItem.objects
             .select_for_update(of=("self",))
-            .select_related("order", "vendor", "product")
-            .filter(pk=order_item_id)
-            .first()
+            .select_related("vendor", "product")
+            .get(pk=order_item_id)
         )
-        if item is None:
-            raise ValidationError("Order item not found.")
-        if item.order.user_id != user.pk:
-            raise ValidationError(
-                "This item does not belong to your account."
-            )
+        item.order = order
         if item.item_status != OrderItemStatus.DELIVERED:
             raise ValidationError(
                 "Only delivered items can be returned (current status: %s)."
@@ -1056,6 +891,9 @@ class ReturnService:
                 "You can upload at most %d evidence images."
                 % MAX_RETURN_EVIDENCE
             )
+        validate_image = ImageValidator(max_size_mb=5)
+        for img in images:
+            validate_image(img)
 
         # -- 4. create header + evidence -------------------------------
         ret = ReturnRequest.objects.create(
@@ -1068,6 +906,7 @@ class ReturnService:
         )
         for img in images:
             ReturnEvidence.objects.create(return_request=ret, image=img)
+        OrderService._sync_order_status(order)
 
         logger.info(
             "return.initiate ok return_id=%s return_number=%s item_id=%s evidence=%d",
@@ -1076,9 +915,7 @@ class ReturnService:
         # Customer-facing email after commit (no mail for rolled-back
         # requests).
         from apps.orders.tasks import notify_return_initiated
-        transaction.on_commit(
-            lambda: notify_return_initiated.delay(ret.pk)
-        )
+        enqueue(notify_return_initiated, str(ret.pk))
         return ret
 
     # -- 2. approve (vendor) -------------------------------------------
@@ -1103,7 +940,9 @@ class ReturnService:
             ValidationError: If the return is not visible to this
                 vendor, or its current status is not ``PENDING``.
         """
-        ret = ReturnService._get_request_for_vendor(return_id, vendor_profile)
+        ret = ReturnService._lock_return(
+            return_id, order_item__vendor=vendor_profile,
+        )
         if ret.status != ReturnStatus.PENDING:
             raise ValidationError(
                 "Only PENDING returns can be approved (current: %s)."
@@ -1119,9 +958,7 @@ class ReturnService:
         ))
         logger.info("return.approve ok return_id=%s", ret.pk)
         from apps.orders.tasks import notify_return_approved
-        transaction.on_commit(
-            lambda: notify_return_approved.delay(ret.pk)
-        )
+        enqueue(notify_return_approved, str(ret.pk))
         return ret
 
     # -- 3. reject (vendor) --------------------------------------------
@@ -1155,7 +992,9 @@ class ReturnService:
                 vendor, its current status is not ``PENDING``, or
                 ``reason`` is shorter than 5 characters.
         """
-        ret = ReturnService._get_request_for_vendor(return_id, vendor_profile)
+        ret = ReturnService._lock_return(
+            return_id, order_item__vendor=vendor_profile,
+        )
         if ret.status != ReturnStatus.PENDING:
             raise ValidationError(
                 "Only PENDING returns can be rejected (current: %s)."
@@ -1176,11 +1015,11 @@ class ReturnService:
             "status", "rejected_at", "rejection_reason",
             "vendor_notes", "updated_at",
         ))
+        # Without an open return the order goes back to DELIVERED.
+        OrderService._sync_order_status(ret.order_item.order)
         logger.info("return.reject ok return_id=%s", ret.pk)
         from apps.orders.tasks import notify_return_rejected
-        transaction.on_commit(
-            lambda: notify_return_rejected.delay(ret.pk)
-        )
+        enqueue(notify_return_rejected, str(ret.pk))
         return ret
 
     # -- 4. ship back (customer) ---------------------------------------
@@ -1208,7 +1047,7 @@ class ReturnService:
                 user, its current status is not ``APPROVED``, or the
                 tracking number is too short.
         """
-        ret = ReturnService._get_request_for_customer(return_id, user)
+        ret = ReturnService._lock_return(return_id, customer=user)
         if ret.status != ReturnStatus.APPROVED:
             raise ValidationError(
                 "Returns can only be shipped back after vendor approval "
@@ -1229,9 +1068,7 @@ class ReturnService:
         ))
         logger.info("return.ship_back ok return_id=%s tn=%s", ret.pk, tn)
         from apps.orders.tasks import notify_return_shipped_back
-        transaction.on_commit(
-            lambda: notify_return_shipped_back.delay(ret.pk)
-        )
+        enqueue(notify_return_shipped_back, str(ret.pk))
         return ret
 
     # -- 5. mark received (vendor) -------------------------------------
@@ -1258,7 +1095,9 @@ class ReturnService:
                 vendor, or its current status is not
                 ``SHIPPED_BACK``.
         """
-        ret = ReturnService._get_request_for_vendor(return_id, vendor_profile)
+        ret = ReturnService._lock_return(
+            return_id, order_item__vendor=vendor_profile,
+        )
         if ret.status != ReturnStatus.SHIPPED_BACK:
             raise ValidationError(
                 "Only SHIPPED_BACK returns can be marked received "
@@ -1274,128 +1113,7 @@ class ReturnService:
         ))
         logger.info("return.mark_received ok return_id=%s", ret.pk)
         from apps.orders.tasks import notify_return_received
-        transaction.on_commit(
-            lambda: notify_return_received.delay(ret.pk)
-        )
-        return ret
-
-    # -- 6. process refund (admin) -------------------------------------
-    @staticmethod
-    @transaction.atomic
-    def process_refund(admin_user, return_id, *, admin_notes: str = "") -> ReturnRequest:
-        """Admin initiates the refund after the vendor received the item.
-
-        Only valid from :attr:`ReturnStatus.RECEIVED`. Sets
-        ``refund_initiated_at`` and stores ``admin_notes`` when
-        provided.
-
-        Args:
-            admin_user: The :class:`CustomUser` performing the action
-                (must be staff/admin).
-            return_id: Primary key of the target :class:`ReturnRequest`.
-            admin_notes: Optional free-text notes from the admin.
-
-        Returns:
-            The :class:`ReturnRequest` instance with status
-            ``REFUND_INITIATED`` (refreshed).
-
-        Raises:
-            ValidationError: If the return is not found, or its
-                current status is not ``RECEIVED``.
-        """
-        ret = ReturnService._get_request_for_admin(return_id)
-        if ret.status != ReturnStatus.RECEIVED:
-            raise ValidationError(
-                "Refund can only be processed after the vendor receives the "
-                "item (current: %s)." % ret.status
-            )
-        now = timezone.now()
-        ret.status = ReturnStatus.REFUND_INITIATED
-        ret.refund_initiated_at = now
-        if admin_notes:
-            ret.admin_notes = admin_notes
-        ret.save(update_fields=(
-            "status", "refund_initiated_at", "admin_notes", "updated_at",
-        ))
-        logger.info(
-            "return.process_refund ok return_id=%s by_admin=%s",
-            ret.pk, getattr(admin_user, "pk", None),
-        )
-        return ret
-
-    # -- 7. confirm refund (admin) -------------------------------------
-    @staticmethod
-    @transaction.atomic
-    def confirm_refund(admin_user, return_id, *, admin_notes: str = "") -> ReturnRequest:
-        """Admin confirms the refund has cleared and closes the return.
-
-        Only valid from :attr:`ReturnStatus.REFUND_INITIATED`. Also
-        flips the parent order's ``payment_status`` to ``REFUNDED`` and
-        ``status`` to ``RETURNED`` so the order surface reflects the
-        refund in the buyer's history.
-
-        Args:
-            admin_user: The :class:`CustomUser` performing the action
-                (must be staff/admin).
-            return_id: Primary key of the target :class:`ReturnRequest`.
-            admin_notes: Optional free-text notes from the admin.
-
-        Returns:
-            The :class:`ReturnRequest` instance with status
-            ``REFUNDED`` (refreshed).
-
-        Raises:
-            ValidationError: If the return is not found, or its
-                current status is not ``REFUND_INITIATED``.
-        """
-        ret = ReturnService._get_request_for_admin(return_id)
-        if ret.status != ReturnStatus.REFUND_INITIATED:
-            raise ValidationError(
-                "Refund can only be confirmed after it has been initiated "
-                "(current: %s)." % ret.status
-            )
-        now = timezone.now()
-        ret.status = ReturnStatus.REFUNDED
-        ret.refunded_at = now
-        # Mark the parent order's payment_status = REFUNDED so the order
-        # surfaces the refund in the buyer's history.  Per spec §4 we
-        # already have a REFUNDED enum on Order; we only flip the parent
-        # when every line is closed -- but for a single-item return we
-        # flip immediately.
-        item = ret.order_item
-        if item is not None and item.order_id is not None:
-            order = item.order
-            # Phase D — refund gate: only flip the parent order's
-            # payment_status when the customer actually paid for it.
-            # A COD return (or any other never-paid order) still closes
-            # the return normally; we just don't claim money moved.
-            if order.payment_status == PaymentStatus.PAID:
-                order.payment_status = PaymentStatus.REFUNDED
-                order.refunded_at = now
-                if not order.refund_reference:
-                    order.refund_reference = (
-                        f"RF-{ret.return_number}-{ret.pk}"
-                    )
-            order.status = OrderStatus.RETURNED
-            order.save(update_fields=(
-                "payment_status", "refunded_at", "refund_reference",
-                "status", "updated_at",
-            ))
-        if admin_notes:
-            ret.admin_notes = admin_notes
-        ret.save(update_fields=(
-            "status", "refunded_at", "admin_notes", "updated_at",
-        ))
-        # Customer-facing email — fires only after the surrounding
-        # ``@transaction.atomic`` commits so the buyer doesn't get a
-        # "refund processed" mail for a refund that was rolled back.
-        transaction.on_commit(
-            lambda: notify_return_refunded.delay(ret.pk)
-        )
-        logger.info(
-            "return.confirm_refund ok return_id=%s by_admin=%s",
-            ret.pk, getattr(admin_user, "pk", None),
-        )
+        enqueue(notify_return_received, str(ret.pk))
         return ret
 
     # -- read-side helpers ---------------------------------------------
@@ -1416,7 +1134,7 @@ class ReturnService:
             .filter(customer=user)
             .select_related(
                 "order_item", "order_item__order",
-                "order_item__vendor", "order_item__product",
+                "order_item__vendor", "customer",
             )
             .prefetch_related("evidence")
             .order_by("-created_at")
@@ -1440,7 +1158,7 @@ class ReturnService:
             .filter(order_item__vendor=vendor_profile)
             .select_related(
                 "order_item", "order_item__order",
-                "order_item__product", "customer",
+                "order_item__vendor", "customer",
             )
             .prefetch_related("evidence")
             .order_by("-created_at")
@@ -1512,84 +1230,53 @@ class OrderAdminService:
     def list_orders(
         *,
         status: str = "",
-        date_from: str = "",
-        date_to: str = "",
-        vendor: str = "",
+        date_from=None,
+        date_to=None,
+        vendor=None,
         search: str = "",
         ordering: str = "-created_at",
     ):
         """Return an admin-scoped queryset of :class:`Order`.
 
         * ``status`` must be a valid :class:`OrderStatus` value or empty.
-        * ``date_from`` / ``date_to`` are ISO-8601 date strings
-          (``YYYY-MM-DD``); invalid dates raise ``ValueError`` which the
-          view maps to ``validation_error``.
-        * ``vendor`` is a :class:`VendorProfile` UUID; filtered via
-          ``items__vendor_id`` so the order must contain at least one
-          line item from that vendor.
-        * ``search`` matches against ``order_number`` and the customer's
-          email (case-insensitive).
+        * ``date_from`` / ``date_to`` are ``date`` objects, both inclusive.
+        * ``vendor`` is a :class:`VendorProfile` id; the order must hold at
+          least one line from that vendor.
+        * ``search`` matches the order number and the customer's email.
         """
-        from datetime import datetime
-
-        from apps.orders.models import Order, OrderStatus
-
-        qs = Order.all_objects.select_related("user").prefetch_related("items")
-
+        qs = Order.all_objects.select_related("user").prefetch_related(*ORDER_PREFETCH)
         if status:
-            valid = {choice.value for choice in OrderStatus}
-            if status not in valid:
+            if status not in OrderStatus.values:
                 raise ValueError("Unknown status: %s" % status)
             qs = qs.filter(status=status)
-
         if date_from:
-            try:
-                dt = datetime.strptime(date_from, "%Y-%m-%d")
-            except ValueError as exc:
-                raise ValueError("date_from must be YYYY-MM-DD") from exc
-            qs = qs.filter(created_at__date__gte=dt.date())
-
+            qs = qs.filter(created_at__date__gte=date_from)
         if date_to:
-            try:
-                dt = datetime.strptime(date_to, "%Y-%m-%d")
-            except ValueError as exc:
-                raise ValueError("date_to must be YYYY-MM-DD") from exc
-            qs = qs.filter(created_at__date__lte=dt.date())
-
+            qs = qs.filter(created_at__date__lte=date_to)
         if vendor:
-            qs = qs.filter(items__vendor_id=vendor).distinct()
+            qs = qs.filter(
+                Exists(OrderItem.objects.filter(order=OuterRef("pk"), vendor_id=vendor))
+            )
+        term = search.strip()
+        if term:
+            qs = qs.filter(
+                Q(order_number__icontains=term) | Q(user__email__icontains=term)
+            )
 
-        if search:
-            term = search.strip()
-            if term:
-                qs = qs.filter(
-                    models_q(order_number__icontains=term)
-                    | models_q(user__email__icontains=term)
-                )
-
-        # Defensive ordering: only allow orderings on indexed fields.
-        allowed = {
-            "created_at", "-created_at",
-            "total", "-total",
-            "status", "-status",
-            "order_number", "-order_number",
-        }
-        if ordering in allowed:
-            qs = qs.order_by(ordering)
-        else:
-            qs = qs.order_by("-created_at")
-
-        return qs
+        # Only allow orderings on known fields.
+        allowed = {"created_at", "total", "status", "order_number"}
+        if ordering.removeprefix("-") not in allowed:
+            ordering = "-created_at"
+        return qs.order_by(ordering, "-pk")
 
     @staticmethod
     def get_order_by_number(order_number: str):
         """Fetch an :class:`Order` by its human-facing order number."""
-        from apps.orders.models import Order
         try:
             return (
                 Order.all_objects
                 .select_related("user")
-                .prefetch_related("items", "items__product")
+                .prefetch_related(*ORDER_PREFETCH)
                 .get(order_number=order_number)
             )
         except Order.DoesNotExist as exc:
@@ -1601,159 +1288,79 @@ class OrderAdminService:
             ) from exc
 
 
-def models_q(*args, **kwargs):
-    """Re-export ``Q`` for use in module-level service helpers."""
-    from django.db.models import Q
-    return Q(*args, **kwargs)
-
-
 # ====================================================================
 # ReturnAdminService — Module 9 admin override of return flow
 # ====================================================================
 class ReturnAdminServiceError(OrderAdminServiceError):
-    """Typed error for admin return operations. Aliases
-    :class:`OrderAdminServiceError` so the existing admin views'
+    """Typed error for admin return operations. Subclasses
+    :class:`OrderAdminServiceError` so the admin views'
     ``except OrderAdminServiceError`` clauses catch it too."""
 
 
 class ReturnAdminService:
-    """Admin-side return workflow (Module 9).
+    """The two refund steps, which only admins may take.
 
-    Two actions live here that are NOT exposed to vendors:
-
-    * ``process_refund`` — admin marks the refund as initiated
-      (status ``REFUND_INITIATED``). Used when the admin must push a
-      refund through the gateway manually because the vendor-side
-      flow is stuck.
-    * ``confirm_refund`` — admin confirms the refund has cleared
-      (status ``REFUNDED``).
-
-    Both actions only run for returns that have at least reached
-    ``RECEIVED``. Anything earlier in the lifecycle is the vendor's
-    job — admin override is refused with ``invalid_status``.
+    ``process_refund`` starts the refund once the vendor has received the
+    item, and ``confirm_refund`` closes the return when the money is sent.
     """
-
-    @staticmethod
-    def _get(return_id) -> ReturnRequest:
-        """Fetch a return request including soft-deleted rows.
-
-        Admin helper — uses ``all_objects`` so a previously soft-deleted
-        request can still be inspected for moderation history.
-
-        Args:
-            return_id: PK of the ``ReturnRequest``.
-
-        Returns:
-            ``ReturnRequest`` with all relevant relations pre-loaded.
-
-        Raises:
-            ReturnAdminServiceError: With ``code="not_found"`` if no
-                return exists for ``return_id``.
-        """
-        try:
-            return (
-                ReturnRequest.all_objects
-                .select_related(
-                    "order_item", "order_item__order",
-                    "order_item__vendor", "customer",
-                )
-                .get(pk=return_id)
-            )
-        except ReturnRequest.DoesNotExist as exc:
-            raise ReturnAdminServiceError(
-                "not_found",
-                "Return request not found.",
-                fields={"return_id": "No return with that id."},
-                http_status=404,
-            ) from exc
 
     @staticmethod
     @transaction.atomic
     def process_refund(*, actor, return_id, admin_notes: str = "") -> ReturnRequest:
-        """Admin override: initiate a refund for a vendor-side return.
-
-        Valid from :attr:`ReturnStatus.RECEIVED` (transitions to
-        :attr:`ReturnStatus.REFUND_INITIATED`) or idempotent when the
-        return is already in :attr:`ReturnStatus.REFUND_INITIATED`.
-
-        Args:
-            actor: The :class:`CustomUser` performing the action
-                (must be admin).
-            return_id: Primary key of the target :class:`ReturnRequest`.
-            admin_notes: Optional free-text notes from the admin.
-
-        Returns:
-            The :class:`ReturnRequest` instance with status
-            ``REFUND_INITIATED`` (refreshed).
-
-        Raises:
-            ReturnAdminServiceError: If the return is not found
-                (``code='not_found'``, ``http_status=404``), or its
-                current status is neither ``RECEIVED`` nor
-                ``REFUND_INITIATED`` (``code='invalid_status'``,
-                ``http_status=400``).
-        """
-        ret = ReturnAdminService._get(return_id)
-        if ret.status not in {ReturnStatus.RECEIVED, ReturnStatus.REFUND_INITIATED}:
+        """RECEIVED -> REFUND_INITIATED. Repeating it changes nothing."""
+        ret = ReturnService._lock_return(return_id)
+        if ret.status == ReturnStatus.REFUND_INITIATED:
+            return ret
+        if ret.status != ReturnStatus.RECEIVED:
             raise ReturnAdminServiceError(
                 "invalid_status",
                 "Refund can only be processed once the return has been received.",
-                http_status=400,
             )
-        if ret.status == ReturnStatus.REFUND_INITIATED:
-            return ret
         ret.status = ReturnStatus.REFUND_INITIATED
         ret.refund_initiated_at = timezone.now()
         if admin_notes:
             ret.admin_notes = admin_notes
         ret.save(update_fields=[
-            "status", "refund_initiated_at",
-            "admin_notes", "updated_at",
+            "status", "refund_initiated_at", "admin_notes", "updated_at",
         ])
-        logger.info(
-            "return.process_refund id=%s admin=%s", ret.pk, getattr(actor, "pk", None),
+        log_action(
+            actor=actor, action="return.process_refund", target=ret, reason=admin_notes,
         )
         return ret
 
     @staticmethod
     @transaction.atomic
     def confirm_refund(*, actor, return_id, admin_notes: str = "") -> ReturnRequest:
-        """Admin override: confirm a refund has cleared.
+        """REFUND_INITIATED -> REFUNDED, then update the order and email the buyer.
 
-        Only valid from :attr:`ReturnStatus.REFUND_INITIATED`.
-
-        Args:
-            actor: The :class:`CustomUser` performing the action
-                (must be admin).
-            return_id: Primary key of the target :class:`ReturnRequest`.
-            admin_notes: Optional free-text notes from the admin.
-
-        Returns:
-            The :class:`ReturnRequest` instance with status
-            ``REFUNDED`` (refreshed).
-
-        Raises:
-            ReturnAdminServiceError: If the return is not found
-                (``code='not_found'``, ``http_status=404``), or its
-                current status is not ``REFUND_INITIATED``
-                (``code='invalid_status'``, ``http_status=400``).
+        The order's payment only becomes REFUNDED once every line that was
+        delivered has been refunded; a partial refund leaves it PAID. If the
+        order was never paid, the return closes without claiming a refund.
         """
-        ret = ReturnAdminService._get(return_id)
+        ret = ReturnService._lock_return(return_id)
         if ret.status != ReturnStatus.REFUND_INITIATED:
             raise ReturnAdminServiceError(
                 "invalid_status",
                 "Refund must be initiated before it can be confirmed.",
-                http_status=400,
             )
+        order = ret.order_item.order
+        paid = order.payment_status == PaymentStatus.PAID
         ret.status = ReturnStatus.REFUNDED
         ret.refunded_at = timezone.now()
+        ret.refund_amount = ret.order_item.refundable_amount if paid else None
         if admin_notes:
             ret.admin_notes = admin_notes
         ret.save(update_fields=[
-            "status", "refunded_at",
-            "admin_notes", "updated_at",
+            "status", "refunded_at", "refund_amount", "admin_notes", "updated_at",
         ])
-        logger.info(
-            "return.confirm_refund id=%s admin=%s", ret.pk, getattr(actor, "pk", None),
+        OrderService._sync_order_status(order)
+        if paid:
+            OrderService.record_refund(order, ret.refund_amount, "RF-" + ret.return_number)
+
+        log_action(
+            actor=actor, action="return.confirm_refund", target=ret, reason=admin_notes,
+            metadata={"refund_amount": ret.refund_amount},
         )
+        from apps.orders.tasks import notify_return_refunded
+        enqueue(notify_return_refunded, str(ret.pk))
         return ret

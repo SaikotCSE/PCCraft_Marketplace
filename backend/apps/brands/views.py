@@ -7,91 +7,60 @@ Endpoint summary (mounted under ``/api/v1/brands/``):
 * ``GET    /{slug}/``    — public; single brand detail.
 * ``PATCH  /{slug}/``    — admin only.
 * ``DELETE /{slug}/``    — admin only; soft delete (refuses if products reference).
+
+The writes are those of ``/api/v1/admin/brands/``.
 """
 from __future__ import annotations
 
-import logging
-
+from django.db.models import Count
 from rest_framework import status
-from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
-from rest_framework.views import APIView
 
+from apps.brands.admin_views import AdminBrandCollectionView, AdminBrandDetailView
 from apps.brands.models import Brand
-from apps.brands.serializers import (
-    BrandDetailSerializer,
-    BrandListSerializer,
-    BrandWriteSerializer,
-)
-from apps.brands.services import BrandService, BrandServiceError
+from apps.brands.serializers import BrandDetailSerializer, BrandListSerializer
 from apps.common.response import api_response
-
-logger = logging.getLogger(__name__)
-
-
-def _error_response(exc: BrandServiceError) -> Response:
-    code_to_status = {
-        "duplicate_slug": status.HTTP_409_CONFLICT,
-        "has_products": status.HTTP_409_CONFLICT,
-    }
-    status_code = code_to_status.get(exc.code, status.HTTP_400_BAD_REQUEST)
-    return api_response(
-        status=status_code,
-        error={"code": exc.code, "message": exc.message, "fields": exc.fields or {}},
-    )
+from apps.products.models import Product
 
 
 # ====================================================================
 # Collection
 # ====================================================================
-class BrandCollectionView(APIView):
+class BrandCollectionView(AdminBrandCollectionView):
     """``GET /`` public; ``POST /`` admin only."""
 
     def get_permissions(self):
-        if self.request.method == "POST":
-            return [IsAdminUser()]
-        return [AllowAny()]
+        return [AllowAny()] if self.request.method == "GET" else super().get_permissions()
 
     def get(self, request: Request) -> Response:
-        qs = Brand.objects.all().order_by("created_at")
+        qs = Brand.objects.order_by("display_order", "name")
         if request.query_params.get("featured", "").lower() in {"1", "true", "yes"}:
             qs = qs.filter(is_featured=True)
-        data = BrandListSerializer(qs, many=True).data
+        counts = dict(
+            Product.objects.public()
+            .order_by()
+            .values("brand_id")
+            .annotate(n=Count("pk"))
+            .values_list("brand_id", "n")
+        )
+        brands = list(qs)
+        for brand in brands:
+            brand.product_count = counts.get(brand.pk, 0)
+        data = BrandListSerializer(brands, many=True, context={"request": request}).data
         return api_response(data=data, status=status.HTTP_200_OK)
 
-    def post(self, request: Request) -> Response:
-        serializer = BrandWriteSerializer(data=request.data)
-        if not serializer.is_valid():
-            return api_response(
-                status=status.HTTP_400_BAD_REQUEST,
-                error={
-                    "code": "validation_error",
-                    "message": "One or more fields failed validation.",
-                    "fields": serializer.errors,
-                },
-            )
-        try:
-            brand = BrandService.create(dict(serializer.validated_data))
-        except BrandServiceError as exc:
-            return _error_response(exc)
-        logger.info("brands.create ok brand_id=%s", brand.pk)
-        return api_response(
-            data=BrandDetailSerializer(brand).data,
-            status=status.HTTP_201_CREATED,
-        )
 
 
 # ====================================================================
 # Detail
 # ====================================================================
-class BrandDetailView(APIView):
-    """``GET / PATCH / DELETE /api/v1/brands/{slug}/``."""
+class BrandDetailView(AdminBrandDetailView):
+    """``GET /api/v1/brands/{slug}/`` public; ``PATCH``, ``DELETE`` admin only."""
 
     def get_permissions(self):
-        if self.request.method == "GET":
-            return [AllowAny()]
-        return [IsAdminUser()]
+        return [AllowAny()] if self.request.method == "GET" else super().get_permissions()
 
     def get(self, request: Request, slug: str) -> Response:
         try:
@@ -102,52 +71,6 @@ class BrandDetailView(APIView):
                 error={"code": "not_found", "message": "Brand not found."},
             )
         return api_response(
-            data=BrandDetailSerializer(brand).data,
-            status=status.HTTP_200_OK,
-        )
-
-    def patch(self, request: Request, slug: str) -> Response:
-        try:
-            brand = Brand.objects.get(slug=slug)
-        except Brand.DoesNotExist:
-            return api_response(
-                status=status.HTTP_404_NOT_FOUND,
-                error={"code": "not_found", "message": "Brand not found."},
-            )
-        serializer = BrandWriteSerializer(brand, data=request.data, partial=True)
-        if not serializer.is_valid():
-            return api_response(
-                status=status.HTTP_400_BAD_REQUEST,
-                error={
-                    "code": "validation_error",
-                    "message": "One or more fields failed validation.",
-                    "fields": serializer.errors,
-                },
-            )
-        try:
-            brand = BrandService.update(brand, serializer.validated_data)
-        except BrandServiceError as exc:
-            return _error_response(exc)
-        logger.info("brands.update ok brand_id=%s", brand.pk)
-        return api_response(
-            data=BrandDetailSerializer(brand).data,
-            status=status.HTTP_200_OK,
-        )
-
-    def delete(self, request: Request, slug: str) -> Response:
-        try:
-            brand = Brand.objects.get(slug=slug)
-        except Brand.DoesNotExist:
-            return api_response(
-                status=status.HTTP_404_NOT_FOUND,
-                error={"code": "not_found", "message": "Brand not found."},
-            )
-        try:
-            BrandService.soft_delete(brand)
-        except BrandServiceError as exc:
-            return _error_response(exc)
-        logger.info("brands.soft_delete ok brand_id=%s", brand.pk)
-        return api_response(
-            data={"message": "Brand deleted.", "id": str(brand.id)},
+            data=BrandDetailSerializer(brand, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )

@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from django.db import connection
-from django.http import JsonResponse
+from django.http import FileResponse, Http404, JsonResponse
 from django.utils import timezone
+from django.utils.decorators import method_decorator
+from django.views import View
+from django.views.decorators.csp import csp_override
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from apps.common.response import APIResponse
+from apps.common.storage import name_from_link, private_storage
 
 
 class PingView(APIView):
@@ -43,8 +47,28 @@ class HealthCheckView(APIView):
                 "status": "ok" if db_ok else "degraded",
                 "db": "ok" if db_ok else "down",
                 "now": timezone.now().isoformat(),
-            }
+            },
+            # Load balancers and container health checks look at this only.
+            status=200 if db_ok else 503,
         )
+
+
+@method_decorator(csp_override({}), name="dispatch")  # browsers' PDF viewers trip over it
+class PrivateFileView(View):
+    """``GET /api/v1/common/files/<token>/`` -- a file from the private storage.
+
+    The link itself is the permission: only an answer to somebody who may see
+    the file contains one, and it stops working after an hour or two.
+    """
+
+    def get(self, request, token):
+        name = name_from_link(token)
+        storage = private_storage()
+        if name is None or not storage.exists(name):
+            raise Http404
+        response = FileResponse(storage.open(name))
+        response["Cache-Control"] = "private, max-age=3600"
+        return response
 
 
 # ---------------------------------------------------------------------------

@@ -54,7 +54,7 @@ const TONE_STYLES = {
   error: {
     dot: 'bg-red-500',
     row: 'border-red-500/40 bg-red-500/10',
-    chip: 'bg-red-500/20 text-red-700',
+    chip: 'bg-red-500/15 text-red-800',
     icon: 'text-red-500',
   },
   info: {
@@ -81,15 +81,15 @@ export function summariseResults(results) {
 }
 
 /**
- * Group results by their (category_a, category_b) pair. Returns an
- * array of groups sorted by the worst severity first.
+ * Group results by the two categories they are about, whichever comes first
+ * in the rule. Returns an array of groups sorted by the worst severity first.
  *
  * @param {Array<object>} results
  */
 function groupByCategoryPair(results) {
   const map = new Map();
   for (const r of results || []) {
-    const key = `${r.category_a || '?'}↔${r.category_b || '?'}`;
+    const key = [r.category_a || '?', r.category_b || '?'].sort().join('↔');
     if (!map.has(key)) {
       map.set(key, {
         key,
@@ -134,17 +134,10 @@ const CompatibilityReport = ({
   const groups = useMemo(() => groupByCategoryPair(results), [results]);
   const counts = useMemo(() => summariseResults(results), [results]);
 
-  // Auto-expand groups that contain an issue; collapse OK-only groups.
-  const [expanded, setExpanded] = useState(() => {
-    const init = {};
-    for (const g of groupByCategoryPair(results)) {
-      init[g.key] = g.worstRank <= SEVERITY_RANK.WARNING;
-    }
-    return init;
-  });
-
-  const toggle = (key) =>
-    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  // Groups with an issue start open, the others closed. What the reader
+  // clicked goes before that.
+  const [toggled, setToggled] = useState({});
+  const isExpanded = (group) => toggled[group.key] ?? group.worstRank <= SEVERITY_RANK.WARNING;
 
   if (loading && (!results || results.length === 0)) {
     return (
@@ -275,7 +268,7 @@ const CompatibilityReport = ({
           const meta = STATUS_META[worstRow.status] || STATUS_META.INFO;
           const tone = TONE_STYLES[meta.tone];
           const Icon = meta.Icon;
-          const isOpen = !!expanded[group.key];
+          const isOpen = isExpanded(group);
 
           return (
             <li
@@ -287,7 +280,7 @@ const CompatibilityReport = ({
             >
               <button
                 type="button"
-                onClick={() => toggle(group.key)}
+                onClick={() => setToggled((prev) => ({ ...prev, [group.key]: !isOpen }))}
                 aria-expanded={isOpen}
                 className="flex w-full items-center gap-2 px-3 py-2 text-left"
               >
@@ -312,7 +305,7 @@ const CompatibilityReport = ({
                 >
                   {meta.label}
                   {group.rows.length > 1 && (
-                    <span className="ml-1 opacity-70">· {group.rows.length}</span>
+                    <span className="ml-1">· {group.rows.length}</span>
                   )}
                 </span>
                 <ChevronDown
@@ -343,16 +336,9 @@ const CompatibilityReport = ({
                           aria-hidden="true"
                         />
                         <div className="min-w-0 flex-1">
-                          {row.rule_name && (
-                            <div className="text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
-                              {row.rule_name}
-                            </div>
-                          )}
-                          {row.message && (
-                            <p className="mt-0.5 text-xs leading-snug text-text-primary">
-                              {row.message}
-                            </p>
-                          )}
+                          <p className="text-xs leading-snug text-text-primary">
+                            {row.message || row.rule_name}
+                          </p>
                         </div>
                       </li>
                     );

@@ -1,5 +1,5 @@
 """``python manage.py seed_vendor_products`` -- seed product listings for a
-specific vendor (defaults to ``saikot.emon15@gmail.com``) with realistic
+specific vendor (by default the first one ``seed_data`` creates) with realistic
 catalog data + generated placeholder images.
 
 Designed for Module 13 / demo / staging use. Never touches the global
@@ -23,7 +23,7 @@ Usage
 ::
 
     python manage.py seed_vendor_products
-    python manage.py seed_vendor_products --email saikot.emon15@gmail.com
+    python manage.py seed_vendor_products --email store@example.com
     python manage.py seed_vendor_products --batch cpu,gpu,motherboard
     python manage.py seed_vendor_products --dry-run
 """
@@ -31,13 +31,13 @@ from __future__ import annotations
 
 import hashlib
 import io
-import os
 import random
 import re
 import ssl
 import time
 import urllib.parse
 import urllib.request
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
@@ -47,7 +47,6 @@ from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils.text import slugify
-
 from PIL import Image, ImageDraw, ImageFilter
 
 from apps.accounts.models import VendorProfile
@@ -57,6 +56,24 @@ from apps.products.models import Product, ProductImage, ProductStatus
 from apps.products.services import ProductService
 
 User = get_user_model()
+
+DEFAULT_EMAIL = "contact@technovabd.com"  # seeded by ``seed_data``
+
+BDT_PER_USD = 120
+"""The catalog below lists US prices; the shop sells in taka."""
+
+# Brands whose name isn't simply their slug in title case.
+BRAND_NAMES = {
+    "amd": "AMD", "asrock": "ASRock", "asus": "ASUS", "be-quiet": "be quiet!",
+    "benq": "BenQ", "cablemod": "CableMod", "evga": "EVGA", "gskill": "G.Skill",
+    "hyperx": "HyperX", "lg": "LG", "msi": "MSI", "nvidia": "NVIDIA", "nzxt": "NZXT",
+    "steelseries": "SteelSeries", "teamgroup": "TEAMGROUP", "tp-link": "TP-Link",
+}
+
+
+def _taka(usd: Decimal) -> Decimal:
+    """Convert a US price, rounded to the nearest 100 taka."""
+    return (usd * BDT_PER_USD / 100).quantize(Decimal("1")) * 100
 
 
 # ===========================================================================
@@ -78,7 +95,7 @@ CATALOG: list[dict] = [
             "socket": "LGA1700", "cores": 24, "threads": 32,
             "base_clock_ghz": 3.2, "boost_clock_ghz": 6.0,
             "tdp_w": 125, "architecture": "Raptor Lake Refresh",
-            "igpu": "Intel UHD Graphics 770",
+            "igpu": True,
         },
         "short_description": "24-core (8P+16E) flagship Raptor Lake CPU, 6.0 GHz boost, unlocked for overclocking.",
         "stock": 18, "weight_kg": 0.06, "warranty_months": 36,
@@ -91,7 +108,7 @@ CATALOG: list[dict] = [
             "socket": "LGA1700", "cores": 20, "threads": 28,
             "base_clock_ghz": 3.4, "boost_clock_ghz": 5.6,
             "tdp_w": 125, "architecture": "Raptor Lake Refresh",
-            "igpu": "Intel UHD Graphics 770",
+            "igpu": True,
         },
         "short_description": "20-core (8P+12E) high-end gaming CPU, 5.6 GHz boost, excellent price-to-performance.",
         "stock": 24, "weight_kg": 0.06, "warranty_months": 36,
@@ -104,7 +121,7 @@ CATALOG: list[dict] = [
             "socket": "LGA1700", "cores": 14, "threads": 20,
             "base_clock_ghz": 3.5, "boost_clock_ghz": 5.3,
             "tdp_w": 125, "architecture": "Raptor Lake Refresh",
-            "igpu": "Intel UHD Graphics 770",
+            "igpu": True,
         },
         "short_description": "14-core (6P+8E) mainstream gaming sweet spot, 5.3 GHz boost.",
         "stock": 30, "weight_kg": 0.06, "warranty_months": 36,
@@ -117,7 +134,7 @@ CATALOG: list[dict] = [
             "socket": "AM5", "cores": 16, "threads": 32,
             "base_clock_ghz": 4.2, "boost_clock_ghz": 5.7,
             "tdp_w": 120, "architecture": "Zen 4 3D V-Cache",
-            "igpu": "Radeon Graphics (2 CU)",
+            "igpu": True,
         },
         "short_description": "16-core Zen 4 with 128MB 3D V-Cache; elite gaming + productivity hybrid.",
         "stock": 12, "weight_kg": 0.06, "warranty_months": 36,
@@ -130,7 +147,7 @@ CATALOG: list[dict] = [
             "socket": "AM5", "cores": 8, "threads": 16,
             "base_clock_ghz": 4.2, "boost_clock_ghz": 5.0,
             "tdp_w": 120, "architecture": "Zen 4 3D V-Cache",
-            "igpu": "Radeon Graphics (2 CU)",
+            "igpu": True,
         },
         "short_description": "8-core Zen 4 with 3D V-Cache; widely regarded as the best gaming CPU of its generation.",
         "stock": 22, "weight_kg": 0.06, "warranty_months": 36,
@@ -205,7 +222,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("479.00"),
         "specs": {
             "socket": "LGA1700", "chipset": "Intel Z790",
-            "form_factor": "ATX", "ram_slots": 4, "ram_type": "DDR5",
+            "form_factor": "ATX", "ram_slots": 4, "ram_type": ["DDR5"],
             "max_ram_gb": 128, "max_ram_speed_mhz": 8000,
             "pcie_slots": 4, "m2_slots": 5,
         },
@@ -218,7 +235,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("229.00"),
         "specs": {
             "socket": "AM5", "chipset": "AMD B650",
-            "form_factor": "ATX", "ram_slots": 4, "ram_type": "DDR5",
+            "form_factor": "ATX", "ram_slots": 4, "ram_type": ["DDR5"],
             "max_ram_gb": 128, "max_ram_speed_mhz": 6000,
             "pcie_slots": 3, "m2_slots": 3,
         },
@@ -231,7 +248,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("499.00"),
         "specs": {
             "socket": "AM5", "chipset": "AMD X670E",
-            "form_factor": "EATX", "ram_slots": 4, "ram_type": "DDR5",
+            "form_factor": "EATX", "ram_slots": 4, "ram_type": ["DDR5"],
             "max_ram_gb": 192, "max_ram_speed_mhz": 8000,
             "pcie_slots": 5, "m2_slots": 4,
         },
@@ -244,7 +261,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("219.00"),
         "specs": {
             "socket": "AM5", "chipset": "AMD B650",
-            "form_factor": "ATX", "ram_slots": 4, "ram_type": "DDR5",
+            "form_factor": "ATX", "ram_slots": 4, "ram_type": ["DDR5"],
             "max_ram_gb": 128, "max_ram_speed_mhz": 6400,
             "pcie_slots": 3, "m2_slots": 3,
         },
@@ -257,7 +274,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("449.00"),
         "specs": {
             "socket": "AM5", "chipset": "AMD X670E",
-            "form_factor": "Mini-ITX", "ram_slots": 2, "ram_type": "DDR5",
+            "form_factor": "Mini-ITX", "ram_slots": 2, "ram_type": ["DDR5"],
             "max_ram_gb": 96, "max_ram_speed_mhz": 8000,
             "pcie_slots": 1, "m2_slots": 2,
         },
@@ -272,7 +289,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("134.00"),
         "specs": {
             "capacity_gb": 32, "speed_mhz": 6000, "type": "DDR5",
-            "form_factor": "DIMM", "cas_latency": 30,
+            "form_factor": "DIMM", "cas_latency": "CL30",
         },
         "short_description": "Optimized for AMD EXPO / Intel XMP, dynamic 10-zone RGB, anodized aluminum heatspreader.",
         "stock": 35, "weight_kg": 0.15, "warranty_months": 60,
@@ -283,7 +300,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("159.00"),
         "specs": {
             "capacity_gb": 32, "speed_mhz": 6400, "type": "DDR5",
-            "form_factor": "DIMM", "cas_latency": 32,
+            "form_factor": "DIMM", "cas_latency": "CL32",
         },
         "short_description": "Flagship DDR5-6400 with hair-line brushed aluminum + RGB bar; Intel XMP 3.0 certified.",
         "stock": 20, "weight_kg": 0.18, "warranty_months": 60,
@@ -294,7 +311,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("109.00"),
         "specs": {
             "capacity_gb": 32, "speed_mhz": 5600, "type": "DDR5",
-            "form_factor": "DIMM", "cas_latency": 36,
+            "form_factor": "DIMM", "cas_latency": "CL36",
         },
         "short_description": "Plug-N-Play DDR5-5600; low-profile heat spreader for big air coolers.",
         "stock": 40, "weight_kg": 0.13, "warranty_months": 60,
@@ -305,7 +322,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("299.00"),
         "specs": {
             "capacity_gb": 32, "speed_mhz": 7200, "type": "DDR5",
-            "form_factor": "DIMM", "cas_latency": 34,
+            "form_factor": "DIMM", "cas_latency": "CL34",
         },
         "short_description": "DHX cooling + patented DHX caps; ultimate DDR5 speed bin for benchmarks & overclocking.",
         "stock": 8, "weight_kg": 0.22, "warranty_months": 60,
@@ -316,7 +333,7 @@ CATALOG: list[dict] = [
         "base_price": Decimal("124.00"),
         "specs": {
             "capacity_gb": 32, "speed_mhz": 6000, "type": "DDR5",
-            "form_factor": "DIMM", "cas_latency": 30,
+            "form_factor": "DIMM", "cas_latency": "CL30",
         },
         "short_description": "Value-priced DDR5-6000 with wide-angled 120° RGB bar; XMP/EXPO ready.",
         "stock": 28, "weight_kg": 0.14, "warranty_months": 60,
@@ -677,7 +694,7 @@ CATALOG: list[dict] = [
         "specs": {
             "processor_brand": "Intel", "processor_model": "Core i7-13650HX",
             "processor_series": "13th Gen Raptor Lake HX", "cores": 14, "threads": 20,
-            "npu": "—", "memory_size": "16GB", "memory_type": "DDR5-4800",
+            "memory_size": "16GB", "memory_type": "DDR5-4800",
             "memory_slot": "2x SO-DIMM", "max_memory_size": "64GB",
             "storage": "1TB PCIe 4.0 NVMe SSD", "storage_slots": "2x M.2 PCIe",
             "screen_size": "16\"", "display_type": "IPS-Level",
@@ -773,7 +790,7 @@ CATALOG: list[dict] = [
         "specs": {
             "processor_brand": "Intel", "processor_model": "Core i9-13900H",
             "processor_series": "13th Gen Raptor Lake H", "cores": 14, "threads": 20,
-            "npu": "—", "memory_size": "32GB", "memory_type": "DDR5-5600",
+            "memory_size": "32GB", "memory_type": "DDR5-5600",
             "memory_slot": "2x SO-DIMM", "max_memory_size": "64GB",
             "storage": "1TB PCIe 4.0 NVMe SSD", "storage_slots": "2x M.2 PCIe",
             "screen_size": "16\"", "display_type": "IPS-Level (Mini-LED zones)",
@@ -804,7 +821,7 @@ CATALOG: list[dict] = [
         "specs": {
             "processor_brand": "Intel", "processor_model": "Core i9-14900HX",
             "processor_series": "14th Gen Raptor Lake HX", "cores": 24, "threads": 32,
-            "npu": "—", "memory_size": "32GB", "memory_type": "DDR5-5600",
+            "memory_size": "32GB", "memory_type": "DDR5-5600",
             "memory_slot": "2x SO-DIMM", "max_memory_size": "64GB",
             "storage": "1TB PCIe 4.0 NVMe SSD", "storage_slots": "2x M.2 PCIe",
             "screen_size": "16\"", "display_type": "IPS (Mini-LED zones)",
@@ -1414,16 +1431,14 @@ def _placeholder_image(
 class Command(BaseCommand):
     help = (
         "Seed vendor product listings with realistic catalog data + "
-        "placeholder images. Idempotent. Targets the configured vendor "
-        "email (default saikot.emon15@gmail.com)."
+        "placeholder images. Idempotent."
     )
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--email",
-            default="saikot.emon15@gmail.com",
-            help="Vendor login email. Must be an APPROVED vendor. "
-                 "Default: saikot.emon15@gmail.com",
+            default=DEFAULT_EMAIL,
+            help="Vendor login email. Must be an APPROVED vendor. Default: %(default)s",
         )
         parser.add_argument(
             "--batch",
@@ -1435,8 +1450,7 @@ class Command(BaseCommand):
             "--per-category",
             type=int,
             default=5,
-            help="Number of products per category to attempt. "
-                 "Already-existing products are counted toward this. "
+            help="Most products to seed per category, existing ones included. "
                  "Default: 5.",
         )
         parser.add_argument(
@@ -1499,6 +1513,13 @@ class Command(BaseCommand):
                     f"--batch produced 0 entries. Valid slugs: "
                     f"{sorted({c['category'] for c in CATALOG})}"
                 )
+        taken: Counter[str] = Counter()
+        limited = []
+        for entry in catalog:
+            taken[entry["category"]] += 1
+            if taken[entry["category"]] <= per_cat:
+                limited.append(entry)
+        catalog = limited
 
         vendor = self._resolve_vendor(email)
         if dry_run:
@@ -1611,7 +1632,12 @@ class Command(BaseCommand):
         image_timeout: int = 8,
     ) -> dict:
         category = Category.objects.get(slug=entry["category"])
-        brand = Brand.objects.get(slug=entry["brand"])
+        brand, _ = Brand.objects.get_or_create(
+            slug=entry["brand"],
+            defaults={"name": BRAND_NAMES.get(
+                entry["brand"], entry["brand"].replace("-", " ").title(),
+            )},
+        )
 
         slug = slugify(entry["name"])[:220]
         # Vendor-unique SKU: <name-token>-<vendor>-<6hex of slug hash>.
@@ -1637,7 +1663,7 @@ class Command(BaseCommand):
                     )
                     if added == 0:
                         self.stdout.write(
-                            f"     (real-image fetch returned 0; falling back to placeholder)"
+                            "     (real-image fetch returned 0; falling back to placeholder)"
                         )
                         added = self._attach_placeholder_images(
                             product, count=images_per_product,
@@ -1671,7 +1697,7 @@ class Command(BaseCommand):
             "slug": slug,
             "short_description": entry["short_description"],
             "description": self._long_description(entry),
-            "base_price": entry["base_price"],
+            "base_price": _taka(entry["base_price"]),
             "sku": sku,
             "stock_quantity": entry["stock"],
             "low_stock_threshold": 5,
@@ -1725,7 +1751,7 @@ class Command(BaseCommand):
                 # If real-image fetch returned zero bytes, fall back to placeholders
                 if added == 0:
                     self.stdout.write(
-                        f"     (real-image fetch returned 0; falling back to placeholder)"
+                        "     (real-image fetch returned 0; falling back to placeholder)"
                     )
                     added = self._attach_placeholder_images(
                         product, count=images_per_product,
@@ -1741,7 +1767,7 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS(
             f"  + created: {product.name} "
-            f"slug={product.slug} price=${product.base_price} imgs={added}"
+            f"slug={product.slug} price=৳{product.base_price} imgs={added}"
         ))
         return {
             "created": 1,
@@ -1857,8 +1883,6 @@ class Command(BaseCommand):
             return []
         url = "https://search.brave.com/images?q=" + urllib.parse.quote_plus(query)
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         # 1 quick retry only -- then bail so Newegg fallback can run.
         attempts = [0, 2]  # second sleep before retry
         for backoff in attempts:
@@ -1913,8 +1937,6 @@ class Command(BaseCommand):
             return []
         url = "https://www.newegg.com/p/pl?d=" + urllib.parse.quote_plus(query)
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": self._BRAVE_UA,
@@ -1998,8 +2020,6 @@ class Command(BaseCommand):
         Rejects images smaller than 5KB (likely placeholders or error pages).
         """
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": self._BRAVE_UA,
@@ -2142,7 +2162,6 @@ class Command(BaseCommand):
 
     # ------------------------------------------------------------------
     def _print_dry_run(self, vendor: VendorProfile, catalog: list[dict]):
-        from collections import Counter
         cnt = Counter(c["category"] for c in catalog)
         self.stdout.write(self.style.NOTICE(
             f"[DRY RUN] {vendor.store_name} ({vendor.store_slug}) -- {vendor.id}"
@@ -2151,5 +2170,5 @@ class Command(BaseCommand):
             self.stdout.write(f"  · {cat:<14s} {n} products")
         for entry in catalog:
             self.stdout.write(
-                f"      - {entry['brand']:<14s} {entry['name']:<60s} ${entry['base_price']}"
+                f"      - {entry['brand']:<14s} {entry['name']:<60s} ৳{_taka(entry['base_price'])}"
             )

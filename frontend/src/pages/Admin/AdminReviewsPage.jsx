@@ -1,908 +1,346 @@
-// AdminReviewsPage — review moderation console (Module 6 admin surface).
-//
-// Spec §2.7:
-//   - Filter bar: is_hidden, star rating (multi-select), product search,
-//     vendor store-name search, date range
-//   - Sort: newest | oldest | most helpful | lowest rating
-//   - Table columns: product (thumbnail + name), reviewer name, rating
-//     stars, excerpt (50 chars), verified badge, is_hidden chip, vendor
-//     reply indicator (✓ if replied), date
-//   - Row actions: Hide / Restore (PATCH /admin/reviews/{id}/moderate/
-//     with {is_hidden}) and Remove Vendor Reply (DELETE /admin/reviews
-//     /{id}/reply/) — only shown if a reply exists
-//   - Hidden reviews: grey background row + strikethrough on text
-//   - Bulk: select multiple → "Hide Selected" / "Restore Selected"
-import { useMemo, useState } from 'react';
+// AdminReviewsPage — hide or restore reviews, and remove vendors' replies.
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  EyeOff,
-  Eye,
-  MessageSquareOff,
-  ShieldCheck,
-  Star,
-  ChevronUp,
-  ChevronDown,
-  ChevronsUpDown,
-  MessageSquare,
-  Filter,
-  X,
-} from 'lucide-react';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Eye, EyeOff, MessageSquare, MessageSquareOff, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 
-import { usePageTitle } from '@/hooks/usePageTitle';
-import StarRating from '@/components/products/StarRating';
-import ConfirmDialog from '@/components/common/ConfirmDialog';
-import Skeleton from '@/components/common/Skeleton';
-import EmptyState from '@/components/common/EmptyState';
-import { reviewService } from '@/services/reviewService';
-import { paths } from '@/routes/routePaths';
-import { cn } from '@/utils/cn';
-import { formatDate } from '@/utils/formatters';
+import ConfirmDialog from '@components/common/ConfirmDialog';
+import EmptyState from '@components/common/EmptyState';
+import ErrorState from '@components/common/ErrorState';
+import Skeleton from '@components/common/Skeleton';
+import { SearchField } from '@components/common/TableFilters';
+import Pagination from '@components/products/Pagination';
+import StarRating from '@components/products/StarRating';
+import { useDebounce } from '@hooks/useDebounce';
+import { usePageTitle } from '@hooks/usePageTitle';
+import { paths } from '@routes/routePaths';
+import { reviewService } from '@services/reviewService';
+import { cn } from '@utils/cn';
+import { formatDate } from '@utils/formatters';
 
-const STAR_FILTERS = [1, 2, 3, 4, 5];
+const PAGE_SIZE = 25;
+const NO_FILTERS = { search: '', hidden: '', rating: '' };
 const SORT_OPTIONS = [
   { value: 'newest', label: 'Newest first' },
   { value: 'oldest', label: 'Oldest first' },
   { value: 'helpful', label: 'Most helpful' },
+  { value: 'rating_high', label: 'Highest rating' },
   { value: 'rating_low', label: 'Lowest rating' },
 ];
+const SELECT =
+  'rounded-md border border-border bg-surface py-1.5 pl-2 pr-7 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400';
 
-const PAGE_SIZE = 25;
-const EXCERPT_LIMIT = 50;
-
-/** Stable id helper used for the checkbox state. */
-const keyOf = (review) => review?.id;
-
-/**
- * Build the query parameter object for /admin/reviews/. We keep the
- * keys identical to the backend so the URL stays bookmarkable and the
- * service stays a thin wrapper.
- */
-function buildFilters({
-  isHidden,
-  ratingFilter,
-  productQuery,
-  vendorQuery,
-  dateFrom,
-  dateTo,
-  ordering,
-  page,
-}) {
-  const params = { ordering, page, page_size: PAGE_SIZE };
-  if (isHidden !== 'all') params.is_hidden = isHidden === 'hidden';
-  // Multi-select ratings → comma-separated.
-  if (ratingFilter.length > 0) {
-    params.rating = ratingFilter.join(',');
-  }
-  if (productQuery.trim()) params.product = productQuery.trim();
-  if (vendorQuery.trim()) params.vendor = vendorQuery.trim();
-  if (dateFrom) params.date_from = dateFrom;
-  if (dateTo) params.date_to = dateTo;
-  return params;
-}
-
-/** Build the sortable column config (label, key, currentSort, comparator). */
-function SortHeader({ label, sortKey, current, onSort, align = 'left', className = '' }) {
-  const active = current?.key === sortKey;
-  const direction = active ? current.direction : null;
-  const Icon = !active ? ChevronsUpDown : direction === 'asc' ? ChevronUp : ChevronDown;
-  return (
-    <th
-      scope="col"
-      className={cn(
-        'px-3 py-2 text-xs font-semibold uppercase tracking-wide text-text-secondary',
-        align === 'right' ? 'text-right' : 'text-left',
-        className,
-      )}
-    >
-      <button
-        type="button"
-        onClick={() => onSort(sortKey)}
-        className={cn(
-          'inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:bg-surface-100 hover:text-text-primary',
-          active && 'text-accent-600',
-        )}
-        aria-label={`Sort by ${label}`}
-      >
-        {label}
-        <Icon className="h-3 w-3" aria-hidden="true" />
-      </button>
-    </th>
-  );
-}
-
-/** Sort direction map for the ordering API param. */
-const ORDERING_FOR = {
-  newest: '-created_at',
-  oldest: 'created_at',
-  helpful: '-helpful_count',
-  rating_low: 'rating',
+// `applies` picks the selected reviews that an action makes sense for.
+const ACTIONS = {
+  hide: {
+    label: 'Hide',
+    Icon: EyeOff,
+    className: 'text-amber-700 hover:bg-amber-50',
+    tone: 'danger',
+    description: 'Hidden reviews leave the product page and no longer count towards its rating.',
+    applies: (review) => !review.is_hidden,
+    run: (id) => reviewService.adminModerate(id, true),
+  },
+  restore: {
+    label: 'Restore',
+    Icon: Eye,
+    className: 'text-emerald-700 hover:bg-emerald-50',
+    tone: 'primary',
+    description: 'Shoppers see them on the product page again.',
+    applies: (review) => review.is_hidden,
+    run: (id) => reviewService.adminModerate(id, false),
+  },
+  removeReply: {
+    label: 'Remove reply',
+    Icon: MessageSquareOff,
+    className: 'text-danger-700 hover:bg-red-50',
+    tone: 'danger',
+    description: "The vendor's reply is deleted. The review itself stays.",
+    applies: (review) => Boolean(review.vendor_reply),
+    run: (id) => reviewService.adminRemoveReply(id),
+  },
 };
+
+const countOf = (n) => `${n} review${n === 1 ? '' : 's'}`;
 
 const AdminReviewsPage = () => {
   usePageTitle('Reviews · Admin · PCCraft');
-  const qc = useQueryClient();
+  const queryClient = useQueryClient();
 
-  // Filter / sort / pagination state
-  const [isHidden, setIsHidden] = useState('all'); // 'all' | 'visible' | 'hidden'
-  const [ratingFilter, setRatingFilter] = useState([]); // [1..5]
-  const [productQuery, setProductQuery] = useState('');
-  const [vendorQuery, setVendorQuery] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
+  const [filters, setFilters] = useState(NO_FILTERS);
   const [ordering, setOrdering] = useState('newest');
   const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState(() => new Set());
+  const [confirm, setConfirm] = useState(null); // { action, reviews }
+  const search = useDebounce(filters.search.trim(), 300);
 
-  // Bulk selection
-  const [selected, setSelected] = useState(new Set());
-
-  // Confirm dialog state
-  const [confirm, setConfirm] = useState(null);
-  // { tone, title, description, action: 'hide'|'restore'|'removeReply',
-  //   reviewIds: string[], loading: bool }
-
-  const params = buildFilters({
-    isHidden,
-    ratingFilter,
-    productQuery,
-    vendorQuery,
-    dateFrom,
-    dateTo,
+  const params = {
+    search: search || undefined,
+    is_hidden: filters.hidden || undefined,
+    rating: filters.rating || undefined,
     ordering,
     page,
-  });
-
-  const query = useQuery({
+    page_size: PAGE_SIZE,
+  };
+  const { data, isPending, isError, refetch } = useQuery({
     queryKey: ['admin-reviews', params],
     queryFn: () => reviewService.adminList(params),
-    keepPreviousData: true,
+    placeholderData: keepPreviousData,
   });
+  const results = data?.results ?? [];
+  // Only what is on the screen can be acted on.
+  const chosen = results.filter((review) => selected.has(review.id));
+  const isFiltered = Object.values(filters).some(Boolean);
 
-  const results = query.data?.results || [];
-  const total = query.data?.count || 0;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const change = (patch) => {
+    setFilters((current) => ({ ...current, ...patch }));
+    setPage(1);
+    setSelected(new Set());
+  };
+  const toggle = (id) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
 
-  // Mutations ------------------------------------------------------------
-  const moderate = useMutation({
-    mutationFn: async ({ reviewIds, isHidden: hide }) => {
-      // Backend has no bulk endpoint — fan out client-side. The
-      // reviews list is already paginated to 25 rows so the worst-case
-      // fanout is small.
-      await Promise.all(
-        reviewIds.map((id) => reviewService.adminModerate(id, hide)),
-      );
+  const act = useMutation({
+    mutationFn: async ({ action, reviews }) => {
+      const outcomes = await Promise.allSettled(reviews.map(({ id }) => ACTIONS[action].run(id)));
+      return outcomes.filter((outcome) => outcome.status === 'fulfilled').length;
     },
-    onSuccess: (_data, vars) => {
-      toast.success(
-        vars.isHidden
-          ? `${vars.reviewIds.length} review${vars.reviewIds.length === 1 ? '' : 's'} hidden.`
-          : `${vars.reviewIds.length} review${vars.reviewIds.length === 1 ? '' : 's'} restored.`,
-      );
-      qc.invalidateQueries({ queryKey: ['admin-reviews'] });
-      qc.invalidateQueries({ queryKey: ['rating-breakdown'] });
-      qc.invalidateQueries({ queryKey: ['reviews'] });
+    // The API client reports the ones that failed.
+    onSuccess: (done, { action }) => {
+      if (done > 0) toast.success(`${ACTIONS[action].label}: ${countOf(done)} done.`);
       setSelected(new Set());
     },
-    onError: () => toast.error('Moderation failed. Please retry.'),
+    onSettled: () => {
+      setConfirm(null);
+      for (const key of ['admin-reviews', 'reviews', 'rating-breakdown']) {
+        queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    },
   });
 
-  const removeReply = useMutation({
-    mutationFn: async (reviewIds) => {
-      await Promise.all(reviewIds.map((id) => reviewService.adminRemoveReply(id)));
-    },
-    onSuccess: (_data, reviewIds) => {
-      toast.success(
-        `Vendor reply removed from ${reviewIds.length} review${reviewIds.length === 1 ? '' : 's'}.`,
+  const ActionButtons = ({ reviews }) =>
+    Object.entries(ACTIONS).map(([action, { label, Icon, className, applies }]) => {
+      const targets = reviews.filter(applies);
+      if (targets.length === 0) return null;
+      return (
+        <button
+          key={action}
+          type="button"
+          onClick={() => setConfirm({ action, reviews: targets })}
+          className={cn(
+            'inline-flex items-center gap-1 whitespace-nowrap rounded-md px-2 py-1 text-xs font-semibold',
+            className,
+          )}
+        >
+          <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+          {label}
+          {reviews.length > 1 && ` (${targets.length})`}
+        </button>
       );
-      qc.invalidateQueries({ queryKey: ['admin-reviews'] });
-      qc.invalidateQueries({ queryKey: ['vendor-reviews'] });
-    },
-    onError: () => toast.error('Could not remove the vendor reply.'),
-  });
-
-  // Helpers --------------------------------------------------------------
-  const toggleRating = (star) => {
-    setRatingFilter((prev) =>
-      prev.includes(star) ? prev.filter((s) => s !== star) : [...prev, star],
-    );
-    setPage(1);
-  };
-
-  const clearFilters = () => {
-    setIsHidden('all');
-    setRatingFilter([]);
-    setProductQuery('');
-    setVendorQuery('');
-    setDateFrom('');
-    setDateTo('');
-    setPage(1);
-  };
-
-  const hasActiveFilters =
-    isHidden !== 'all' ||
-    ratingFilter.length > 0 ||
-    Boolean(productQuery.trim()) ||
-    Boolean(vendorQuery.trim()) ||
-    Boolean(dateFrom) ||
-    Boolean(dateTo);
-
-  const onSort = (sortKey) => {
-    setOrdering((prev) => {
-      // Map the column key back to the API ordering key.
-      const map = {
-        created_at: prev === 'newest' ? 'oldest' : 'newest',
-        helpful_count: prev === 'helpful' ? 'oldest' : 'helpful',
-        rating: prev === 'rating_low' ? 'newest' : 'rating_low',
-      };
-      return map[sortKey] || 'newest';
     });
-    setPage(1);
-  };
-
-  // Selection helpers -----------------------------------------------------
-  const allOnPageSelected =
-    results.length > 0 && results.every((r) => selected.has(keyOf(r)));
-  const someOnPageSelected =
-    results.some((r) => selected.has(keyOf(r))) && !allOnPageSelected;
-
-  const toggleAllOnPage = () => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (allOnPageSelected) {
-        results.forEach((r) => next.delete(keyOf(r)));
-      } else {
-        results.forEach((r) => next.add(keyOf(r)));
-      }
-      return next;
-    });
-  };
-
-  const toggleOne = (review) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      const k = keyOf(review);
-      if (next.has(k)) next.delete(k);
-      else next.add(k);
-      return next;
-    });
-  };
-
-  // Confirm handlers ------------------------------------------------------
-  const requestBulk = (action) => {
-    if (selected.size === 0) {
-      toast.error('Select at least one review first.');
-      return;
-    }
-    const ids = Array.from(selected);
-    if (action === 'hide') {
-      setConfirm({
-        tone: 'danger',
-        title: `Hide ${ids.length} review${ids.length === 1 ? '' : 's'}?`,
-        description:
-          'Hidden reviews no longer appear on product pages and are excluded from rating averages.',
-        action: 'hide',
-        reviewIds: ids,
-      });
-    } else if (action === 'restore') {
-      setConfirm({
-        tone: 'warning',
-        title: `Restore ${ids.length} review${ids.length === 1 ? '' : 's'}?`,
-        description: 'Restored reviews become visible again on product pages.',
-        action: 'restore',
-        reviewIds: ids,
-      });
-    } else if (action === 'removeReply') {
-      setConfirm({
-        tone: 'danger',
-        title: `Remove vendor reply from ${ids.length} review${ids.length === 1 ? '' : 's'}?`,
-        description:
-          'Use this when a vendor reply violates community guidelines. The original review remains.',
-        action: 'removeReply',
-        reviewIds: ids,
-      });
-    }
-  };
-
-  const requestSingle = (action, review) => {
-    const ids = [keyOf(review)];
-    if (action === 'hide') {
-      setConfirm({
-        tone: 'danger',
-        title: 'Hide this review?',
-        description: 'Hidden reviews are excluded from rating averages.',
-        action: 'hide',
-        reviewIds: ids,
-      });
-    } else if (action === 'restore') {
-      setConfirm({
-        tone: 'warning',
-        title: 'Restore this review?',
-        description: 'The review becomes visible again on the product page.',
-        action: 'restore',
-        reviewIds: ids,
-      });
-    } else if (action === 'removeReply') {
-      setConfirm({
-        tone: 'danger',
-        title: 'Remove the vendor reply?',
-        description: 'The original review remains intact.',
-        action: 'removeReply',
-        reviewIds: ids,
-      });
-    }
-  };
-
-  const runConfirm = async () => {
-    if (!confirm) return;
-    try {
-      if (confirm.action === 'hide') {
-        await moderate.mutateAsync({ reviewIds: confirm.reviewIds, isHidden: true });
-      } else if (confirm.action === 'restore') {
-        await moderate.mutateAsync({ reviewIds: confirm.reviewIds, isHidden: false });
-      } else if (confirm.action === 'removeReply') {
-        await removeReply.mutateAsync(confirm.reviewIds);
-      }
-      setConfirm(null);
-    } catch {
-      // onError already toasted.
-      setConfirm(null);
-    }
-  };
-
-  const confirmLoading =
-    moderate.isPending || removeReply.isPending;
-
-  const allSelectedHidden = useMemo(() => {
-    if (selected.size === 0) return false;
-    return results.some(
-      (r) => selected.has(keyOf(r)) && !r.is_hidden,
-    );
-  }, [selected, results]);
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
-      <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold text-text-primary sm:text-3xl">
-            Review moderation
-          </h1>
-          <p className="mt-1 max-w-2xl text-sm text-text-secondary">
-            Hide reviews that violate policies, restore reviews you
-            previously hid, or remove vendor replies that don't meet
-            community guidelines.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 text-xs">
-          <span className="rounded-full bg-surface-100 px-3 py-1 font-semibold text-text-secondary">
-            Total: {query.isLoading ? '…' : total}
-          </span>
-          {selected.size > 0 && (
-            <span className="rounded-full bg-accent-50 px-3 py-1 font-semibold text-accent-700">
-              Selected: {selected.size}
-            </span>
-          )}
-        </div>
+    <div className="space-y-5">
+      <header>
+        <h1 className="font-heading text-2xl font-bold text-text-primary">Reviews</h1>
+        <p className="mt-1 text-sm text-text-secondary">
+          Hide reviews that break the rules, and remove vendor replies
+          {data ? ` · ${data.pagination.total_items.toLocaleString()} found` : ''}
+        </p>
       </header>
 
-      {/* Filter bar */}
-      <section className="mb-6 space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-sm">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-text-secondary">
-            <Filter className="h-3.5 w-3.5" /> Filters
-          </div>
+      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-surface-200 bg-surface-50 p-3">
+        <SearchField
+          value={filters.search}
+          onChange={(value) => change({ search: value })}
+          placeholder="Search text, reviewer, product or store…"
+        />
+        <select
+          aria-label="Visibility"
+          value={filters.hidden}
+          onChange={(e) => change({ hidden: e.target.value })}
+          className={SELECT}
+        >
+          <option value="">Visible and hidden</option>
+          <option value="false">Visible only</option>
+          <option value="true">Hidden only</option>
+        </select>
+        <select
+          aria-label="Rating"
+          value={filters.rating}
+          onChange={(e) => change({ rating: e.target.value })}
+          className={SELECT}
+        >
+          <option value="">Any rating</option>
+          {[5, 4, 3, 2, 1].map((stars) => (
+            <option key={stars} value={stars}>
+              {stars} star{stars === 1 ? '' : 's'}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Sort"
+          value={ordering}
+          onChange={(e) => {
+            setOrdering(e.target.value);
+            setPage(1);
+          }}
+          className={SELECT}
+        >
+          {SORT_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        {isFiltered && (
+          <button
+            type="button"
+            onClick={() => change(NO_FILTERS)}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-text-secondary hover:bg-surface-100"
+          >
+            <X className="h-3 w-3" /> Clear
+          </button>
+        )}
+      </div>
 
-          {/* Visibility filter */}
-          <label className="flex items-center gap-2 text-xs">
-            <span className="text-text-secondary">Status</span>
-            <select
-              value={isHidden}
-              onChange={(e) => {
-                setIsHidden(e.target.value);
-                setPage(1);
-              }}
-              className="rounded-lg border border-border bg-surface px-2 py-1 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            >
-              <option value="all">All</option>
-              <option value="visible">Visible only</option>
-              <option value="hidden">Hidden only</option>
-            </select>
-          </label>
-
-          {/* Star filter (multi-select chips) */}
-          <div className="flex flex-wrap items-center gap-1">
-            <span className="mr-1 text-xs text-text-secondary">Rating</span>
-            {STAR_FILTERS.map((star) => {
-              const active = ratingFilter.includes(star);
-              return (
-                <button
-                  key={star}
-                  type="button"
-                  onClick={() => toggleRating(star)}
-                  aria-pressed={active}
-                  className={cn(
-                    'inline-flex items-center gap-0.5 rounded-full px-2 py-1 text-xs font-semibold transition',
-                    active
-                      ? 'bg-accent-500 text-white shadow'
-                      : 'bg-surface-100 text-text-secondary hover:bg-surface-200',
-                  )}
-                >
-                  {star}
-                  <Star className="h-3 w-3 fill-current" aria-hidden="true" />
-                </button>
-              );
-            })}
-            {ratingFilter.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setRatingFilter([])}
-                className="ml-1 inline-flex items-center gap-0.5 rounded-full px-2 py-1 text-[10px] font-semibold text-text-secondary hover:text-danger"
-              >
-                <X className="h-3 w-3" /> clear
-              </button>
-            )}
-          </div>
-
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={clearFilters}
-              className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold text-text-secondary hover:text-danger"
-            >
-              <X className="h-3 w-3" /> Clear all
-            </button>
-          )}
+      {chosen.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent-300 bg-accent-50 px-3 py-2 text-sm">
+          <span className="font-semibold text-accent-700">{countOf(chosen.length)} selected</span>
+          <ActionButtons reviews={chosen} />
+          <button
+            type="button"
+            onClick={() => setSelected(new Set())}
+            className="ml-auto text-xs font-medium text-text-secondary hover:text-text-primary"
+          >
+            Clear selection
+          </button>
         </div>
+      )}
 
-        {/* Text + date filters */}
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <label className="block text-xs">
-            <span className="mb-1 block text-text-secondary">Product name</span>
-            <input
-              type="search"
-              value={productQuery}
-              onChange={(e) => {
-                setProductQuery(e.target.value);
-                setPage(1);
-              }}
-              placeholder="Search products…"
-              className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            />
-          </label>
-          <label className="block text-xs">
-            <span className="mb-1 block text-text-secondary">Vendor store name</span>
-            <input
-              type="search"
-              value={vendorQuery}
-              onChange={(e) => {
-                setVendorQuery(e.target.value);
-                setPage(1);
-              }}
-              placeholder="Search vendors…"
-              className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            />
-          </label>
-          <label className="block text-xs">
-            <span className="mb-1 block text-text-secondary">From</span>
-            <input
-              type="date"
-              value={dateFrom}
-              onChange={(e) => {
-                setDateFrom(e.target.value);
-                setPage(1);
-              }}
-              className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            />
-          </label>
-          <label className="block text-xs">
-            <span className="mb-1 block text-text-secondary">To</span>
-            <input
-              type="date"
-              value={dateTo}
-              onChange={(e) => {
-                setDateTo(e.target.value);
-                setPage(1);
-              }}
-              className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            />
-          </label>
-        </div>
-
-        {/* Sort + bulk action row */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-          <label className="flex items-center gap-2 text-xs">
-            <span className="text-text-secondary">Sort</span>
-            <select
-              value={ordering}
-              onChange={(e) => {
-                setOrdering(e.target.value);
-                setPage(1);
-              }}
-              className="rounded-lg border border-border bg-surface px-2 py-1 text-xs font-medium text-text-primary focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-            >
-              {SORT_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            {selected.size > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => requestBulk(allSelectedHidden ? 'hide' : 'restore')}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shadow-sm transition',
-                    allSelectedHidden
-                      ? 'bg-amber-500 text-white hover:bg-amber-600'
-                      : 'bg-emerald-500 text-white hover:bg-emerald-600',
-                  )}
-                >
-                  {allSelectedHidden ? (
-                    <Eye className="h-3.5 w-3.5" />
-                  ) : (
-                    <EyeOff className="h-3.5 w-3.5" />
-                  )}
-                  {allSelectedHidden ? 'Restore selected' : 'Hide selected'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => requestBulk('removeReply')}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-danger bg-surface px-3 py-1.5 text-xs font-semibold text-danger transition hover:bg-danger hover:text-white"
-                >
-                  <MessageSquareOff className="h-3.5 w-3.5" />
-                  Remove vendor replies
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelected(new Set())}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-text-secondary hover:text-text-primary"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  Clear selection
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* Table */}
-      {query.isLoading ? (
+      {isPending ? (
         <div className="space-y-3">
           {Array.from({ length: 6 }).map((_, i) => (
             <Skeleton key={i} className="h-16 w-full" rounded="rounded-xl" />
           ))}
         </div>
-      ) : query.isError ? (
-        <EmptyState
-          icon={MessageSquare}
-          title="Could not load reviews"
-          description="Please try again in a moment."
-          actionLabel="Retry"
-          onAction={() => query.refetch()}
-        />
+      ) : isError ? (
+        <ErrorState title="Could not load the reviews" onRetry={refetch} />
       ) : results.length === 0 ? (
         <EmptyState
           icon={MessageSquare}
-          title="No reviews match your filters"
-          description={
-            hasActiveFilters
-              ? 'Try widening the date range or removing a filter.'
-              : 'Reviews appear here once customers submit them.'
-          }
-          actionLabel={hasActiveFilters ? 'Clear filters' : undefined}
-          onAction={hasActiveFilters ? clearFilters : undefined}
+          title={isFiltered ? 'No reviews match your filters' : 'No reviews yet'}
+          actionLabel={isFiltered ? 'Clear filters' : undefined}
+          onAction={() => change(NO_FILTERS)}
         />
       ) : (
-        <div className="overflow-x-auto rounded-2xl border border-border bg-surface shadow-sm">
+        <div className="overflow-x-auto rounded-xl border border-border bg-surface shadow-sm">
           <table className="min-w-full divide-y divide-border text-sm">
-            <thead className="bg-surface-50">
+            <thead className="bg-surface-50 text-left text-xs font-semibold uppercase tracking-wide text-text-secondary">
               <tr>
-                <th scope="col" className="w-10 px-3 py-2">
+                <th className="w-10 px-3 py-2.5">
                   <input
                     type="checkbox"
                     aria-label="Select all on this page"
-                    checked={allOnPageSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someOnPageSelected;
-                    }}
-                    onChange={toggleAllOnPage}
-                    className="h-4 w-4 rounded border-border text-accent-500 focus:ring-accent-400"
+                    checked={chosen.length === results.length}
+                    onChange={() =>
+                      setSelected(
+                        chosen.length === results.length
+                          ? new Set()
+                          : new Set(results.map((review) => review.id)),
+                      )
+                    }
+                    className="h-4 w-4 rounded border-border"
                   />
                 </th>
-                <SortHeader label="Product" sortKey="product" current={null} onSort={() => {}} />
-                <SortHeader
-                  label="Reviewer"
-                  sortKey="reviewer"
-                  current={null}
-                  onSort={() => {}}
-                />
-                <SortHeader
-                  label="Rating"
-                  sortKey="rating"
-                  current={{ key: ordering === 'rating_low' ? 'rating' : null }}
-                  onSort={onSort}
-                />
-                <th
-                  scope="col"
-                  className="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-text-secondary"
-                >
-                  Excerpt
-                </th>
-                <th
-                  scope="col"
-                  className="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-text-secondary"
-                >
-                  Flags
-                </th>
-                <SortHeader
-                  label="Date"
-                  sortKey="created_at"
-                  current={{
-                    key:
-                      ordering === 'newest' || ordering === 'oldest'
-                        ? 'created_at'
-                        : null,
-                    direction: ordering === 'oldest' ? 'asc' : 'desc',
-                  }}
-                  onSort={onSort}
-                />
-                <SortHeader
-                  label="Helpful"
-                  sortKey="helpful_count"
-                  current={{
-                    key: ordering === 'helpful' ? 'helpful_count' : null,
-                  }}
-                  onSort={onSort}
-                />
-                <th
-                  scope="col"
-                  className="px-3 py-2 text-right text-xs font-semibold uppercase tracking-wide text-text-secondary"
-                >
-                  Actions
-                </th>
+                <th className="px-3 py-2.5">Product</th>
+                <th className="px-3 py-2.5">Review</th>
+                <th className="px-3 py-2.5">Written</th>
+                <th className="px-3 py-2.5 text-right">Helpful</th>
+                <th className="px-3 py-2.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {results.map((review) => {
-                const isHidden = Boolean(review.is_hidden);
-                const checked = selected.has(keyOf(review));
-                const excerpt = (review.body || '').slice(0, EXCERPT_LIMIT);
-                const hasReply = Boolean(review.vendor_reply);
-                const productName = review.product?.name || 'Product';
-                const productSlug = review.product?.slug;
-                const productImage = review.product?.primary_image || null;
-
-                return (
-                  <tr
-                    key={review.id}
-                    className={cn(
-                      'align-middle transition-colors',
-                      isHidden
-                        ? 'bg-surface-100 text-text-secondary'
-                        : 'hover:bg-surface-50',
-                    )}
-                  >
-                    <td className="px-3 py-3">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select review by ${review.user?.full_name || 'customer'}`}
-                        checked={checked}
-                        onChange={() => toggleOne(review)}
-                        className="h-4 w-4 rounded border-border text-accent-500 focus:ring-accent-400"
-                      />
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="flex items-center gap-2">
-                        <img
-                          src={
-                            productImage ||
-                            'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 3"><rect width="4" height="3" fill="%23e5e7eb"/></svg>'
-                          }
-                          alt=""
-                          className={cn(
-                            'h-9 w-9 shrink-0 rounded-md border border-border object-cover',
-                            isHidden && 'opacity-50',
-                          )}
-                        />
-                        <div className="min-w-0">
-                          {productSlug ? (
-                            <Link
-                              to={paths.productDetail(productSlug)}
-                              className={cn(
-                                'block max-w-[180px] truncate text-xs font-semibold text-text-primary hover:text-accent-500',
-                                isHidden && 'line-through',
-                              )}
-                            >
-                              {productName}
-                            </Link>
-                          ) : (
-                            <span
-                              className={cn(
-                                'block max-w-[180px] truncate text-xs font-semibold text-text-primary',
-                                isHidden && 'line-through',
-                              )}
-                            >
-                              {productName}
-                            </span>
-                          )}
-                          {review.vendor?.store_name && (
-                            <p
-                              className={cn(
-                                'truncate text-[10px] text-text-secondary',
-                                isHidden && 'line-through',
-                              )}
-                            >
-                              {review.vendor.store_name}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3 py-3">
-                      <span
-                        className={cn(
-                          'block max-w-[140px] truncate text-xs font-medium text-text-primary',
-                          isHidden && 'line-through',
-                        )}
-                      >
-                        {review.user?.full_name || 'Customer'}
+              {results.map((review) => (
+                <tr
+                  key={review.id}
+                  className={cn('align-top', review.is_hidden && 'bg-surface-100')}
+                >
+                  <td className="px-3 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select the review by ${review.user.full_name}`}
+                      checked={selected.has(review.id)}
+                      onChange={() => toggle(review.id)}
+                      className="h-4 w-4 rounded border-border"
+                    />
+                  </td>
+                  <td className="max-w-56 px-3 py-3">
+                    <Link
+                      to={paths.productDetail(review.product.slug)}
+                      className="line-clamp-2 font-medium text-text-primary hover:text-accent-600 hover:underline"
+                    >
+                      {review.product.name}
+                    </Link>
+                    <span className="block text-xs text-text-secondary">
+                      {review.vendor.store_name}
+                    </span>
+                  </td>
+                  <td className="min-w-72 max-w-lg px-3 py-3">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <StarRating value={review.rating} size="xs" readOnly />
+                      <span className="font-medium text-text-primary">{review.title}</span>
+                      {review.is_hidden && (
+                        <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase text-red-700">
+                          Hidden
+                        </span>
+                      )}
+                    </span>
+                    <span className="mt-1 block whitespace-pre-line text-text-secondary">
+                      {review.body}
+                    </span>
+                    {review.vendor_reply && (
+                      <span className="mt-2 block border-l-2 border-accent-300 pl-2 text-xs text-text-secondary">
+                        Vendor: {review.vendor_reply}
                       </span>
-                    </td>
-                    <td className="px-3 py-3">
-                      <StarRating
-                        value={Number(review.rating || 0)}
-                        size="xs"
-                        readOnly
-                        ariaLabel={`Rated ${review.rating} of 5`}
-                      />
-                    </td>
-                    <td className="max-w-[260px] px-3 py-3">
-                      <p
-                        className={cn(
-                          'text-xs text-text-primary',
-                          isHidden && 'line-through',
-                        )}
-                        title={review.body}
-                      >
-                        {excerpt}
-                        {review.body && review.body.length > EXCERPT_LIMIT && '…'}
-                      </p>
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="flex flex-wrap items-center gap-1">
-                        {review.is_verified_purchase && (
-                          <span
-                            className="inline-flex items-center gap-0.5 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-700"
-                            title="Verified purchase"
-                          >
-                            <ShieldCheck className="h-2.5 w-2.5" />
-                            Verified
-                          </span>
-                        )}
-                        {isHidden ? (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase text-red-700">
-                            Hidden
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-700">
-                            Visible
-                          </span>
-                        )}
-                        {hasReply && (
-                          <span
-                            className="inline-flex items-center gap-0.5 rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold uppercase text-blue-700"
-                            title="Vendor has replied"
-                          >
-                            ✓ Replied
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td
-                      className={cn(
-                        'whitespace-nowrap px-3 py-3 text-xs text-text-secondary',
-                        isHidden && 'line-through',
-                      )}
-                    >
+                    )}
+                  </td>
+                  <td className="px-3 py-3 text-text-secondary">
+                    {review.user.full_name}
+                    <span className="block whitespace-nowrap text-xs">
                       {formatDate(review.created_at)}
-                    </td>
-                    <td
-                      className={cn(
-                        'whitespace-nowrap px-3 py-3 text-xs font-semibold text-text-primary',
-                        isHidden && 'line-through',
-                      )}
-                    >
-                      {review.helpful_count ?? 0}
-                    </td>
-                    <td className="px-3 py-3">
-                      <div className="flex items-center justify-end gap-1">
-                        {isHidden ? (
-                          <button
-                            type="button"
-                            onClick={() => requestSingle('restore', review)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50"
-                            title="Restore review"
-                          >
-                            <Eye className="h-3.5 w-3.5" /> Restore
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => requestSingle('hide', review)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-amber-700 hover:bg-amber-50"
-                            title="Hide review"
-                          >
-                            <EyeOff className="h-3.5 w-3.5" /> Hide
-                          </button>
-                        )}
-                        {hasReply && (
-                          <button
-                            type="button"
-                            onClick={() => requestSingle('removeReply', review)}
-                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-semibold text-danger hover:bg-red-50"
-                            title="Remove vendor reply"
-                          >
-                            <MessageSquareOff className="h-3.5 w-3.5" /> Remove reply
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                    </span>
+                  </td>
+                  <td className="px-3 py-3 text-right text-text-primary">{review.helpful_count}</td>
+                  <td className="px-3 py-3">
+                    <div className="flex flex-col items-end gap-1">
+                      <ActionButtons reviews={[review]} />
+                    </div>
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
       )}
-
-      {/* Pagination */}
-      {totalPages > 1 && (
-        <div className="mt-6 flex items-center justify-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            disabled={page === 1}
-            className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Previous
-          </button>
-          <span className="text-xs text-text-secondary">
-            Page {page} of {totalPages}
-          </span>
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            disabled={page >= totalPages}
-            className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Next
-          </button>
-        </div>
+      {data?.pagination.total_pages > 1 && (
+        <Pagination pagination={data.pagination} onPageChange={setPage} />
       )}
 
-      {/* Confirm dialog */}
       <ConfirmDialog
         open={Boolean(confirm)}
         onClose={() => setConfirm(null)}
-        onConfirm={runConfirm}
-        title={confirm?.title}
-        description={confirm?.description}
-        confirmLabel={
-          confirm?.action === 'hide'
-            ? 'Hide'
-            : confirm?.action === 'restore'
-              ? 'Restore'
-              : confirm?.action === 'removeReply'
-                ? 'Remove reply'
-                : 'Confirm'
-        }
-        tone={confirm?.tone || 'danger'}
-        loading={confirmLoading}
+        onConfirm={() => act.mutate(confirm)}
+        loading={act.isPending}
+        title={confirm ? `${ACTIONS[confirm.action].label}: ${countOf(confirm.reviews.length)}?` : ''}
+        description={confirm && ACTIONS[confirm.action].description}
+        confirmLabel={confirm && ACTIONS[confirm.action].label}
+        tone={confirm ? ACTIONS[confirm.action].tone : 'danger'}
       />
     </div>
   );

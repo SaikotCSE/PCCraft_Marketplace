@@ -15,7 +15,6 @@
 import django.contrib.postgres.search
 from django.contrib.postgres.search import SearchVector
 from django.db import migrations
-from django.db.models import F
 
 
 def _backfill_search_vector(apps, schema_editor):

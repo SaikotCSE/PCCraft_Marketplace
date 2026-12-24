@@ -30,13 +30,9 @@
 //               item_status, tracking_number (order-level), ...
 //   - Address:  id, label, full_name, phone, street_address, address_line2,
 //               city, district, postal_code, country, is_default
-//
-// `payment_method` is REQUIRED on POST /orders/ per the spec; the backend
-// defaults to COD if omitted, but we send it explicitly to stay in sync
-// with what the UI is showing the customer.
 import api from '@services/axiosInstance';
+import { unwrap, unwrapPage } from '@services/envelope';
 
-const unwrap = (r) => r.data?.data ?? r.data;
 
 export const orderService = {
   // ─────────────────────── addresses ───────────────────────
@@ -60,22 +56,14 @@ export const orderService = {
 
   // ─────────────────── customer orders ──────────────────────
   /**
-   * @param {{status?: string, page?: number, page_size?: number,
-   *          ordering?: string}} params
+   * @param {{status?: string, search?: string, date_from?: string, date_to?: string,
+   *          ordering?: 'created_at', page?: number, page_size?: number}} params
    */
   listOrders: (params = {}) =>
-    api.get('/orders/', { params }).then(unwrap),
+    api.get('/orders/', { params }).then(unwrapPage),
 
-  /**
-   * @param {{address_id: string, payment_method?: string, notes?: string}} payload
-   *        payment_method defaults to 'COD' (Cash on Delivery) — Module 5
-   *        will add 'SSL_COMMERZ' once the gateway is integrated.
-   */
-  placeOrder: (payload) =>
-    api.post('/orders/', {
-      payment_method: 'COD',
-      ...payload,
-    }).then(unwrap),
+  /** @param {{address_id: string, payment_method: string, notes?: string}} payload */
+  placeOrder: (payload, config) => api.post('/orders/', payload, config).then(unwrap),
 
   getOrder: (orderNumber) =>
     api.get(`/orders/${orderNumber}/`).then(unwrap),
@@ -84,39 +72,22 @@ export const orderService = {
     api.post(`/orders/${orderNumber}/cancel/`).then(unwrap),
 
   /**
-   * Manual acknowledgement of Cash-on-Delivery collection. Flips the
-   * order's payment_status to PAID and stamps paid_at. Online payment
-   * gateways would normally drive this via a webhook, but COD doesn't
-   * have one — the customer (or staff) clicks a button on the order
-   * detail page once the courier has handed over the cash.
-   *
-   * @param {string} orderNumber e.g. "PCM-20260705-00005"
-   * @returns {Promise<{order_number: string, payment_status: 'PAID',
-   *                    paid_at: string, ...fullOrder}>}
-   */
-  markPaid: (orderNumber) =>
-    api.post(`/orders/${orderNumber}/mark-paid/`).then(unwrap),
-
-  /**
    * Customer-side online-gateway payment (bKash / Nagad / Card).
    *
    * Drives payment_status -> PAID and stamps paid_at along with the
-   * customer-provided transaction id. Server-side it's restricted to
-   * non-COD orders; COD orders should use markPaid() instead.
+   * customer-provided transaction id. Not for cash on delivery: the
+   * vendor records that with collectCod().
    *
    * @param {string} orderNumber
    * @param {{trx_id: string, gateway_ref?: string}} payload
    */
-  payOnline: (orderNumber, payload) =>
-    api.post(`/orders/${orderNumber}/pay/`, payload).then(unwrap),
+  payOnline: (orderNumber, payload, config) =>
+    api.post(`/orders/${orderNumber}/pay/`, payload, config).then(unwrap),
 
   // ──────────────────── vendor orders ───────────────────────
-  /**
-   * @param {{status?: string, item_status?: string,
-   *          page?: number, page_size?: number, ordering?: string}} params
-   */
+  /** One row per order item; takes the same filters as listOrders. */
   listVendorOrders: (params = {}) =>
-    api.get('/vendor/orders/', { params }).then(unwrap),
+    api.get('/vendor/orders/', { params }).then(unwrapPage),
 
   getVendorOrder: (orderNumber) =>
     api.get(`/vendor/orders/${orderNumber}/`).then(unwrap),
@@ -124,21 +95,17 @@ export const orderService = {
   /**
    * @param {string} itemId
    * @param {{status: string, tracking_number?: string}} payload
-   *        status must be UPPERCASE (CONFIRMED|PROCESSING|SHIPPED|DELIVERED).
-   *        Per spec §4.x the vendor transition is forward-only and the
-   *        backend rejects backwards moves.
+   *        CONFIRMED → PROCESSING → SHIPPED → DELIVERED, one step at a time;
+   *        CANCELLED only while CONFIRMED.
    */
   updateVendorItemStatus: (itemId, payload) =>
     api.patch(`/vendor/orders/items/${itemId}/status/`, payload).then(unwrap),
 
   /**
    * Vendor-side acknowledgement that a COD order has been collected
-   * from the buyer. Functionally equivalent to the customer's markPaid
-   * — both write the same PAID state — but drives from the vendor
-   * dashboard, since it's the courier who hands the cash over.
+   * from the buyer.
    *
    * @param {string} itemId OrderItem id (not order_number).
-   * @returns {Promise<fullOrderPayload>}
    */
   collectCod: (itemId) =>
     api.post(`/vendor/orders/items/${itemId}/cod-collect/`).then(unwrap),

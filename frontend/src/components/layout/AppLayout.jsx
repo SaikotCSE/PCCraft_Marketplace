@@ -2,6 +2,7 @@
 // Also hosts cross-cutting UI: Toaster, online/offline banner, global
 // modal portal root.
 import { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Outlet, ScrollRestoration } from 'react-router-dom';
 import { Toaster } from 'react-hot-toast';
 
@@ -31,7 +32,7 @@ const AppLayout = () => {
       {!isOnline && (
         <div
           role="alert"
-          className="border-b border-warning/30 bg-warning/10 px-4 py-2 text-center text-sm text-warning"
+          className="border-b border-warning/30 bg-warning/10 px-4 py-2 text-center text-sm text-warning-700"
         >
           You are offline. Some features may be unavailable.
         </div>
@@ -43,18 +44,22 @@ const AppLayout = () => {
 
       <Footer />
 
-      <Toaster
-        position="top-right"
-        toastOptions={{
-          duration: 4000,
-          style: {
-            borderRadius: '8px',
-            background: '#0F172A',
-            color: '#F8FAFC',
-            fontSize: '14px',
-          },
-        }}
-      />
+      {/* Beside the page: a dialog makes everything in the page inert. */}
+      {createPortal(
+        <Toaster
+          position="top-right"
+          toastOptions={{
+            duration: 4000,
+            style: {
+              borderRadius: '8px',
+              background: '#0F172A',
+              color: '#F8FAFC',
+              fontSize: '14px',
+            },
+          }}
+        />,
+        document.body,
+      )}
 
       <CartDrawer />
 

@@ -1,20 +1,28 @@
 import api from '@services/axiosInstance';
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap, unwrapPage } from '@services/envelope';
 
 export const productService = {
-  list: (params) => api.get('/products/', { params }).then(unwrap),
+  list: (params) => api.get('/products/', { params }).then(unwrapPage),
+  /**
+   * What the filters can offer: `{ categories, brands, price, specs }`, each
+   * with the number of products it would leave. Takes the filters of `list`.
+   */
+  facets: (params) => api.get('/products/facets/', { params }).then(unwrap),
   detail: (slug) => api.get(`/products/${slug}/`).then(unwrap),
-  trending: () => api.get('/products/trending/').then(unwrap),
-  search: (q) => api.get('/search/products/', { params: { q } }).then(unwrap),
+  /** Does this customer get an email when the product is back in stock? */
+  stockAlert: (slug) =>
+    api.get(`/products/${slug}/stock-alert/`).then((res) => unwrap(res).subscribed),
+  setStockAlert: (slug, wanted) =>
+    (wanted ? api.post : api.delete)(`/products/${slug}/stock-alert/`).then(
+      (res) => unwrap(res).subscribed,
+    ),
   /**
    * Side-by-side comparison payload for 2-4 products.
-   * Returns the unwrapped `data` field: `{ products, common_rows, spec_rows, field_groups }`.
-   * Backend: `GET /api/v1/products/compare/?ids=<slug>,<slug>`.
+   * Returns `{ products, common_rows, spec_rows, field_groups }`.
+   * @param {string[]} slugs
    */
-  compare: (slugs) => {
-    const ids = Array.isArray(slugs) ? slugs.join(',') : String(slugs || '');
-    return api.get('/products/compare/', { params: { ids } }).then(unwrap);
-  },
+  compare: (slugs, config) =>
+    api.get('/products/compare/', { params: { ids: slugs.join(',') }, ...config }).then(unwrap),
 };
 
 export default productService;

@@ -24,20 +24,20 @@ from django.urls import path
 
 from apps.compatibility import views
 
-
 app_name = "compatibility"
 
 urlpatterns = [
     # ---- rules (admin) ---------------------------------------------
     path("rules/", views.RuleListCreateView.as_view(), name="rules-list"),
     path(
-        "rules/<uuid:pk>/",
+        "rules/<int:pk>/",
         views.RuleDetailView.as_view(),
         name="rules-detail",
     ),
 
     # ---- public checker --------------------------------------------
     path("check/", views.CompatibilityCheckView.as_view(), name="check"),
+    path("fit/", views.CompatibilityFitView.as_view(), name="fit"),
 
     # ---- compatible products for a slot ----------------------------
     path(
@@ -68,7 +68,7 @@ urlpatterns = [
         name="attributes-list",
     ),
     path(
-        "attributes/<uuid:pk>/",
+        "attributes/<int:pk>/",
         views.CompatibilityAttributeDetailView.as_view(),
         name="attributes-detail",
     ),

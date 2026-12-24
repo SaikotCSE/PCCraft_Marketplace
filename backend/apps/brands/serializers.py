@@ -6,6 +6,14 @@ from rest_framework import serializers
 from apps.brands.models import Brand
 
 
+class BrandInlineSerializer(serializers.ModelSerializer):
+    """What a product card shows of its brand."""
+
+    class Meta:
+        model = Brand
+        fields = ("id", "name", "slug", "logo")
+
+
 class BrandListSerializer(serializers.ModelSerializer):
     """Compact representation used in dropdowns and pickers."""
 
@@ -24,14 +32,15 @@ class BrandListSerializer(serializers.ModelSerializer):
         )
 
     def get_product_count(self, obj: Brand) -> int:
-        try:
-            return obj.products.filter(is_active=True).count()  # type: ignore[attr-defined]
-        except Exception:
-            return 0
+        # Lists set it on every row up front.
+        count = getattr(obj, "product_count", None)
+        return obj.products.public().count() if count is None else count
 
 
 class BrandDetailSerializer(serializers.ModelSerializer):
     """Single-brand response."""
+
+    total_products = serializers.SerializerMethodField()
 
     class Meta:
         model = Brand
@@ -54,23 +63,5 @@ class BrandDetailSerializer(serializers.ModelSerializer):
         read_only_fields = ("id", "average_rating", "total_products",
                             "created_at", "updated_at")
 
-
-class BrandWriteSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Brand
-        fields = (
-            "id",
-            "name",
-            "slug",
-            "logo",
-            "banner",
-            "description",
-            "website",
-            "is_featured",
-            "is_active",
-            "display_order",
-        )
-        read_only_fields = ("id",)
-        extra_kwargs = {
-            "slug": {"required": False, "allow_blank": True},
-        }
+    def get_total_products(self, obj: Brand) -> int:
+        return obj.products.public().count()

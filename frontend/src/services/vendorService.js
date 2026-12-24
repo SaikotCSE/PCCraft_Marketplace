@@ -1,5 +1,5 @@
 import api from '@services/axiosInstance';
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap, unwrapPage } from '@services/envelope';
 
 export const vendorService = {
   // ---- reads (public) ----
@@ -7,10 +7,18 @@ export const vendorService = {
 
   // ---- vendor dashboard (read) ----
   // Backend mounts the vendor router at /api/v1/vendor/products/ (apps/products/urls.py).
-  myProducts: (params) => api.get('/vendor/products/', { params }).then(unwrap),
+  myProducts: (params) => api.get('/vendor/products/', { params }).then(unwrapPage),
+  /** Every product of the vendor, however many pages that takes. */
+  allMyProducts: async () => {
+    const products = [];
+    for (let page = 1, last = 1; page <= last; page += 1) {
+      const { results, pagination } = await vendorService.myProducts({ page, page_size: 100 });
+      products.push(...results);
+      last = pagination.total_pages;
+    }
+    return products;
+  },
   myProduct: (slug) => api.get(`/vendor/products/${slug}/`).then(unwrap),
-  myOrders: (params) => api.get('/orders/vendor/', { params }).then(unwrap),
-  myDashboard: () => api.get('/dashboard/vendor/').then(unwrap),
 
   // ---- Module 10 — vendor dashboard analytics ----
   // Backend mounts these at /api/v1/vendor/dashboard/* (apps/dashboard/vendor_analytics_urls.py).

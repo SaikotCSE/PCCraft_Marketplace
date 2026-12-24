@@ -13,19 +13,28 @@ from __future__ import annotations
 
 import logging
 import secrets
+from collections import Counter
+from collections.abc import Mapping
 from datetime import timedelta
-from typing import Any, Mapping
+from typing import Any
 
 from django.contrib.auth import authenticate
-from django.core.exceptions import ValidationError
+from django.contrib.auth.models import update_last_login
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.db.models.deletion import ProtectedError
 from django.utils import timezone
-from django.utils.translation import gettext_lazy as _
-
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.token_blacklist.models import (
+    BlacklistedToken,
+    OutstandingToken,
+)
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.models import (
+    BusinessType,
     CustomerProfile,
     CustomUser,
     EmailVerificationCode,
@@ -33,6 +42,10 @@ from apps.accounts.models import (
     VendorProfile,
     VendorStatus,
 )
+from apps.accounts.tokens import RotatingRefreshToken
+from apps.common.audit import log_action
+from apps.common.jobs import enqueue
+from apps.common.security import AccountLockoutPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +76,11 @@ class AuthService:
             email, password, full_name, phone,
             date_of_birth (optional), gender (optional), avatar (optional)
 
-        Re-registration semantics: if a row with this email already
-        exists but is **unverified**, treat the new POST as an upsert --
-        reset the password, refresh the profile fields, keep the same
-        primary key, deactivate the row again, and issue a fresh OTP.
-        This lets a customer resubmit the form as many times as they
-        want before they verify. Once the row is verified the email is
-        permanently taken and a duplicate POST returns ``email_taken``.
+        Re-registration semantics: while the row is a half-finished
+        customer sign-up (see ``CustomUser.can_restart_signup``) a new POST
+        replaces the password and profile fields and issues a fresh OTP, so
+        a customer can resubmit the form until they verify. In every other
+        case the email is taken.
         """
         password = data.get("password")
         if not password:
@@ -77,30 +88,23 @@ class AuthService:
 
         email = CustomUser.objects.normalize_email(data["email"]).lower()
         existing = (
-            CustomUser.all_objects.filter(email__iexact=email).first()
+            CustomUser.all_objects.select_for_update().filter(email__iexact=email).first()
         )
         if existing is not None:
-            if existing.is_verified:
+            if not existing.can_restart_signup:
                 raise AuthServiceError(
                     "An account with this email already exists.",
                     code="email_taken",
                     fields={"email": "Email already registered."},
                 )
-            # ── upsert path: re-activate the half-provisioned row ──
             existing.set_password(password)
             existing.full_name = data.get("full_name", existing.full_name)
             existing.phone = data.get("phone", existing.phone)
-            existing.role = UserRole.CUSTOMER
             existing.date_of_birth = data.get("date_of_birth", existing.date_of_birth)
             existing.gender = data.get("gender", existing.gender)
             avatar = data.get("avatar")
             if avatar:
                 existing.avatar = avatar
-            # Reset verification state so the new OTP is the only one
-            # in play. ``is_active`` stays False until the OTP is consumed
-            # -- this is what blocks login attempts during registration.
-            existing.is_verified = False
-            existing.is_active = False
             existing.failed_login_attempts = 0
             existing.is_locked = False
             existing.last_failed_login = None
@@ -128,9 +132,8 @@ class AuthService:
         # The post_save signal may have already created the profile;
         # ``get_or_create`` is the idempotent contract.
         profile, _ = CustomerProfile.objects.get_or_create(user=user)
-        # Issue a fresh 6-digit OTP and email it to the user. Failure
-        # to dispatch the email must not break registration — the user
-        # can always resend via /auth/resend-otp/.
+        # Until this code is consumed ``is_verified`` stays False, which is
+        # what blocks login. ``is_active`` only ever means "not suspended".
         AuthService.issue_verification_code(
             user=user,
             purpose=EmailVerificationCode.Purpose.SIGNUP,
@@ -177,87 +180,54 @@ class AuthService:
                 code="missing_documents",
             )
 
-        profile, created = VendorProfile.objects.get_or_create(
+        profile = VendorProfile.objects.create(
             user=user,
-            defaults={
-                "business_name": data.get("business_name", ""),
-                "owner_name": data.get("owner_name", ""),
-                "business_type": data.get("business_type", VendorProfile._meta.get_field("business_type").default),
-                "business_phone": data.get("business_phone", ""),
-                "trade_license_number": data.get("trade_license_number", ""),
-                "trade_license_doc": trade_license_doc,
-                "nid_number": data.get("nid_number", ""),
-                "nid_doc": nid_doc,
-                "business_address": data.get("business_address", {}),
-                "store_name": data.get("store_name", data.get("business_name", "")),
-                "store_description": data.get("store_description", ""),
-                "store_contact_email": data.get("store_contact_email", ""),
-                "store_logo": files.get("store_logo"),
-                "store_banner": files.get("store_banner"),
-                "vendor_return_policy": data.get("vendor_return_policy", ""),
-                "low_stock_threshold": data.get("low_stock_threshold", 5),
-                "status": VendorStatus.PENDING,
-            },
+            business_name=data.get("business_name", ""),
+            owner_name=data.get("owner_name", ""),
+            business_type=data.get("business_type", BusinessType.SOLE_PROP),
+            business_phone=data.get("business_phone", ""),
+            trade_license_number=data.get("trade_license_number", ""),
+            trade_license_doc=trade_license_doc,
+            nid_number=data.get("nid_number", ""),
+            nid_doc=nid_doc,
+            business_address=data.get("business_address", {}),
+            store_name=data.get("store_name") or data.get("business_name", ""),
+            store_description=data.get("store_description", ""),
+            store_contact_email=data.get("store_contact_email", ""),
+            vendor_return_policy=data.get("vendor_return_policy", ""),
+            low_stock_threshold=data.get("low_stock_threshold", 5),
+            status=VendorStatus.PENDING,
         )
-        if not created:
-            # Signal-created profile (shouldn't happen now that the
-            # signal doesn't auto-create vendor profiles, but keep the
-            # safety net for any historical rows). Fill the fields.
-            profile.business_name = data.get("business_name", profile.business_name)
-            profile.owner_name = data.get("owner_name", profile.owner_name)
-            profile.business_type = data.get(
-                "business_type", profile.business_type
-            )
-            profile.business_phone = data.get("business_phone", profile.business_phone)
-            profile.trade_license_number = data.get(
-                "trade_license_number", profile.trade_license_number
-            )
-            profile.trade_license_doc = trade_license_doc or profile.trade_license_doc
-            profile.nid_number = data.get("nid_number", profile.nid_number)
-            profile.nid_doc = nid_doc or profile.nid_doc
-            profile.business_address = data.get(
-                "business_address", profile.business_address
-            )
-            profile.store_name = data.get(
-                "store_name", data.get("business_name", profile.store_name)
-            )
-            profile.store_description = data.get(
-                "store_description", profile.store_description
-            )
-            profile.store_contact_email = data.get(
-                "store_contact_email", profile.store_contact_email
-            )
-            if files.get("store_logo"):
-                profile.store_logo = files["store_logo"]
-            if files.get("store_banner"):
-                profile.store_banner = files["store_banner"]
-            profile.vendor_return_policy = data.get(
-                "vendor_return_policy", profile.vendor_return_policy
-            )
-            profile.low_stock_threshold = data.get(
-                "low_stock_threshold", profile.low_stock_threshold
-            )
-            profile.status = VendorStatus.PENDING
-            # Full save so ``VendorProfile.save()`` runs and generates
-            # the slug if it was missing.
-            profile.save()
-        # Notify staff asynchronously. The task body lives in
-        # ``apps/accounts/tasks.py`` (CLAUDE.md: every Celery task goes
-        # in its app's ``tasks.py`` as ``@shared_task``). We swallow
-        # broker errors so a missing Redis never blocks registration --
-        # the user still gets a successful response and the profile is
-        # marked PENDING for the staff to discover via the admin queue.
-        try:
-            from apps.accounts.tasks import notify_admins_new_vendor
 
-            notify_admins_new_vendor.delay(profile.pk)
-        except Exception:  # pragma: no cover -- broker down / EAGER mode off
-            logger.exception(
-                "accounts.register_vendor -- celery dispatch failed for profile_id=%s",
-                profile.pk,
-            )
+        from apps.accounts.tasks import notify_admins_new_vendor
+
+        enqueue(notify_admins_new_vendor, profile.pk)
         logger.info("accounts.register_vendor ok user_id=%s store=%s", user.pk, profile.store_slug)
         return user, profile
+
+    @staticmethod
+    def ensure_vendor_profile(user: CustomUser) -> VendorProfile:
+        """Return the vendor's profile, creating a draft when there is none.
+
+        A user whose role was changed to vendor by an admin never filled in the
+        application form. The draft starts as ``INFO_REQUESTED`` so the vendor
+        is told what is missing and cannot sell before staff approve it.
+        """
+        try:
+            return user.vendor_profile
+        except VendorProfile.DoesNotExist:
+            name = user.full_name or user.email.split("@")[0]
+            return VendorProfile.objects.create(
+                user=user,
+                business_name=name,
+                owner_name=name,
+                store_name=name[:120],
+                status=VendorStatus.INFO_REQUESTED,
+                rejection_reason=(
+                    "Complete your business details and upload your trade licence "
+                    "and NID so we can review your store."
+                ),
+            )
 
     # ───────────────────────── email OTP (verification) ─────────────────────────
     # These three methods back ``VerifyEmailView`` and ``ResendOTPView``:
@@ -286,6 +256,7 @@ class AuthService:
         return f"{secrets.randbelow(upper):0{length}d}"
 
     @staticmethod
+    @transaction.atomic
     def issue_verification_code(
         *,
         user: CustomUser,
@@ -327,18 +298,9 @@ class AuthService:
         # the hash against that, then write it back.
         row.code_hash = row.compute_hash(code)
         row.save(update_fields=["code_hash", "updated_at"])
-        # Best-effort dispatch: broker problems must not break the caller.
-        try:
-            from apps.accounts.tasks import send_verification_email
+        from apps.accounts.tasks import send_verification_email
 
-            send_verification_email.delay(
-                str(user.pk), code, purpose, str(row.pk)
-            )
-        except Exception:  # pragma: no cover
-            logger.exception(
-                "accounts.issue_verification_code -- celery dispatch failed user_id=%s",
-                user.pk,
-            )
+        enqueue(send_verification_email, str(user.pk), code, purpose, str(row.pk))
         logger.info(
             "accounts.issue_verification_code ok user_id=%s purpose=%s code_id=%s",
             user.pk, purpose, row.pk,
@@ -346,257 +308,282 @@ class AuthService:
         return row, code
 
     @staticmethod
-    @transaction.atomic
+    def _consume_code(
+        *,
+        user: CustomUser,
+        code: str,
+        purpose: str,
+        ip_address: str | None,
+    ) -> None:
+        """Mark the user's current code as used, or raise ``AuthServiceError``.
+
+        The error is raised only after the transaction has committed. Raising
+        inside it would roll back the ``attempts`` counter, and the limit on
+        guesses would never be reached.
+        """
+        failure: AuthServiceError | None = None
+        with transaction.atomic():
+            # Lock the row so two requests can't consume the same code.
+            row = (
+                EmailVerificationCode.objects
+                .select_for_update()
+                .filter(user=user, purpose=purpose, used_at__isnull=True)
+                .order_by("-created_at")
+                .first()
+            )
+            if row is None:
+                failure = AuthServiceError(
+                    "No active verification code. Please request a new one.",
+                    code="no_active_code",
+                )
+            elif row.is_expired:
+                row.is_active = False
+                failure = AuthServiceError(
+                    "The verification code has expired. Please request a new one.",
+                    code="code_expired",
+                )
+            elif row.matches(code):
+                row.used_at = timezone.now()
+                row.is_active = False
+            else:
+                row.attempts += 1
+                row.last_attempt_ip = ip_address or row.last_attempt_ip
+                if row.attempts >= AuthService.OTP_MAX_ATTEMPTS:
+                    row.is_active = False
+                    failure = AuthServiceError(
+                        "Too many failed attempts. Please request a new code.",
+                        code="too_many_attempts",
+                    )
+                else:
+                    failure = AuthServiceError(
+                        "The code you entered is incorrect.",
+                        code="invalid_code",
+                    )
+            if row is not None:
+                row.save(update_fields=[
+                    "used_at", "is_active", "attempts", "last_attempt_ip", "updated_at",
+                ])
+        if failure is not None:
+            raise failure
+
+    @staticmethod
     def verify_email(
         *,
         email: str,
         code: str,
         ip_address: str | None = None,
-        purpose: str = EmailVerificationCode.Purpose.SIGNUP,
     ) -> tuple[CustomUser, dict[str, str]]:
-        """Consume the latest matching OTP and return ``(user, tokens)``.
+        """Consume a sign-up code and return ``(user, tokens)``.
 
-        Atomically validates the code, marks the row used, flips
-        ``user.is_verified=True``, and mints access+refresh JWTs so the
-        caller can return them straight to the frontend (mirrors the
-        login response envelope — frontend doesn't need a follow-up
-        ``POST /auth/login/`` round-trip).
+        The caller can hand the tokens straight to the frontend, which saves
+        the customer a separate login right after verifying.
 
-        Raises ``AuthServiceError`` with distinct ``code`` values for
-        every failure mode; views surface them without modification.
+        Raises ``AuthServiceError`` with a distinct ``code`` for every failure
+        mode; views surface them without modification.
         """
-        email_norm = (email or "").strip().lower()
-        if not email_norm:
-            raise AuthServiceError("Email is required.", code="invalid_email")
-        code_norm = (code or "").strip()
-        if not code_norm:
-            raise AuthServiceError("Code is required.", code="invalid_code")
-
-        try:
-            user = CustomUser.all_objects.get(email__iexact=email_norm)
-        except CustomUser.DoesNotExist as exc:
-            raise AuthServiceError(
-                "Invalid code or email.",
-                code="not_found",
-            ) from exc
-
+        user = CustomUser.all_objects.filter(email__iexact=(email or "").strip()).first()
+        if user is None or not user.is_active or not user.is_customer:
+            raise AuthServiceError("Invalid code or email.", code="not_found")
         if user.is_verified:
             raise AuthServiceError(
                 "This email is already verified.",
                 code="already_verified",
             )
+        AuthService._consume_code(
+            user=user,
+            code=(code or "").strip(),
+            purpose=EmailVerificationCode.Purpose.SIGNUP,
+            ip_address=ip_address,
+        )
+        user.is_verified = True
+        user.save(update_fields=["is_verified", "updated_at"])
+        update_last_login(None, user)
+        logger.info("accounts.verify_email ok user_id=%s", user.pk)
+        return user, AuthService.issue_tokens(user)
 
-        # Lock the latest active row for this user+purpose so concurrent
-        # verifies can't double-consume the same code.
-        row = (
-            EmailVerificationCode.objects
-            .select_for_update()
-            .filter(
-                user=user,
-                purpose=purpose,
-                is_active=True,
-                used_at__isnull=True,
-            )
+    @staticmethod
+    def _cooldown_remaining(user: CustomUser, purpose: str) -> int:
+        """Seconds until another code may be sent, 0 when it is allowed now."""
+        # ``all_objects``: a used or invalidated code still counts, otherwise
+        # burning one would open the door to unlimited emails.
+        latest = (
+            EmailVerificationCode.all_objects.filter(user=user, purpose=purpose)
             .order_by("-created_at")
             .first()
         )
-        if row is None:
-            raise AuthServiceError(
-                "No active verification code. Please request a new one.",
-                code="no_active_code",
-            )
-        if row.is_expired:
-            row.is_active = False
-            row.save(update_fields=["is_active", "updated_at"])
-            raise AuthServiceError(
-                "The verification code has expired. Please request a new one.",
-                code="code_expired",
-            )
-        if row.attempts >= AuthService.OTP_MAX_ATTEMPTS:
-            row.is_active = False
-            row.save(update_fields=["is_active", "updated_at"])
-            raise AuthServiceError(
-                "Too many failed attempts. Please request a new code.",
-                code="too_many_attempts",
-            )
-        if not row.matches(code_norm):
-            row.attempts += 1
-            row.last_attempt_ip = ip_address or row.last_attempt_ip
-            update_fields = ["attempts", "updated_at"]
-            if ip_address:
-                update_fields.append("last_attempt_ip")
-            row.save(update_fields=update_fields)
-            raise AuthServiceError(
-                "The code you entered is incorrect.",
-                code="invalid_code",
-            )
-
-        # Success: flip flags on both the row and the user.
-        row.used_at = timezone.now()
-        row.is_active = False
-        row.attempts += 1
-        row.save(update_fields=["used_at", "is_active", "attempts", "updated_at"])
-
-        update_user = []
-        if not user.is_verified:
-            user.is_verified = True
-            update_user.append("is_verified")
-        if not user.is_active:
-            user.is_active = True
-            update_user.append("is_active")
-        if update_user:
-            update_user.append("updated_at")
-            user.save(update_fields=update_user)
-
-        tokens = AuthService.issue_tokens(user)
-        logger.info(
-            "accounts.verify_email ok user_id=%s purpose=%s code_id=%s",
-            user.pk, purpose, row.pk,
-        )
-        return user, tokens
+        if latest is None:
+            return 0
+        elapsed = (timezone.now() - latest.created_at).total_seconds()
+        return max(0, int(AuthService.OTP_RESEND_COOLDOWN_SECONDS - elapsed))
 
     @staticmethod
-    def resend_verification_code(
-        *,
-        email: str,
-        purpose: str = EmailVerificationCode.Purpose.SIGNUP,
-    ) -> None:
-        """Issue a fresh OTP, respecting a per-user cooldown.
+    def resend_verification_code(*, email: str) -> None:
+        """Issue a fresh sign-up OTP, respecting a per-user cooldown.
 
         Error codes (raised as :class:`AuthServiceError`)::
 
-        * ``"not_found"``        — no user with that email.
-        * ``"already_verified"`` — user is already verified, no work.
+        * ``"not_found"``        — no open sign-up for that email. The view
+          hides this behind a generic 200 so accounts can't be enumerated.
         * ``"resend_too_soon"``  — a code was issued less than
-          ``OTP_RESEND_COOLDOWN_SECONDS`` ago. The view collapses the
-          first two to a generic 200 (enumeration prevention); only
-          ``resend_too_soon`` propagates with HTTP 429 so the user can
-          see the cooldown text in the toast.
-
-        Silently catches broker errors so the resend endpoint remains a
-        success envelope even when the SMTP backend is down.
+          ``OTP_RESEND_COOLDOWN_SECONDS`` ago. Surfaces as HTTP 429.
         """
-        email_norm = (email or "").strip().lower()
-        if not email_norm:
+        user = CustomUser.all_objects.filter(email__iexact=(email or "").strip()).first()
+        if user is None or not user.can_restart_signup:
+            raise AuthServiceError("No account matches that email.", code="not_found")
+        wait = AuthService._cooldown_remaining(user, EmailVerificationCode.Purpose.SIGNUP)
+        if wait:
             raise AuthServiceError(
-                "Email is required.",
-                code="invalid_email",
-                fields={"email": "This field is required."},
+                "Please wait a moment before requesting a new code.",
+                code="resend_too_soon",
+                fields={"email": f"Try again in {wait}s."},
             )
+        AuthService.issue_verification_code(user=user)
+
+    # ───────────────────────── passwords ─────────────────────────
+    @staticmethod
+    def request_password_reset(*, email: str) -> None:
+        """Email a reset code when the account exists; otherwise do nothing.
+
+        Never raises for an unknown or suspended account, so the endpoint
+        gives the same answer for every address.
+        """
+        user = CustomUser.all_objects.filter(email__iexact=(email or "").strip()).first()
+        if user is None or not user.is_active:
+            logger.info("accounts.password_reset ignored, no active account")
+            return
+        purpose = EmailVerificationCode.Purpose.PASSWORD_RESET
+        if AuthService._cooldown_remaining(user, purpose):
+            return
+        AuthService.issue_verification_code(user=user, purpose=purpose)
+
+    @staticmethod
+    def reset_password(
+        *,
+        email: str,
+        code: str,
+        new_password: str,
+        ip_address: str | None = None,
+    ) -> None:
+        """Set a new password after checking the emailed reset code."""
+        user = CustomUser.all_objects.filter(email__iexact=(email or "").strip()).first()
+        if user is None or not user.is_active:
+            # Same answer as a wrong code, so the endpoint doesn't reveal
+            # which addresses have an account.
+            raise AuthServiceError("The code you entered is incorrect.", code="invalid_code")
         try:
-            user = CustomUser.all_objects.get(email__iexact=email_norm)
-        except CustomUser.DoesNotExist as exc:
+            validate_password(new_password, user=user)
+        except DjangoValidationError as exc:
             raise AuthServiceError(
-                "No account matches that email.",
-                code="not_found",
+                exc.messages[0], code="weak_password", fields={"new_password": exc.messages},
             ) from exc
-        if user.is_verified:
-            raise AuthServiceError(
-                "This email is already verified.",
-                code="already_verified",
-            )
-        # Cooldown is enforced against the most recent issued row,
-        # regardless of whether it has expired (sending a second code
-        # during cooldown wastes an email and makes brute-forcing trivial).
-        latest = (
-            EmailVerificationCode.objects.filter(user=user, purpose=purpose)
-            .order_by("-created_at")
-            .first()
+        AuthService._consume_code(
+            user=user,
+            code=(code or "").strip(),
+            purpose=EmailVerificationCode.Purpose.PASSWORD_RESET,
+            ip_address=ip_address,
         )
-        if latest is not None:
-            elapsed = (timezone.now() - latest.created_at).total_seconds()
-            if elapsed < AuthService.OTP_RESEND_COOLDOWN_SECONDS:
-                raise AuthServiceError(
-                    "Please wait a moment before requesting a new code.",
-                    code="resend_too_soon",
-                    fields={"email": (
-                        f"Try again in {int(AuthService.OTP_RESEND_COOLDOWN_SECONDS - elapsed)}s."
-                    )},
-                )
-        # Failure to dispatch is logged-only; we *don't* surface it as
-        # a user-visible error because the very next call to resend will
-        # still be inside the cooldown window anyway.
-        try:
-            AuthService.issue_verification_code(user=user, purpose=purpose)
-        except Exception:  # pragma: no cover
-            logger.exception(
-                "accounts.resend_verification_code -- issue failed user_id=%s",
-                user.pk,
-            )
+        AuthService.set_password(user, new_password)
+        if user.is_customer and not user.is_verified:
+            # The code reached this mailbox, which is all sign-up checks too.
+            user.is_verified = True
+            user.save(update_fields=["is_verified", "updated_at"])
+        AccountLockoutPolicy.reset(user)
+        logger.info("accounts.reset_password ok user_id=%s", user.pk)
+
+    @staticmethod
+    @transaction.atomic
+    def set_password(user: CustomUser, new_password: str) -> None:
+        """Change the password and sign the user out everywhere."""
+        user.set_password(new_password)
+        user.save(update_fields=["password", "updated_at"])
+        AuthService.revoke_sessions(user)
+
+    @staticmethod
+    def revoke_sessions(user: CustomUser) -> None:
+        """Blacklist every refresh token the user still holds."""
+        tokens = OutstandingToken.objects.filter(
+            user=user, expires_at__gt=timezone.now(), blacklistedtoken__isnull=True,
+        )
+        BlacklistedToken.objects.bulk_create(
+            [BlacklistedToken(token=token) for token in tokens], ignore_conflicts=True,
+        )
 
     # ───────────────────────── login / logout ─────────────────────────
     @staticmethod
     def authenticate_login(email: str, password: str, expected_role: str) -> CustomUser:
-        """Validate credentials AND that the user's role matches ``expected_role``.
+        """Check the credentials and that the account may use this portal.
 
-        Raises ``AuthServiceError`` with ``code='unauthenticated'`` for
-        bad creds and ``code='role_mismatch'`` for the role gate.
+        Raises ``AuthServiceError`` with one of these codes:
+        ``unauthenticated``, ``account_disabled``, ``email_not_verified`` or
+        ``role_mismatch``. All but the first mean the password was correct.
         """
-        if expected_role not in {choice for choice, _ in UserRole.choices}:
-            raise AuthServiceError("Invalid role.", code="invalid_role")
-
+        email = (email or "").strip().lower()
         user = authenticate(username=email, password=password)
         if user is None:
+            # Django refuses inactive users before looking at the password.
+            # Only tell the rightful owner that the account is suspended.
+            suspended = CustomUser.all_objects.filter(email__iexact=email, is_active=False).first()
+            if suspended is not None and suspended.check_password(password):
+                raise AuthServiceError(
+                    "This account has been suspended. Please contact support.",
+                    code="account_disabled",
+                )
             raise AuthServiceError("Invalid email or password.", code="unauthenticated")
-        if not user.is_active:
-            raise AuthServiceError("This account is disabled.", code="account_disabled")
-        # Admin / superuser accounts never go through the OTP sign-up
-        # flow (``manage.py createsuperuser`` and the Django admin do
-        # not issue a code), so exempt them from the is_verified gate.
-        # For customers and vendors, ``is_verified`` flips to ``True``
-        # only when the signup OTP is consumed.
-        is_admin_user = (
-            getattr(user, "is_superuser", False)
-            or user.role == UserRole.ADMIN
-        )
-        if not is_admin_user and not user.is_verified:
-            # Module 1 hardening: a customer/vendor who has not yet
-            # consumed their signup OTP is **never** allowed to sign in,
-            # even with the correct password. They must verify first;
-            # re-registering with the same email (until verified) issues
-            # a fresh OTP, so there's no dead-end.
-            raise AuthServiceError(
-                "Please verify your email before signing in. "
-                "Check your inbox for the 6-digit code, or re-register "
-                "to receive a new one.",
-                code="email_not_verified",
-            )
         if user.role != expected_role:
             raise AuthServiceError(
-                "This account cannot sign in via this portal.",
+                "This account does not have the selected role.",
                 code="role_mismatch",
             )
+        # Only customers confirm their email with a code. Vendors are vetted by
+        # staff instead, and have to be able to sign in while that is pending to
+        # see the decision and upload missing documents; everything they could
+        # sell with is gated on ``IsApprovedVendor``.
+        if user.is_customer and not user.is_verified:
+            raise AuthServiceError(
+                "Please verify your email before signing in. "
+                "Check your inbox for the 6-digit code.",
+                code="email_not_verified",
+            )
+        update_last_login(None, user)
         return user
+
+    @staticmethod
+    def refresh_session(refresh_token: str) -> tuple[CustomUser, dict[str, str]]:
+        """Trade a refresh token for a new pair; the old one stops working.
+
+        It does work for another half a minute, see :class:`RotatingRefreshToken`.
+        """
+        try:
+            token = RotatingRefreshToken(refresh_token)
+            user = CustomUser.all_objects.filter(pk=token.payload.get("user_id")).first()
+            if user is None or not user.is_active:
+                raise TokenError("The account is gone or suspended.")
+            token.blacklist()
+        except (TokenError, DjangoValidationError) as exc:
+            raise AuthServiceError(
+                "Refresh token is invalid or expired.", code="invalid_token",
+            ) from exc
+        # Minted from the user row, so a changed role takes effect here.
+        tokens = AuthService.issue_tokens(user)
+        token.remember_successor(tokens["refresh"])
+        return user, tokens
 
     @staticmethod
     def issue_tokens(user: CustomUser) -> dict[str, str]:
         """Mint a fresh access+refresh JWT pair (with role embedded)."""
         refresh = RefreshToken.for_user(user)
-        # Mirror the custom claims injected by ``LoginSerializer``.
         refresh["role"] = user.role
         refresh["full_name"] = user.full_name
         refresh["is_verified"] = user.is_verified
         return {"access": str(refresh.access_token), "refresh": str(refresh)}
 
     @staticmethod
-    def blacklist_refresh(refresh_token: str) -> None:
-        """Best-effort blacklist -- log and re-raise as ``AuthServiceError``."""
-        if not refresh_token:
-            raise AuthServiceError("Refresh token missing.", code="missing_token")
+    def end_session(refresh_token: str | None) -> None:
+        """Make sure the token can't be used any more, if it still could."""
         try:
-            RefreshToken(refresh_token).blacklist()
-        except Exception as exc:  # noqa: BLE001 -- surface as auth_error
-            logger.warning("accounts.blacklist_refresh failed: %s", exc)
-            raise AuthServiceError(
-                "Refresh token is invalid or already revoked.",
-                code="invalid_token",
-            ) from exc
-
-    # ───────────────────────── notifications ─────────────────────────
-    # The Celery task ``apps.accounts.tasks.notify_admins_new_vendor`` is
-    # dispatched inline in ``register_vendor`` above. We keep the import
-    # there lazy so module import stays cheap (and so a missing broker
-    # never breaks registration -- the profile still goes to PENDING).
+            RefreshToken(refresh_token or "").blacklist()
+        except TokenError:
+            logger.info("accounts.end_session: the token was not usable anyway")
 
 
 # ====================================================================
@@ -661,18 +648,27 @@ class UserAdminService:
     @staticmethod
     def list_users(*, search: str | None = None, role: str | None = None, status: str | None = None):
         """Return a queryset of :class:`CustomUser`. Uses ``all_objects``
-        so admins see suspended / soft-deleted accounts too."""
-        qs = CustomUser.all_objects.all()
+        so admins see suspended / soft-deleted accounts too.
+
+        ``status`` is ``active``, ``inactive`` (alias ``suspended``) or
+        ``locked``; ``search`` matches email, name and phone.
+        """
+        qs = CustomUser.all_objects.select_related("vendor_profile")
         if role:
             qs = qs.filter(role=role)
         if status == "active":
             qs = qs.filter(is_active=True)
-        elif status == "suspended":
+        elif status in {"inactive", "suspended"}:
             qs = qs.filter(is_active=False)
-        if search:
-            term = search.strip()
-            if term:
-                qs = qs.filter(email__icontains=term)
+        elif status == "locked":
+            qs = qs.filter(is_locked=True)
+        term = (search or "").strip()
+        if term:
+            qs = qs.filter(
+                Q(email__icontains=term)
+                | Q(full_name__icontains=term)
+                | Q(phone__icontains=term)
+            )
         return qs.order_by("-created_at")
 
     @staticmethod
@@ -762,6 +758,7 @@ class UserAdminService:
         if user.is_active:
             user.is_active = False
             user.save(update_fields=["is_active", "updated_at"])
+            AuthService.revoke_sessions(user)
         UserAdminService._audit(actor, "user.suspend", user, reason)
         return user
 
@@ -866,8 +863,22 @@ class UserAdminService:
         previous = user.role
         if previous == new_role:
             return user
+        becomes_admin = new_role == UserRole.ADMIN
+        if becomes_admin and not getattr(actor, "is_superuser", False):
+            raise UserAdminServiceError(
+                "insufficient_privilege",
+                "Only a superuser can make someone an administrator.",
+                http_status=403,
+            )
         user.role = new_role
-        user.save(update_fields=["role", "updated_at"])
+        # ``IsAdmin`` and the Django admin look at these flags, not at the
+        # role, so they have to move together.
+        user.is_staff = becomes_admin
+        if not becomes_admin:
+            user.is_superuser = False
+        user.save(update_fields=["role", "is_staff", "is_superuser", "updated_at"])
+        if new_role == UserRole.VENDOR:
+            AuthService.ensure_vendor_profile(user)
         UserAdminService._audit(
             actor, "user.change_role", user, reason,
             metadata={"from": previous, "to": new_role},
@@ -903,6 +914,7 @@ class UserAdminService:
         UserAdminService._ensure_can_manage(actor, user)
         if user.is_active:
             user.soft_delete()
+            AuthService.revoke_sessions(user)
         UserAdminService._audit(actor, "user.soft_delete", user, reason)
         return user
 
@@ -918,51 +930,33 @@ class UserAdminService:
     # than a generic 500 traceback from ``ProtectedError``.
     @staticmethod
     def _collect_hard_delete_blockers(user: CustomUser) -> list[dict]:
-        """Return ``[{model, field, count, label}, ...]`` for every
-        foreign key that would block this user's permanent delete.
+        """Return ``[{model, field, count, label}, ...]`` for the rows that
+        would block this user's permanent delete.
 
-        Imports are local to keep the module load graph cheap and to
-        avoid hard-coupling ``apps.accounts`` to optional apps.
+        Soft-deleted rows are counted too, because the database constraint
+        does not know about soft deletes.
         """
-        blockers: list[dict] = []
+        from apps.orders.models import Order, OrderItem, ReturnRequest
+        from apps.products.models import Product
+        from apps.reviews.models import Review
 
-        def _add(qs, model_label: str, field_name: str, count: int) -> None:
-            if count <= 0:
-                return
-            blockers.append({
-                "model": model_label,
-                "field": field_name,
-                "count": count,
-                "label": f"{count} {model_label} row{'s' if count != 1 else ''}",
-            })
-
-        # orders.Order.user (PROTECT, related_name='orders')
-        try:
-            from apps.orders.models import Order
-        except Exception:  # pragma: no cover -- app not installed
-            Order = None  # type: ignore[assignment]
-        if Order is not None:
-            count = Order.objects.filter(user=user).count()
-            _add(Order.objects.all(), "Order", "user", count)
-
-        # orders.ReturnRequest.customer (PROTECT, related_name='return_requests')
-        try:
-            from apps.orders.models import ReturnRequest
-        except Exception:  # pragma: no cover -- app not installed
-            ReturnRequest = None  # type: ignore[assignment]
-        if ReturnRequest is not None:
-            count = ReturnRequest.objects.filter(customer=user).count()
-            _add(ReturnRequest.objects.all(), "ReturnRequest", "customer", count)
-
-        # reviews.Review.user (PROTECT, related_name='reviews')
-        try:
-            from apps.reviews.models import Review
-        except Exception:  # pragma: no cover -- app not installed
-            Review = None  # type: ignore[assignment]
-        if Review is not None:
-            count = Review.objects.filter(user=user).count()
-            _add(Review.objects.all(), "Review", "user", count)
-
+        checks = (
+            ("Order", "user", Order.all_objects.filter(user=user)),
+            ("ReturnRequest", "customer", ReturnRequest.all_objects.filter(customer=user)),
+            ("Review", "user", Review.all_objects.filter(user=user)),
+            ("Product", "vendor", Product.all_objects.filter(vendor__user=user)),
+            ("OrderItem", "vendor", OrderItem.all_objects.filter(vendor__user=user)),
+        )
+        blockers = []
+        for model, field, rows in checks:
+            count = rows.count()
+            if count:
+                blockers.append({
+                    "model": model,
+                    "field": field,
+                    "count": count,
+                    "label": f"{count} {model} row{'s' if count != 1 else ''}",
+                })
         return blockers
 
     @staticmethod
@@ -1036,23 +1030,17 @@ class UserAdminService:
             user.delete()
         except ProtectedError as exc:
             # Defensive: a ``PROTECT`` FK we did not list above still
-            # blocked the delete. Translate into the same structured
-            # 409 the pre-flight check would have produced, using the
-            # model names Django actually reported. ``protected_objects``
-            # is a queryset of every offending row.
-            live_blockers: list[dict] = []
-            for obj in exc.protected_objects:
-                live_blockers.append({
-                    "model": type(obj).__name__,
-                    "field": next(
-                        (f.name for f in type(obj)._meta.fields
-                         if getattr(f, "remote_field", None)
-                         and getattr(f.remote_field, "model", None) is CustomUser),
-                        "user",
-                    ),
-                    "count": 1,
-                    "label": f"{type(obj).__name__} row",
-                })
+            # blocked the delete. Report it in the same shape.
+            counts = Counter(type(obj).__name__ for obj in exc.protected_objects)
+            live_blockers = [
+                {
+                    "model": model,
+                    "field": "user",
+                    "count": count,
+                    "label": f"{count} {model} row{'s' if count != 1 else ''}",
+                }
+                for model, count in counts.items()
+            ]
             logger.warning(
                 "accounts.hard_delete unexpected ProtectedError user_id=%s offenders=%s",
                 user.pk, [b["model"] for b in live_blockers],
@@ -1069,43 +1057,15 @@ class UserAdminService:
             ) from exc
 
         UserAdminService._audit(
-            actor, "user.hard_delete", target=None,
+            actor, "user.hard_delete", target=snapshot["id"],
             reason=reason, metadata=snapshot,
         )
         return snapshot
 
     @staticmethod
     def _audit(actor, action: str, target, reason: str | None = None, metadata=None):
-        """Best-effort audit log write.
-
-        Failures are logged but never re-raised: a broken audit trail
-        must not block a real user-state change. The ``import`` is
-        inside the function so a missing ``apps.common.audit`` module
-        during early bootstraps does not crash the service.
-
-        Args:
-            actor: User performing the action (may be ``None`` for
-                system-initiated flows).
-            action: Stable action code, e.g. ``"user.suspend"``.
-            target: Object the action targets (usually a ``CustomUser``).
-            reason: Optional human-readable reason.
-            metadata: Optional dict of extra structured context.
-        """
-        try:
-            from apps.common.audit import log_action  # type: ignore
-        except Exception:  # pragma: no cover
-            logger.warning("apps.common.audit not available; skipping audit for %s", action)
-            return
-        try:
-            log_action(
-                actor=actor,
-                action=action,
-                target=target,
-                reason=reason,
-                metadata=metadata,
-            )
-        except Exception:  # pragma: no cover
-            logger.exception("audit log failed for %s", action)
+        """Record the action in the audit log (best effort, never raises)."""
+        log_action(actor=actor, action=action, target=target, reason=reason, metadata=metadata)
 
 
 class VendorAdminService:
@@ -1152,7 +1112,7 @@ class VendorAdminService:
 
     @staticmethod
     def get_vendor(vendor_id) -> VendorProfile:
-        """Fetch a single :class:`VendorProfile` by primary key.
+        """Fetch and lock a :class:`VendorProfile`. Call inside a transaction.
 
         Args:
             vendor_id: Primary key of the target vendor.
@@ -1166,7 +1126,13 @@ class VendorAdminService:
                 exists (``code='not_found'``, ``http_status=404``).
         """
         try:
-            return VendorProfile.all_objects.select_related("user").get(pk=vendor_id)
+            # ``of=("self",)``: lock the application, not the joined user.
+            return (
+                VendorProfile.all_objects
+                .select_for_update(of=("self",))
+                .select_related("user")
+                .get(pk=vendor_id)
+            )
         except VendorProfile.DoesNotExist as exc:
             raise VendorAdminServiceError(
                 "not_found",
@@ -1174,6 +1140,13 @@ class VendorAdminService:
                 fields={"vendor_id": "No vendor with that id."},
                 http_status=404,
             ) from exc
+
+    @staticmethod
+    def _notify(vendor: VendorProfile) -> None:
+        """Email the vendor about the decision once it is committed."""
+        from apps.accounts.tasks import notify_vendor_decision
+
+        enqueue(notify_vendor_decision, vendor.pk, vendor.status, vendor.rejection_reason)
 
     @staticmethod
     @transaction.atomic
@@ -1212,7 +1185,6 @@ class VendorAdminService:
                 "A rejected vendor must re-submit before being approved again.",
                 http_status=400,
             )
-        from django.utils import timezone
         vendor.status = VendorStatus.APPROVED
         vendor.approved_at = timezone.now()
         vendor.approved_by = actor
@@ -1240,6 +1212,7 @@ class VendorAdminService:
         UserAdminService._audit(
             actor, "vendor.approve", vendor, reason,
         )
+        VendorAdminService._notify(vendor)
         return vendor
 
     @staticmethod
@@ -1287,6 +1260,7 @@ class VendorAdminService:
         UserAdminService._audit(
             actor, "vendor.reject", vendor, reason,
         )
+        VendorAdminService._notify(vendor)
         return vendor
 
     @staticmethod
@@ -1336,4 +1310,5 @@ class VendorAdminService:
         UserAdminService._audit(
             actor, "vendor.request_info", vendor, message,
         )
+        VendorAdminService._notify(vendor)
         return vendor

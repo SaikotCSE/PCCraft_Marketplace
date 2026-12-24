@@ -34,38 +34,43 @@ const VendorReplyModal = ({ open, onClose, review }) => {
   const tooLong = text.length > REPLY_MAX;
   const showError = touched && (tooShort || tooLong);
 
+  const done = (message) => {
+    toast.success(message);
+    qc.invalidateQueries({ queryKey: ['vendor-reviews'] });
+    onClose?.();
+  };
   const submit = useMutation({
     mutationFn: () => reviewService.vendorReply(review.id, text.trim()),
-    onSuccess: () => {
-      toast.success(isEdit ? 'Reply updated.' : 'Reply posted.');
-      // Invalidate all the queries that show this reply so the parent
-      // card re-renders with the new content.
-      qc.invalidateQueries({ queryKey: ['reviews'] });
-      qc.invalidateQueries({ queryKey: ['vendor-reviews'] });
-      qc.invalidateQueries({ queryKey: ['admin-reviews'] });
-      onClose?.();
-    },
-    onError: (err) => {
-      const detail =
-        err?.response?.data?.error?.message ||
-        err?.response?.data?.detail ||
-        'Could not save your reply.';
-      toast.error(detail);
-    },
+    onSuccess: () => done(isEdit ? 'Reply updated.' : 'Reply posted.'),
   });
+  const remove = useMutation({
+    mutationFn: () => reviewService.vendorRemoveReply(review.id),
+    onSuccess: () => done('Reply deleted.'),
+  });
+  const busy = submit.isPending || remove.isPending;
 
   return (
     <Modal
       open={open}
-      onClose={submit.isPending ? undefined : onClose}
+      onClose={busy ? undefined : onClose}
       size="lg"
       title={isEdit ? 'Edit Reply' : 'Reply to this review'}
       footer={
         <>
+          {isEdit && (
+            <button
+              type="button"
+              onClick={() => remove.mutate()}
+              disabled={busy}
+              className="mr-auto rounded-lg px-4 py-2 text-sm font-medium text-danger-700 hover:bg-red-50"
+            >
+              {remove.isPending ? 'Deleting…' : 'Delete reply'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onClose}
-            disabled={submit.isPending}
+            disabled={busy}
             className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-text-secondary hover:bg-surface-100"
           >
             Cancel
@@ -76,7 +81,7 @@ const VendorReplyModal = ({ open, onClose, review }) => {
               setTouched(true);
               if (!tooShort && !tooLong) submit.mutate();
             }}
-            disabled={submit.isPending || tooShort || tooLong}
+            disabled={busy || tooShort || tooLong}
             className="inline-flex items-center justify-center rounded-lg bg-accent-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent-600 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {submit.isPending
@@ -129,12 +134,6 @@ const VendorReplyModal = ({ open, onClose, review }) => {
         {isEdit && review?.vendor_replied_at && (
           <p className="text-xs text-text-secondary">
             Originally posted on {formatDateTime(review.vendor_replied_at)}.
-          </p>
-        )}
-        {isEdit && (
-          <p className="rounded-md bg-surface-100 px-3 py-2 text-xs text-text-secondary">
-            Your previous reply is replaced when you save. Vendor replies can&apos;t
-            be deleted — only updated.
           </p>
         )}
       </div>

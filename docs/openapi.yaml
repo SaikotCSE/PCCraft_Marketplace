@@ -12,11 +12,8 @@ paths:
         ``POST /api/v1/auth/change-password/`` -- authenticated.
 
         Body: ``{current_password, new_password, confirm_new_password}``.
-        On success the new password is hashed with Django's password hasher
-        and the row is saved. With SimpleJWT there are no Django sessions to
-        keep alive (JWT is self-contained), but we still call
-        ``update_session_auth_hash`` defensively so DRF's request.user and
-        any session-backed middleware see the new hash.
+        Every other device is signed out. The response carries a fresh token
+        pair so the caller stays signed in.
       tags:
       - accounts
       requestBody:
@@ -49,22 +46,15 @@ paths:
         On success returns ``{access, refresh, user}`` so the frontend's
         ``useAuthStore.setAuth`` can be called directly.
 
-        Module 9 adds:
-          * ``LoginRateThrottle`` -- 5 attempts/min per (email, ip).
-          * ``AccountLockoutPolicy`` -- 5 failures → 15-min lockout.
-          * ``LoginAttempt`` row written on every attempt (success or
-            failure) -- surfaced on the admin "Login attempts" page.
+        Every attempt leaves a ``LoginAttempt`` row. Wrong passwords count
+        towards the lockout (5 failures lock the account for 15 minutes);
+        attempts while locked don't, or an attacker could keep the lock alive
+        forever. Neither do attempts where the password was right.
       tags:
       - accounts
       requestBody:
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/LoginRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/LoginRequest'
-          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/LoginRequest'
         required: true
@@ -80,7 +70,13 @@ paths:
   /api/v1/accounts/logout/:
     post:
       operationId: accounts_logout_create
-      description: '``POST /api/v1/auth/logout/`` -- blacklist the refresh token.'
+      description: |-
+        ``POST /api/v1/auth/logout/`` -- end the session of the refresh token.
+
+        The token comes from the body or the cookie. Holding it is proof enough:
+        asking for a valid access token as well would make logging out fail after
+        15 idle minutes and leave the refresh token usable. A session that is
+        over already is no error.
       tags:
       - accounts
       requestBody:
@@ -88,15 +84,70 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
         required: true
       security:
-      - jwtAuth: []
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/accounts/password/reset/:
+    post:
+      operationId: accounts_password_reset_create
+      description: |-
+        ``POST /api/v1/auth/password/reset/`` -- public.
+
+        Body: ``{"email": "..."}``. Always answers 200 with the same message,
+        whether or not the account exists.
+      tags:
+      - accounts
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+        required: true
+      security:
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/accounts/password/reset/confirm/:
+    post:
+      operationId: accounts_password_reset_confirm_create
+      description: |-
+        ``POST /api/v1/auth/password/reset/confirm/`` -- public.
+
+        Body: ``{email, code, new_password, confirm_new_password}``.
+      tags:
+      - accounts
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+        required: true
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -248,19 +299,14 @@ paths:
       description: |-
         ``POST /api/v1/auth/token/refresh/`` -- public.
 
-        We don't use SimpleJWT's built-in view so the envelope stays
-        consistent with the rest of the API.
+        Takes the refresh token from the body or from the cookie, and hands the
+        new one out the same way: a script must not get hold of the cookie's
+        token by asking for a new one.
       tags:
       - accounts
       requestBody:
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/SuccessEnvelopeRequest'
         required: true
@@ -314,9 +360,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/VerifyOTPRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/VerifyOTPRequest'
         required: true
       security:
       - {}
@@ -329,7 +372,7 @@ paths:
           description: ''
   /api/v1/addresses/:
     get:
-      operationId: addresses_retrieve
+      operationId: addresses_list
       description: '``GET / POST /api/v1/addresses/``.'
       tags:
       - addresses
@@ -370,7 +413,7 @@ paths:
           description: ''
   /api/v1/addresses/{address_id}/:
     get:
-      operationId: addresses_retrieve_2
+      operationId: addresses_retrieve
       description: '``GET/PATCH/DELETE /api/v1/addresses/{id}/``.'
       parameters:
       - in: path
@@ -476,7 +519,6 @@ paths:
   /api/v1/admin/analytics/category-distribution/:
     get:
       operationId: admin_analytics_category_distribution_retrieve
-      description: '``GET /api/v1/dashboard/category-distribution/``'
       tags:
       - admin
       security:
@@ -491,13 +533,6 @@ paths:
   /api/v1/admin/analytics/orders-over-time/:
     get:
       operationId: admin_analytics_orders_over_time_retrieve
-      description: |-
-        ``GET /api/v1/dashboard/orders-over-time/?range=7d|30d|90d``
-
-        Accepts ``?range=`` (preferred, per spec §Module 9) and ``?days=``
-        (legacy escape hatch for custom windows). Response echoes the
-        resolved range under ``meta.range`` so the React filter chips can
-        highlight the active window without re-parsing the URL.
       tags:
       - admin
       security:
@@ -512,7 +547,6 @@ paths:
   /api/v1/admin/analytics/overview/:
     get:
       operationId: admin_analytics_overview_retrieve
-      description: '``GET /api/v1/dashboard/overview/`` -- single-shot KPI bundle.'
       tags:
       - admin
       security:
@@ -527,7 +561,6 @@ paths:
   /api/v1/admin/analytics/revenue-over-time/:
     get:
       operationId: admin_analytics_revenue_over_time_retrieve
-      description: '``GET /api/v1/dashboard/revenue-over-time/?range=7d|30d|90d``'
       tags:
       - admin
       security:
@@ -542,7 +575,6 @@ paths:
   /api/v1/admin/analytics/top-products/:
     get:
       operationId: admin_analytics_top_products_retrieve
-      description: '``GET /api/v1/dashboard/top-products/?limit=10``'
       tags:
       - admin
       security:
@@ -557,7 +589,6 @@ paths:
   /api/v1/admin/analytics/top-vendors/:
     get:
       operationId: admin_analytics_top_vendors_retrieve
-      description: '``GET /api/v1/dashboard/top-vendors/?limit=10``'
       tags:
       - admin
       security:
@@ -572,7 +603,6 @@ paths:
   /api/v1/admin/analytics/user-growth/:
     get:
       operationId: admin_analytics_user_growth_retrieve
-      description: '``GET /api/v1/dashboard/user-growth/?range=7d|30d|90d``'
       tags:
       - admin
       security:
@@ -586,7 +616,7 @@ paths:
           description: ''
   /api/v1/admin/brands/:
     get:
-      operationId: admin_brands_retrieve
+      operationId: admin_brands_list
       description: '``GET /`` paginated list, ``POST /`` create.'
       tags:
       - admin
@@ -627,7 +657,7 @@ paths:
           description: ''
   /api/v1/admin/brands/{slug}/:
     get:
-      operationId: admin_brands_retrieve_2
+      operationId: admin_brands_retrieve
       description: '``GET / PATCH / DELETE /api/v1/admin/brands/{slug}/``.'
       parameters:
       - in: path
@@ -693,6 +723,30 @@ paths:
       responses:
         '204':
           description: No response body
+  /api/v1/admin/brands/{slug}/hard/:
+    delete:
+      operationId: admin_brands_hard_destroy
+      description: |-
+        ``DELETE /api/v1/admin/brands/{slug}/hard/``.
+
+        Permanently removes a previously archived brand. The endpoint
+        refuses to act on active rows so admins can never accidentally
+        delete a brand the storefront is currently rendering. Pair this
+        with the audit log (action ``brand.hard_delete``) to keep a
+        paper trail.
+      parameters:
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/v1/admin/brands/{slug}/restore/:
     patch:
       operationId: admin_brands_restore_partial_update
@@ -727,7 +781,7 @@ paths:
           description: ''
   /api/v1/admin/categories/:
     get:
-      operationId: admin_categories_retrieve
+      operationId: admin_categories_list
       description: '``GET /`` paginated list, ``POST /`` create.'
       tags:
       - admin
@@ -768,7 +822,7 @@ paths:
           description: ''
   /api/v1/admin/categories/{slug}/:
     get:
-      operationId: admin_categories_retrieve_2
+      operationId: admin_categories_retrieve
       description: '``GET / PATCH / DELETE /api/v1/admin/categories/{slug}/``.'
       parameters:
       - in: path
@@ -834,6 +888,30 @@ paths:
       responses:
         '204':
           description: No response body
+  /api/v1/admin/categories/{slug}/hard/:
+    delete:
+      operationId: admin_categories_hard_destroy
+      description: |-
+        ``DELETE /api/v1/admin/categories/{slug}/hard/``.
+
+        Permanently removes a previously archived category. The endpoint
+        refuses to act on active rows so admins can never accidentally
+        delete a category the storefront is currently rendering. Pair this
+        with the audit log (action ``category.hard_delete``) to keep a
+        paper trail.
+      parameters:
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/v1/admin/categories/{slug}/restore/:
     patch:
       operationId: admin_categories_restore_partial_update
@@ -883,7 +961,7 @@ paths:
           description: ''
   /api/v1/admin/orders/:
     get:
-      operationId: admin_orders_retrieve
+      operationId: admin_orders_list
       description: |-
         ``GET /api/v1/admin/orders/`` -- paginated order list with filters.
 
@@ -902,7 +980,7 @@ paths:
           description: ''
   /api/v1/admin/orders/{order_number}/:
     get:
-      operationId: admin_orders_retrieve_2
+      operationId: admin_orders_retrieve
       description: '``GET /api/v1/admin/orders/{order_number}/`` -- full read-only
         detail.'
       parameters:
@@ -924,7 +1002,7 @@ paths:
           description: ''
   /api/v1/admin/products/:
     get:
-      operationId: admin_products_retrieve
+      operationId: admin_products_list
       description: '``GET /api/v1/admin/products/`` -- paginated admin product list.'
       tags:
       - admin
@@ -939,7 +1017,7 @@ paths:
           description: ''
   /api/v1/admin/products/{product_id}/:
     get:
-      operationId: admin_products_retrieve_2
+      operationId: admin_products_retrieve
       description: '``GET / DELETE /api/v1/admin/products/{id}/``.'
       parameters:
       - in: path
@@ -1013,7 +1091,7 @@ paths:
           description: ''
   /api/v1/admin/products/{slug}/:
     delete:
-      operationId: admin_products_destroy_2
+      operationId: admin_products_destroy_permanently
       description: |-
         ``DELETE /api/v1/admin/products/{slug}/`` — permanent removal.
 
@@ -1104,8 +1182,11 @@ paths:
           description: ''
   /api/v1/admin/returns/:
     get:
-      operationId: admin_returns_retrieve
-      description: '``GET /api/v1/admin/returns/`` -- all returns (filterable by status).'
+      operationId: admin_returns_list
+      description: |-
+        ``GET /api/v1/admin/returns/`` -- every return.
+
+        Filters: ``status``, ``search``, ``date_from`` / ``date_to``, ``ordering``.
       tags:
       - admin
       security:
@@ -1186,7 +1267,7 @@ paths:
   /api/v1/admin/reviews/:
     get:
       operationId: admin_reviews_list
-      description: '``/api/v1/admin/reviews/`` family.'
+      description: '``/admin/reviews/...``'
       parameters:
       - name: ordering
         required: false
@@ -1226,7 +1307,7 @@ paths:
   /api/v1/admin/reviews/{id}/:
     get:
       operationId: admin_reviews_retrieve
-      description: '``/api/v1/admin/reviews/`` family.'
+      description: '``/admin/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -1248,7 +1329,7 @@ paths:
   /api/v1/admin/reviews/{id}/hide/:
     patch:
       operationId: admin_reviews_hide_partial_update
-      description: '``/api/v1/admin/reviews/`` family.'
+      description: '``/admin/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -1270,11 +1351,7 @@ paths:
   /api/v1/admin/reviews/{id}/moderate/:
     patch:
       operationId: admin_reviews_moderate_partial_update
-      description: |-
-        Spec: ``PATCH /admin/reviews/{id}/moderate/`` body ``{is_hidden}``.
-
-        Single endpoint that toggles ``is_hidden`` to the requested
-        value.  Re-aggregates the product average after every change.
+      description: '``/admin/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -1296,7 +1373,7 @@ paths:
   /api/v1/admin/reviews/{id}/reply/:
     delete:
       operationId: admin_reviews_reply_destroy
-      description: '``/api/v1/admin/reviews/`` family.'
+      description: '``/admin/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -1314,7 +1391,7 @@ paths:
   /api/v1/admin/reviews/{id}/restore/:
     patch:
       operationId: admin_reviews_restore_partial_update
-      description: '``/api/v1/admin/reviews/`` family.'
+      description: '``/admin/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -1335,7 +1412,7 @@ paths:
           description: ''
   /api/v1/admin/users/:
     get:
-      operationId: admin_users_retrieve
+      operationId: admin_users_list
       description: |-
         ``GET /api/v1/admin/users/`` -- filtered, paginated user list.
 
@@ -1355,7 +1432,7 @@ paths:
   /api/v1/admin/users/{user_id}/:
     delete:
       operationId: admin_users_destroy
-      description: '``DELETE /api/v1/admin/users/{id}/`` -- soft-delete only.'
+      description: '``DELETE /api/v1/admin/users/{id}/`` -- soft-delete only'
       parameters:
       - in: path
         name: user_id
@@ -1373,7 +1450,7 @@ paths:
   /api/v1/admin/users/{user_id}/activate/:
     patch:
       operationId: admin_users_activate_partial_update
-      description: '``PATCH /api/v1/admin/users/{id}/activate/``.'
+      description: '``PATCH /api/v1/admin/users/{id}/activate/``'
       parameters:
       - in: path
         name: user_id
@@ -1407,7 +1484,7 @@ paths:
     patch:
       operationId: admin_users_change_role_partial_update
       description: '``PATCH /api/v1/admin/users/{id}/change-role/`` body ``{"role":
-        "vendor"}``.'
+        "vendor"}``'
       parameters:
       - in: path
         name: user_id
@@ -1437,11 +1514,36 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
+  /api/v1/admin/users/{user_id}/hard-delete/:
+    delete:
+      operationId: admin_users_hard_delete_destroy
+      description: |-
+        ``DELETE /api/v1/admin/users/{id}/hard-delete/`` -- permanent removal.
+
+        Distinct from :class:`AdminUserDeleteView` -- the row is removed
+        from the database and the email becomes available for fresh
+        registrations. Body (optional): ``{"reason": "..."}`` recorded in
+        the audit log. Frontend is expected to confirm via a typed-string
+        dialog before calling this endpoint.
+      parameters:
+      - in: path
+        name: user_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/v1/admin/users/{user_id}/suspend/:
     patch:
       operationId: admin_users_suspend_partial_update
       description: '``PATCH /api/v1/admin/users/{id}/suspend/`` body ``{"reason":
-        "..."}``.'
+        "..."}``'
       parameters:
       - in: path
         name: user_id
@@ -1474,7 +1576,7 @@ paths:
   /api/v1/admin/users/{user_id}/unlock/:
     patch:
       operationId: admin_users_unlock_partial_update
-      description: '``PATCH /api/v1/admin/users/{id}/unlock/`` -- clears lockout state.'
+      description: '``PATCH /api/v1/admin/users/{id}/unlock/`` -- clears lockout state'
       parameters:
       - in: path
         name: user_id
@@ -1506,8 +1608,29 @@ paths:
           description: ''
   /api/v1/admin/vendors/:
     get:
-      operationId: admin_vendors_retrieve
+      operationId: admin_vendors_list
       description: '``GET /api/v1/admin/vendors/`` -- paginated application list.'
+      tags:
+      - admin
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/admin/vendors/{vendor_id}/:
+    get:
+      operationId: admin_vendors_retrieve
+      description: '``GET /api/v1/admin/vendors/{id}/`` -- one application.'
+      parameters:
+      - in: path
+        name: vendor_id
+        schema:
+          type: integer
+        required: true
       tags:
       - admin
       security:
@@ -1651,11 +1774,8 @@ paths:
         ``POST /api/v1/auth/change-password/`` -- authenticated.
 
         Body: ``{current_password, new_password, confirm_new_password}``.
-        On success the new password is hashed with Django's password hasher
-        and the row is saved. With SimpleJWT there are no Django sessions to
-        keep alive (JWT is self-contained), but we still call
-        ``update_session_auth_hash`` defensively so DRF's request.user and
-        any session-backed middleware see the new hash.
+        Every other device is signed out. The response carries a fresh token
+        pair so the caller stays signed in.
       tags:
       - auth
       requestBody:
@@ -1688,22 +1808,15 @@ paths:
         On success returns ``{access, refresh, user}`` so the frontend's
         ``useAuthStore.setAuth`` can be called directly.
 
-        Module 9 adds:
-          * ``LoginRateThrottle`` -- 5 attempts/min per (email, ip).
-          * ``AccountLockoutPolicy`` -- 5 failures → 15-min lockout.
-          * ``LoginAttempt`` row written on every attempt (success or
-            failure) -- surfaced on the admin "Login attempts" page.
+        Every attempt leaves a ``LoginAttempt`` row. Wrong passwords count
+        towards the lockout (5 failures lock the account for 15 minutes);
+        attempts while locked don't, or an attacker could keep the lock alive
+        forever. Neither do attempts where the password was right.
       tags:
       - auth
       requestBody:
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/LoginRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/LoginRequest'
-          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/LoginRequest'
         required: true
@@ -1719,7 +1832,13 @@ paths:
   /api/v1/auth/logout/:
     post:
       operationId: auth_logout_create
-      description: '``POST /api/v1/auth/logout/`` -- blacklist the refresh token.'
+      description: |-
+        ``POST /api/v1/auth/logout/`` -- end the session of the refresh token.
+
+        The token comes from the body or the cookie. Holding it is proof enough:
+        asking for a valid access token as well would make logging out fail after
+        15 idle minutes and leave the refresh token usable. A session that is
+        over already is no error.
       tags:
       - auth
       requestBody:
@@ -1727,15 +1846,70 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
         required: true
       security:
-      - jwtAuth: []
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/auth/password/reset/:
+    post:
+      operationId: auth_password_reset_create
+      description: |-
+        ``POST /api/v1/auth/password/reset/`` -- public.
+
+        Body: ``{"email": "..."}``. Always answers 200 with the same message,
+        whether or not the account exists.
+      tags:
+      - auth
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/RequestOTPResendRequest'
+        required: true
+      security:
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/auth/password/reset/confirm/:
+    post:
+      operationId: auth_password_reset_confirm_create
+      description: |-
+        ``POST /api/v1/auth/password/reset/confirm/`` -- public.
+
+        Body: ``{email, code, new_password, confirm_new_password}``.
+      tags:
+      - auth
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PasswordResetConfirmRequest'
+        required: true
+      security:
+      - {}
       responses:
         '200':
           content:
@@ -1887,19 +2061,14 @@ paths:
       description: |-
         ``POST /api/v1/auth/token/refresh/`` -- public.
 
-        We don't use SimpleJWT's built-in view so the envelope stays
-        consistent with the rest of the API.
+        Takes the refresh token from the body or from the cookie, and hands the
+        new one out the same way: a script must not get hold of the cookie's
+        token by asking for a new one.
       tags:
       - auth
       requestBody:
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/SuccessEnvelopeRequest'
-          application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/SuccessEnvelopeRequest'
         required: true
@@ -1953,9 +2122,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/VerifyOTPRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/VerifyOTPRequest'
         required: true
       security:
       - {}
@@ -1968,7 +2134,7 @@ paths:
           description: ''
   /api/v1/brands/:
     get:
-      operationId: brands_retrieve
+      operationId: brands_list
       description: '``GET /`` public; ``POST /`` admin only.'
       tags:
       - brands
@@ -2010,8 +2176,9 @@ paths:
           description: ''
   /api/v1/brands/{slug}/:
     get:
-      operationId: brands_retrieve_2
-      description: '``GET / PATCH / DELETE /api/v1/brands/{slug}/``.'
+      operationId: brands_retrieve
+      description: '``GET /api/v1/brands/{slug}/`` public; ``PATCH``, ``DELETE`` admin
+        only.'
       parameters:
       - in: path
         name: slug
@@ -2032,7 +2199,8 @@ paths:
           description: ''
     patch:
       operationId: brands_partial_update
-      description: '``GET / PATCH / DELETE /api/v1/brands/{slug}/``.'
+      description: '``GET /api/v1/brands/{slug}/`` public; ``PATCH``, ``DELETE`` admin
+        only.'
       parameters:
       - in: path
         name: slug
@@ -2063,7 +2231,8 @@ paths:
           description: ''
     delete:
       operationId: brands_destroy
-      description: '``GET / PATCH / DELETE /api/v1/brands/{slug}/``.'
+      description: '``GET /api/v1/brands/{slug}/`` public; ``PATCH``, ``DELETE`` admin
+        only.'
       parameters:
       - in: path
         name: slug
@@ -2079,7 +2248,7 @@ paths:
           description: No response body
   /api/v1/builds/:
     get:
-      operationId: builds_retrieve
+      operationId: builds_list
       description: List (GET) or create (POST) PC builds for the authenticated user.
       tags:
       - builds
@@ -2120,7 +2289,7 @@ paths:
           description: ''
   /api/v1/builds/{id}/:
     get:
-      operationId: builds_retrieve_2
+      operationId: builds_retrieve
       description: Retrieve (GET), update (PATCH), or delete (DELETE) a single build.
       parameters:
       - in: path
@@ -2192,8 +2361,7 @@ paths:
       description: |-
         ``GET /builds/share/<token>/`` -- public when ``is_public=True``.
 
-        Owners and staff can always view their own build regardless of
-        the public flag.
+        Owners and staff can always view a build, whatever the public flag.
       parameters:
       - in: path
         name: token
@@ -2216,9 +2384,6 @@ paths:
   /api/v1/cart/:
     get:
       operationId: cart_retrieve
-      description: |-
-        ``GET /api/v1/cart/`` -- fetch the current cart with stock synced.
-        ``DELETE /api/v1/cart/`` -- alias for ``/cart/clear/``.
       tags:
       - cart
       security:
@@ -2232,9 +2397,6 @@ paths:
           description: ''
     delete:
       operationId: cart_destroy
-      description: |-
-        ``GET /api/v1/cart/`` -- fetch the current cart with stock synced.
-        ``DELETE /api/v1/cart/`` -- alias for ``/cart/clear/``.
       tags:
       - cart
       security:
@@ -2245,11 +2407,6 @@ paths:
   /api/v1/cart/clear/:
     delete:
       operationId: cart_clear_destroy
-      description: |-
-        ``DELETE /api/v1/cart/clear/`` -- empty the entire cart.
-
-        Kept as a separate route for backwards compatibility with the
-        canonical path the rest of the app uses.
       tags:
       - cart
       security:
@@ -2260,7 +2417,6 @@ paths:
   /api/v1/cart/items/:
     post:
       operationId: cart_items_create
-      description: '``POST /api/v1/cart/items/`` -- add a product to the cart.'
       tags:
       - cart
       requestBody:
@@ -2287,7 +2443,6 @@ paths:
   /api/v1/cart/items/{item_id}/:
     patch:
       operationId: cart_items_partial_update
-      description: '``PATCH/DELETE /api/v1/cart/items/{id}/`` -- modify a single line.'
       parameters:
       - in: path
         name: item_id
@@ -2319,7 +2474,6 @@ paths:
           description: ''
     delete:
       operationId: cart_items_destroy
-      description: '``PATCH/DELETE /api/v1/cart/items/{id}/`` -- modify a single line.'
       parameters:
       - in: path
         name: item_id
@@ -2336,7 +2490,7 @@ paths:
           description: No response body
   /api/v1/categories/:
     get:
-      operationId: categories_retrieve
+      operationId: categories_list
       description: '``GET /`` public tree (or flat); ``POST /`` admin-only create.'
       tags:
       - categories
@@ -2378,8 +2532,9 @@ paths:
           description: ''
   /api/v1/categories/{slug}/:
     get:
-      operationId: categories_retrieve_2
-      description: '``GET / PATCH / DELETE /api/v1/categories/{slug}/``.'
+      operationId: categories_retrieve
+      description: '``GET /api/v1/categories/{slug}/`` public; ``PATCH``, ``DELETE``
+        admin only.'
       parameters:
       - in: path
         name: slug
@@ -2400,7 +2555,8 @@ paths:
           description: ''
     patch:
       operationId: categories_partial_update
-      description: '``GET / PATCH / DELETE /api/v1/categories/{slug}/``.'
+      description: '``GET /api/v1/categories/{slug}/`` public; ``PATCH``, ``DELETE``
+        admin only.'
       parameters:
       - in: path
         name: slug
@@ -2431,7 +2587,8 @@ paths:
           description: ''
     delete:
       operationId: categories_destroy
-      description: '``GET / PATCH / DELETE /api/v1/categories/{slug}/``.'
+      description: '``GET /api/v1/categories/{slug}/`` public; ``PATCH``, ``DELETE``
+        admin only.'
       parameters:
       - in: path
         name: slug
@@ -2482,6 +2639,7 @@ paths:
   /api/v1/compatibility/attributes/:
     get:
       operationId: compatibility_attributes_list
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - name: ordering
         required: false
@@ -2520,6 +2678,7 @@ paths:
           description: ''
     post:
       operationId: compatibility_attributes_create
+      description: Admin-only CRUD whose single-object responses use the envelope.
       tags:
       - compatibility
       requestBody:
@@ -2546,12 +2705,12 @@ paths:
   /api/v1/compatibility/attributes/{id}/:
     get:
       operationId: compatibility_attributes_retrieve
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2566,12 +2725,12 @@ paths:
           description: ''
     put:
       operationId: compatibility_attributes_update
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2598,12 +2757,12 @@ paths:
           description: ''
     patch:
       operationId: compatibility_attributes_partial_update
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2629,12 +2788,12 @@ paths:
           description: ''
     delete:
       operationId: compatibility_attributes_destroy
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2645,7 +2804,7 @@ paths:
           description: No response body
   /api/v1/compatibility/builds/:
     get:
-      operationId: compatibility_builds_retrieve
+      operationId: compatibility_builds_list
       description: List (GET) or create (POST) PC builds for the authenticated user.
       tags:
       - compatibility
@@ -2686,7 +2845,7 @@ paths:
           description: ''
   /api/v1/compatibility/builds/{id}/:
     get:
-      operationId: compatibility_builds_retrieve_2
+      operationId: compatibility_builds_retrieve
       description: Retrieve (GET), update (PATCH), or delete (DELETE) a single build.
       parameters:
       - in: path
@@ -2758,8 +2917,7 @@ paths:
       description: |-
         ``GET /builds/share/<token>/`` -- public when ``is_public=True``.
 
-        Owners and staff can always view their own build regardless of
-        the public flag.
+        Owners and staff can always view a build, whatever the public flag.
       parameters:
       - in: path
         name: token
@@ -2783,11 +2941,11 @@ paths:
     post:
       operationId: compatibility_check_create
       description: |-
-        ``POST /check/`` -- run the engine against an in-memory slot map.
+        ``POST /check/`` -- check a build without saving it.
 
-        Used by the PC Builder for live updates without persisting. Returns
-        the same ``{results, wattage, total_price}`` envelope as the build
-        detail response so the frontend can share a reducer.
+        Answers with ``{slots, results, wattage, total_price}``. ``slots`` holds
+        the product cards, so a browser that stored only ids can redraw a build
+        with this one call.
       tags:
       - compatibility
       requestBody:
@@ -2801,6 +2959,38 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/SuccessEnvelopeRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/compatibility/fit/:
+    post:
+      operationId: compatibility_fit_create
+      description: |-
+        ``POST /fit/`` -- would these products fit a build?
+
+        Lets the shop mark each product card. The answer maps product ids to
+        ``{"status", "message"}`` and leaves out products no rule can judge.
+      tags:
+      - compatibility
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FitRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/FitRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/FitRequestRequest'
         required: true
       security:
       - jwtAuth: []
@@ -2877,6 +3067,7 @@ paths:
   /api/v1/compatibility/rules/:
     get:
       operationId: compatibility_rules_list
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - name: ordering
         required: false
@@ -2915,6 +3106,7 @@ paths:
           description: ''
     post:
       operationId: compatibility_rules_create
+      description: Admin-only CRUD whose single-object responses use the envelope.
       tags:
       - compatibility
       requestBody:
@@ -2941,12 +3133,12 @@ paths:
   /api/v1/compatibility/rules/{id}/:
     get:
       operationId: compatibility_rules_retrieve
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2961,12 +3153,12 @@ paths:
           description: ''
     put:
       operationId: compatibility_rules_update
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -2993,12 +3185,12 @@ paths:
           description: ''
     patch:
       operationId: compatibility_rules_partial_update
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -3024,12 +3216,12 @@ paths:
           description: ''
     delete:
       operationId: compatibility_rules_destroy
+      description: Admin-only CRUD whose single-object responses use the envelope.
       parameters:
       - in: path
         name: id
         schema:
-          type: string
-          format: uuid
+          type: integer
         required: true
       tags:
       - compatibility
@@ -3041,7 +3233,6 @@ paths:
   /api/v1/dashboard/category-distribution/:
     get:
       operationId: dashboard_category_distribution_retrieve
-      description: '``GET /api/v1/dashboard/category-distribution/``'
       tags:
       - dashboard
       security:
@@ -3056,13 +3247,6 @@ paths:
   /api/v1/dashboard/orders-over-time/:
     get:
       operationId: dashboard_orders_over_time_retrieve
-      description: |-
-        ``GET /api/v1/dashboard/orders-over-time/?range=7d|30d|90d``
-
-        Accepts ``?range=`` (preferred, per spec §Module 9) and ``?days=``
-        (legacy escape hatch for custom windows). Response echoes the
-        resolved range under ``meta.range`` so the React filter chips can
-        highlight the active window without re-parsing the URL.
       tags:
       - dashboard
       security:
@@ -3077,7 +3261,6 @@ paths:
   /api/v1/dashboard/overview/:
     get:
       operationId: dashboard_overview_retrieve
-      description: '``GET /api/v1/dashboard/overview/`` -- single-shot KPI bundle.'
       tags:
       - dashboard
       security:
@@ -3092,7 +3275,6 @@ paths:
   /api/v1/dashboard/revenue-over-time/:
     get:
       operationId: dashboard_revenue_over_time_retrieve
-      description: '``GET /api/v1/dashboard/revenue-over-time/?range=7d|30d|90d``'
       tags:
       - dashboard
       security:
@@ -3107,7 +3289,6 @@ paths:
   /api/v1/dashboard/top-products/:
     get:
       operationId: dashboard_top_products_retrieve
-      description: '``GET /api/v1/dashboard/top-products/?limit=10``'
       tags:
       - dashboard
       security:
@@ -3122,7 +3303,6 @@ paths:
   /api/v1/dashboard/top-vendors/:
     get:
       operationId: dashboard_top_vendors_retrieve
-      description: '``GET /api/v1/dashboard/top-vendors/?limit=10``'
       tags:
       - dashboard
       security:
@@ -3137,7 +3317,6 @@ paths:
   /api/v1/dashboard/user-growth/:
     get:
       operationId: dashboard_user_growth_retrieve
-      description: '``GET /api/v1/dashboard/user-growth/?range=7d|30d|90d``'
       tags:
       - dashboard
       security:
@@ -3151,11 +3330,12 @@ paths:
           description: ''
   /api/v1/orders/:
     get:
-      operationId: orders_retrieve
+      operationId: orders_list
       description: |-
         ``GET/POST /api/v1/orders/`` -- single endpoint for customer orders.
 
-        * ``GET``  -> paginated order history (status / date_from / date_to filters)
+        * ``GET``  -> paginated order history (status / date_from / date_to filters,
+          ``ordering=created_at`` for oldest first)
         * ``POST`` -> place an order from the current cart
       tags:
       - orders
@@ -3173,7 +3353,8 @@ paths:
       description: |-
         ``GET/POST /api/v1/orders/`` -- single endpoint for customer orders.
 
-        * ``GET``  -> paginated order history (status / date_from / date_to filters)
+        * ``GET``  -> paginated order history (status / date_from / date_to filters,
+          ``ordering=created_at`` for oldest first)
         * ``POST`` -> place an order from the current cart
       tags:
       - orders
@@ -3200,7 +3381,7 @@ paths:
           description: ''
   /api/v1/orders/{order_number}/:
     get:
-      operationId: orders_retrieve_2
+      operationId: orders_retrieve
       description: '``GET /api/v1/orders/{order_number}/`` -- one order.'
       parameters:
       - in: path
@@ -3223,6 +3404,87 @@ paths:
     post:
       operationId: orders_cancel_create
       description: '``POST /api/v1/orders/{order_number}/cancel/``.'
+      parameters:
+      - in: path
+        name: order_number
+        schema:
+          type: string
+        required: true
+      tags:
+      - orders
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/orders/{order_number}/mark-paid/:
+    post:
+      operationId: orders_mark_paid_create
+      description: |-
+        ``POST /api/v1/orders/{order_number}/mark-paid/`` -- staff only.
+
+        Records an online payment by hand, for example after an outage. Buyers
+        use :class:`OrderPayView`; vendors record cash on delivery through
+        :class:`VendorCodCollectView`.
+      parameters:
+      - in: path
+        name: order_number
+        schema:
+          type: string
+        required: true
+      tags:
+      - orders
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/orders/{order_number}/pay/:
+    post:
+      operationId: orders_pay_create
+      description: |-
+        ``POST /api/v1/orders/{order_number}/pay/``.
+
+        Simulated online-gateway payment.  Body:
+
+        ::
+
+            { "trx_id": "<customer-provided transaction id>",
+              "gateway_ref": "<optional, mostly for tests>" }
+
+        Restricted to non-COD orders; the vendor records cash on delivery.
       parameters:
       - in: path
         name: order_number
@@ -3318,6 +3580,15 @@ paths:
         schema:
           type: boolean
       - in: query
+        name: fits
+        schema:
+          type: array
+          items:
+            type: string
+        description: Multiple values may be separated by commas.
+        explode: false
+        style: form
+      - in: query
         name: in_stock
         schema:
           type: boolean
@@ -3329,6 +3600,14 @@ paths:
         name: min_price
         schema:
           type: number
+      - in: query
+        name: min_rating
+        schema:
+          type: number
+      - in: query
+        name: on_sale
+        schema:
+          type: boolean
       - name: ordering
         required: false
         in: query
@@ -3353,6 +3632,10 @@ paths:
         description: A search term.
         schema:
           type: string
+      - in: query
+        name: vendor
+        schema:
+          type: number
       tags:
       - products
       security:
@@ -3390,11 +3673,7 @@ paths:
   /api/v1/products/{slug}/can-review/:
     get:
       operationId: products_can_review_retrieve
-      description: |-
-        ``/api/v1/products/{slug}/reviews/`` family.
-
-        GenericViewSet (not ModelViewSet) because the resource is nested
-        under product -- we don't want a top-level list view here.
+      description: '``/products/<slug>/...``'
       parameters:
       - in: path
         name: slug
@@ -3416,11 +3695,7 @@ paths:
   /api/v1/products/{slug}/rating-breakdown/:
     get:
       operationId: products_rating_breakdown_retrieve
-      description: |-
-        ``/api/v1/products/{slug}/reviews/`` family.
-
-        GenericViewSet (not ModelViewSet) because the resource is nested
-        under product -- we don't want a top-level list view here.
+      description: '``/products/<slug>/...``'
       parameters:
       - in: path
         name: slug
@@ -3442,11 +3717,7 @@ paths:
   /api/v1/products/{slug}/reviews/:
     get:
       operationId: products_reviews_list
-      description: |-
-        ``/api/v1/products/{slug}/reviews/`` family.
-
-        GenericViewSet (not ModelViewSet) because the resource is nested
-        under product -- we don't want a top-level list view here.
+      description: '``/products/<slug>/...``'
       parameters:
       - name: ordering
         required: false
@@ -3491,11 +3762,7 @@ paths:
           description: ''
     post:
       operationId: products_reviews_create
-      description: |-
-        ``/api/v1/products/{slug}/reviews/`` family.
-
-        GenericViewSet (not ModelViewSet) because the resource is nested
-        under product -- we don't want a top-level list view here.
+      description: '``/products/<slug>/...``'
       parameters:
       - in: path
         name: slug
@@ -3506,7 +3773,6 @@ paths:
       - products
       security:
       - jwtAuth: []
-      - {}
       responses:
         '201':
           content:
@@ -3514,6 +3780,78 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
+  /api/v1/products/{slug}/stock-alert/:
+    get:
+      operationId: products_stock_alert_list
+      description: 'One email when this product is back in stock: is it wanted, yes,
+        no.'
+      parameters:
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - products
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+    post:
+      operationId: products_stock_alert_create
+      description: 'One email when this product is back in stock: is it wanted, yes,
+        no.'
+      parameters:
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - products
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProductListRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ProductListRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ProductListRequest'
+        required: true
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+    delete:
+      operationId: products_stock_alert_destroy
+      description: 'One email when this product is back in stock: is it wanted, yes,
+        no.'
+      parameters:
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - products
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/v1/products/{slug}/track-view/:
     post:
       operationId: products_track_view_create
@@ -3553,10 +3891,35 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
-  /api/v1/products/search/:
+  /api/v1/products/compare/:
     get:
-      operationId: products_search_retrieve
-      description: Lightweight search — delegates to the queryset filter.
+      operationId: products_compare_list
+      description: |-
+        ``GET /api/v1/products/compare/?ids=<slug>,<slug>,...``.
+
+        Returns an aligned comparison payload (common rows + union of
+        spec keys). Order is preserved from the ``ids`` query so the
+        table columns match the order the user added them.
+
+        Limits: 2 ≤ len(ids) ≤ 4. We return a 400 instead of silently
+        dropping items so the frontend can surface a meaningful error
+        toast instead of a "mysteriously missing column".
+      tags:
+      - products
+      security:
+      - jwtAuth: []
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/products/facets/:
+    get:
+      operationId: products_facets_list
+      description: Filter options with counts, for the same parameters as the list.
       tags:
       - products
       security:
@@ -3571,12 +3934,11 @@ paths:
           description: ''
   /api/v1/products/trending/:
     get:
-      operationId: products_trending_retrieve
+      operationId: products_trending_list
       description: |-
-        Top sellers in the last 30 days, capped to 12.
+        The 12 best sellers of the last 30 days.
 
-        Falls back to ``-total_sold`` when no order data is available
-        yet (the orders app is built in Module 4).
+        Topped up with all-time best sellers while there are few orders.
       tags:
       - products
       security:
@@ -3592,7 +3954,17 @@ paths:
   /api/v1/recommendations/{slug}/frequently-bought-together/:
     get:
       operationId: recommendations_frequently_bought_together_retrieve
-      description: Co-occurrence recommendations for the given product slug.
+      description: |-
+        Frequently-Bought-Together for the given product slug.
+
+        The :class:`CoOccurrenceStrategy` itself implements the 3-tier
+        fallback (manual rules → order co-occurrence → best sellers that
+        go with the product) so this endpoint just relays the ranked IDs.
+
+        ``source`` is reported as ``"frequently-bought-together"`` for
+        backward compatibility with the React client; the breakdown of
+        which tier contributed which IDs is intentionally not surfaced
+        to the API -- it's an internal optimisation detail.
       parameters:
       - in: path
         name: slug
@@ -3687,7 +4059,7 @@ paths:
           description: ''
   /api/v1/returns/:
     get:
-      operationId: returns_retrieve
+      operationId: returns_list
       description: '``GET /api/v1/returns/`` -- the customer''s own returns.'
       tags:
       - returns
@@ -3702,7 +4074,7 @@ paths:
           description: ''
   /api/v1/returns/{return_id}/:
     get:
-      operationId: returns_retrieve_2
+      operationId: returns_retrieve
       description: '``GET /api/v1/returns/{id}/`` -- single return detail.'
       parameters:
       - in: path
@@ -3760,7 +4132,7 @@ paths:
   /api/v1/reviews/{id}/:
     get:
       operationId: reviews_retrieve
-      description: '``/api/v1/reviews/{id}/`` family.'
+      description: '``/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -3782,7 +4154,7 @@ paths:
           description: ''
     put:
       operationId: reviews_update
-      description: '``/api/v1/reviews/{id}/`` family.'
+      description: '``/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -3803,7 +4175,7 @@ paths:
           description: ''
     patch:
       operationId: reviews_partial_update
-      description: '``/api/v1/reviews/{id}/`` family.'
+      description: '``/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -3824,7 +4196,7 @@ paths:
           description: ''
     delete:
       operationId: reviews_destroy
-      description: '``/api/v1/reviews/{id}/`` family.'
+      description: '``/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -3842,7 +4214,7 @@ paths:
   /api/v1/reviews/{id}/helpful/:
     post:
       operationId: reviews_helpful_create
-      description: '``/api/v1/reviews/{id}/`` family.'
+      description: '``/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -3864,17 +4236,11 @@ paths:
   /api/v1/reviews/can-review/:
     get:
       operationId: reviews_can_review_retrieve
-      description: |-
-        Return ``{can_review: bool, reason: str|null}``.
-
-        The product is identified by the ``product`` query parameter
-        (slug).  ``IsCustomer`` enforces the customer-only role check;
-        non-customers receive 403 before the eligibility logic runs.
+      description: '``/reviews/...``'
       tags:
       - reviews
       security:
       - jwtAuth: []
-      - {}
       responses:
         '200':
           content:
@@ -3885,7 +4251,11 @@ paths:
   /api/v1/search/:
     get:
       operationId: search_retrieve
-      description: Full-text + faceted product search (Module 11 §11.1).
+      description: |-
+        Full-text product search with the filters of ``/products/``.
+
+        When nothing matches, a corrected spelling is tried. ``meta`` then holds
+        it as ``corrected_query``.
       tags:
       - search
       security:
@@ -3901,12 +4271,7 @@ paths:
   /api/v1/search/suggestions/:
     get:
       operationId: search_suggestions_retrieve
-      description: |-
-        Live autocomplete — product names + category names.
-
-        Cached in Redis for 5 min per normalised query. Returns up to 5
-        products + up to 3 categories, with the matched name in plain text
-        so the frontend can build a dropdown without re-fetching.
+      description: What the search field shows while somebody types.
       tags:
       - search
       security:
@@ -3974,10 +4339,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
+  /api/v1/vendor/dashboard/category-breakdown/:
+    get:
+      operationId: vendor_dashboard_category_breakdown_retrieve
+      description: '``?range=7d|30d|90d``'
+      tags:
+      - vendor
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
   /api/v1/vendor/dashboard/low-stock/:
     get:
       operationId: vendor_dashboard_low_stock_retrieve
-      description: '``GET /api/v1/vendor/dashboard/low-stock/``'
       tags:
       - vendor
       security:
@@ -3992,7 +4371,6 @@ paths:
   /api/v1/vendor/dashboard/overview/:
     get:
       operationId: vendor_dashboard_overview_retrieve
-      description: '``GET /api/v1/vendor/dashboard/overview/`` -- KPI bundle.'
       tags:
       - vendor
       security:
@@ -4007,7 +4385,7 @@ paths:
   /api/v1/vendor/dashboard/revenue-over-time/:
     get:
       operationId: vendor_dashboard_revenue_over_time_retrieve
-      description: '``GET /api/v1/vendor/dashboard/revenue-over-time/?range=7d|30d|90d``'
+      description: '``?range=7d|30d|90d``'
       tags:
       - vendor
       security:
@@ -4022,7 +4400,7 @@ paths:
   /api/v1/vendor/dashboard/top-products/:
     get:
       operationId: vendor_dashboard_top_products_retrieve
-      description: '``GET /api/v1/vendor/dashboard/top-products/?limit=5``'
+      description: '``?limit=5``'
       tags:
       - vendor
       security:
@@ -4036,12 +4414,12 @@ paths:
           description: ''
   /api/v1/vendor/orders/:
     get:
-      operationId: vendor_orders_retrieve
+      operationId: vendor_orders_list
       description: |-
         ``GET /api/v1/vendor/orders/`` -- order items for this vendor.
 
         Optional filters: ``status`` (item status), ``order_status`` (parent
-        order status), ``date_from`` / ``date_to``.
+        order status), ``search``, ``date_from`` / ``date_to``, ``ordering``.
       tags:
       - vendor
       security:
@@ -4055,7 +4433,7 @@ paths:
           description: ''
   /api/v1/vendor/orders/{order_number}/:
     get:
-      operationId: vendor_orders_retrieve_2
+      operationId: vendor_orders_retrieve
       description: '``GET /api/v1/vendor/orders/{order_number}/`` -- one order''s
         vendor view.'
       parameters:
@@ -4066,6 +4444,47 @@ paths:
         required: true
       tags:
       - vendor
+      security:
+      - jwtAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
+  /api/v1/vendor/orders/items/{item_id}/cod-collect/:
+    post:
+      operationId: vendor_orders_items_cod_collect_create
+      description: |-
+        ``POST /api/v1/vendor/orders/items/{id}/cod-collect/``.
+
+        The vendor records that the courier collected the cash for a delivered
+        COD order. Doing it twice changes nothing.
+
+        Answers with the payment fields only: the rest of the order may belong
+        to other vendors.
+      parameters:
+      - in: path
+        name: item_id
+        schema:
+          type: string
+          format: uuid
+        required: true
+      tags:
+      - vendor
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SuccessEnvelopeRequest'
+        required: true
       security:
       - jwtAuth: []
       responses:
@@ -4111,7 +4530,7 @@ paths:
   /api/v1/vendor/products/:
     get:
       operationId: vendor_products_list
-      description: '``/api/v1/vendor/products/`` -- scoped to the requesting vendor.'
+      description: The vendor's products; optional ``?status=`` and ``?search=``.
       parameters:
       - name: ordering
         required: false
@@ -4210,13 +4629,13 @@ paths:
         content:
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/PatchedProductUpdateRequest'
+              $ref: '#/components/schemas/PatchedProductWriteRequest'
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/PatchedProductUpdateRequest'
+              $ref: '#/components/schemas/PatchedProductWriteRequest'
           application/json:
             schema:
-              $ref: '#/components/schemas/PatchedProductUpdateRequest'
+              $ref: '#/components/schemas/PatchedProductWriteRequest'
       security:
       - jwtAuth: []
       responses:
@@ -4275,6 +4694,29 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
+  /api/v1/vendor/products/{slug}/images/{image_id}/:
+    delete:
+      operationId: vendor_products_images_destroy
+      description: '``/api/v1/vendor/products/`` -- scoped to the requesting vendor.'
+      parameters:
+      - in: path
+        name: image_id
+        schema:
+          type: string
+          pattern: ^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
+        required: true
+      - in: path
+        name: slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - vendor
+      security:
+      - jwtAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/v1/vendor/products/{slug}/images/{image_id}/set-primary/:
     patch:
       operationId: vendor_products_images_set_primary_partial_update
@@ -4284,6 +4726,7 @@ paths:
         name: image_id
         schema:
           type: string
+          pattern: ^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$
         required: true
       - in: path
         name: slug
@@ -4312,28 +4755,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/SuccessEnvelope'
           description: ''
-  /api/v1/vendor/products/{slug}/images/by-id/{image_id}/:
-    delete:
-      operationId: vendor_products_images_by_id_destroy
-      description: '``/api/v1/vendor/products/`` -- scoped to the requesting vendor.'
-      parameters:
-      - in: path
-        name: image_id
-        schema:
-          type: string
-        required: true
-      - in: path
-        name: slug
-        schema:
-          type: string
-        required: true
-      tags:
-      - vendor
-      security:
-      - jwtAuth: []
-      responses:
-        '204':
-          description: No response body
   /api/v1/vendor/products/{slug}/images/reorder/:
     post:
       operationId: vendor_products_images_reorder_create
@@ -4369,7 +4790,7 @@ paths:
           description: ''
   /api/v1/vendor/returns/:
     get:
-      operationId: vendor_returns_retrieve
+      operationId: vendor_returns_list
       description: '``GET /api/v1/vendor/returns/`` -- returns for the vendor''s items.'
       tags:
       - vendor
@@ -4451,7 +4872,7 @@ paths:
   /api/v1/vendor/reviews/:
     get:
       operationId: vendor_reviews_list
-      description: '``/api/v1/vendor/reviews/`` family.'
+      description: '``/vendor/reviews/...``'
       parameters:
       - name: ordering
         required: false
@@ -4491,7 +4912,7 @@ paths:
   /api/v1/vendor/reviews/{id}/reply/:
     post:
       operationId: vendor_reviews_reply_create
-      description: '``/api/v1/vendor/reviews/`` family.'
+      description: '``/vendor/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -4512,7 +4933,7 @@ paths:
           description: ''
     delete:
       operationId: vendor_reviews_reply_destroy
-      description: '``/api/v1/vendor/reviews/`` family.'
+      description: '``/vendor/reviews/...``'
       parameters:
       - in: path
         name: id
@@ -4527,6 +4948,29 @@ paths:
       responses:
         '204':
           description: No response body
+  /api/v1/vendors/{store_slug}/:
+    get:
+      operationId: vendors_retrieve
+      description: '``GET /api/v1/vendors/<store_slug>/`` -- an approved vendor''s
+        store.'
+      parameters:
+      - in: path
+        name: store_slug
+        schema:
+          type: string
+        required: true
+      tags:
+      - vendors
+      security:
+      - jwtAuth: []
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessEnvelope'
+          description: ''
   /api/v1/wishlist/:
     get:
       operationId: wishlist_retrieve
@@ -4597,14 +5041,6 @@ paths:
   /api/v1/wishlist/items/{item_id}/move-to-cart/:
     post:
       operationId: wishlist_items_move_to_cart_create
-      description: |-
-        ``POST /wishlist/items/<id>/move-to-cart/`` -- move line into cart.
-
-        Body (optional)::
-
-            { "quantity": 2 }
-
-        Defaults to ``quantity=1`` per the spec.
       parameters:
       - in: path
         name: item_id
@@ -4640,9 +5076,9 @@ components:
     BlankEnum:
       enum:
       - ''
-    BrandListRequest:
+    BrandInlineRequest:
       type: object
-      description: Compact representation used in dropdowns and pickers.
+      description: What a product card shows of its brand.
       properties:
         name:
           type: string
@@ -4657,10 +5093,6 @@ components:
           type: string
           format: binary
           nullable: true
-        is_featured:
-          type: boolean
-        is_active:
-          type: boolean
       required:
       - name
       - slug
@@ -4676,9 +5108,9 @@ components:
         * `PARTNERSHIP` - Partnership
         * `PVT_LTD` - Private limited
         * `OTHER` - Other
-    CategoryListRequest:
+    CategoryInlineRequest:
       type: object
-      description: Compact representation used in dropdowns / breadcrumbs.
+      description: What a product card shows of its category.
       properties:
         name:
           type: string
@@ -4689,21 +5121,6 @@ components:
           minLength: 1
           maxLength: 140
           pattern: ^[-a-zA-Z0-9_]+$
-        icon:
-          type: string
-          format: binary
-          nullable: true
-        image:
-          type: string
-          format: binary
-          nullable: true
-          title: Banner image
-        display_order:
-          type: integer
-          maximum: 32767
-          minimum: 0
-        is_active:
-          type: boolean
       required:
       - name
       - slug
@@ -4724,6 +5141,8 @@ components:
           type: string
         data_type:
           $ref: '#/components/schemas/DataTypeEnum'
+        is_active:
+          type: boolean
       required:
       - name
     CompatibilityRuleRequest:
@@ -4877,6 +5296,26 @@ components:
       required:
       - code
       - message
+    FitRequestRequest:
+      type: object
+      description: 'Body of ``POST /api/v1/compatibility/fit/``: a build and some
+        products.'
+      properties:
+        slots:
+          type: object
+          additionalProperties:
+            type: string
+            format: uuid
+            nullable: true
+        products:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 60
+      required:
+      - products
+      - slots
     GenderEnum:
       enum:
       - MALE
@@ -4887,29 +5326,33 @@ components:
         * `MALE` - Male
         * `FEMALE` - Female
         * `PREFER_NOT_TO_SAY` - Prefer not to say
+    Highlight:
+      type: object
+      properties:
+        label:
+          type: string
+        value: {}
+      required:
+      - label
+      - value
     LoginRequest:
       type: object
-      description: |-
-        Email + password + role. Roles are validated here so the service
-        layer never sees an invalid role string.
+      description: Email + password + the portal the user picked on the login page.
       properties:
-        role:
-          $ref: '#/components/schemas/RoleEnum'
         email:
           type: string
-          writeOnly: true
+          format: email
           minLength: 1
         password:
           type: string
           writeOnly: true
           minLength: 1
+        role:
+          $ref: '#/components/schemas/RoleEnum'
       required:
       - email
       - password
       - role
-    NullEnum:
-      enum:
-      - null
     PaginatedSuccessEnvelopeList:
       type: object
       required:
@@ -4933,6 +5376,34 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SuccessEnvelope'
+    PasswordResetConfirmRequest:
+      type: object
+      description: |-
+        Body for ``POST /api/v1/auth/password/reset/confirm/``.
+
+        The service checks the password policy, because that needs the user.
+      properties:
+        email:
+          type: string
+          format: email
+          minLength: 1
+        code:
+          type: string
+          minLength: 1
+          pattern: ^\d{6}$
+        new_password:
+          type: string
+          writeOnly: true
+          minLength: 8
+        confirm_new_password:
+          type: string
+          writeOnly: true
+          minLength: 1
+      required:
+      - code
+      - confirm_new_password
+      - email
+      - new_password
     PatchedCompatibilityAttributeRequest:
       type: object
       description: |-
@@ -4950,6 +5421,8 @@ components:
           type: string
         data_type:
           $ref: '#/components/schemas/DataTypeEnum'
+        is_active:
+          type: boolean
     PatchedCompatibilityRuleRequest:
       type: object
       description: |-
@@ -4989,87 +5462,6 @@ components:
           description: Human-readable explanation shown in the UI accordion.
         is_active:
           type: boolean
-    PatchedProductUpdateRequest:
-      type: object
-      description: For PATCH; all fields optional.
-      properties:
-        name:
-          type: string
-          nullable: true
-          minLength: 1
-          maxLength: 200
-        brand:
-          type: string
-          minLength: 1
-        category:
-          type: string
-          minLength: 1
-        description:
-          type: string
-          nullable: true
-        short_description:
-          type: string
-          nullable: true
-          maxLength: 500
-        base_price:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,10}(?:\.\d{0,2})?$
-          nullable: true
-        discounted_price:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,10}(?:\.\d{0,2})?$
-          nullable: true
-        discount_start:
-          type: string
-          format: date-time
-          nullable: true
-        discount_end:
-          type: string
-          format: date-time
-          nullable: true
-        sku:
-          type: string
-          nullable: true
-          minLength: 1
-          description: Unique per vendor.
-          maxLength: 80
-        stock_quantity:
-          type: integer
-          maximum: 2147483647
-          minimum: 0
-          nullable: true
-        low_stock_threshold:
-          type: integer
-          maximum: 2147483647
-          minimum: 0
-          nullable: true
-        status:
-          nullable: true
-          oneOf:
-          - $ref: '#/components/schemas/StatusEnum'
-          - $ref: '#/components/schemas/NullEnum'
-        is_featured:
-          type: boolean
-          nullable: true
-        weight_kg:
-          type: string
-          format: decimal
-          pattern: ^-?\d{0,4}(?:\.\d{0,2})?$
-          nullable: true
-          title: Weight (kg)
-        dimensions_cm:
-          nullable: true
-          title: Dimensions (cm)
-          description: '{''l'': 0, ''w'': 0, ''h'': 0}'
-        warranty_months:
-          type: integer
-          maximum: 32767
-          minimum: 0
-          nullable: true
-        specs:
-          nullable: true
     PatchedProductWriteRequest:
       type: object
       properties:
@@ -5112,16 +5504,16 @@ components:
           maxLength: 80
         stock_quantity:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         low_stock_threshold:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         status:
           $ref: '#/components/schemas/StatusEnum'
-        is_featured:
-          type: boolean
         weight_kg:
           type: string
           format: decimal
@@ -5134,8 +5526,9 @@ components:
           description: '{''l'': 0, ''w'': 0, ''h'': 0}'
         warranty_months:
           type: integer
-          maximum: 32767
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         specs: {}
     PatchedSuccessEnvelopeRequest:
       type: object
@@ -5184,20 +5577,23 @@ components:
           nullable: true
         stock_quantity:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         average_rating:
           type: string
           format: decimal
           pattern: ^-?\d{0,1}(?:\.\d{0,2})?$
         review_count:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         total_sold:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         is_featured:
           type: boolean
         status:
@@ -5248,16 +5644,16 @@ components:
           maxLength: 80
         stock_quantity:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         low_stock_threshold:
           type: integer
-          maximum: 2147483647
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         status:
           $ref: '#/components/schemas/StatusEnum'
-        is_featured:
-          type: boolean
         weight_kg:
           type: string
           format: decimal
@@ -5270,8 +5666,9 @@ components:
           description: '{''l'': 0, ''w'': 0, ''h'': 0}'
         warranty_months:
           type: integer
-          maximum: 32767
+          maximum: 9223372036854775807
           minimum: 0
+          format: int64
         specs: {}
       required:
       - base_price
@@ -5300,9 +5697,9 @@ components:
       - admin
       type: string
       description: |-
-        * `customer` - customer
-        * `vendor` - vendor
-        * `admin` - admin
+        * `customer` - Customer
+        * `vendor` - Vendor
+        * `admin` - Administrator
     RuleTypeEnum:
       enum:
       - MATCH
@@ -5389,8 +5786,7 @@ components:
         Vendor sign-up body -- all 4 steps collapsed for the API call.
 
         Multipart upload: ``trade_license_doc`` and ``nid_doc`` are required
-        file fields. MIME-type validation happens at the model layer via
-        ``FileMimeTypeValidator`` (set in ``models.py``).
+        file fields, checked for size and real file type.
       properties:
         owner_name:
           type: string
@@ -5445,8 +5841,11 @@ components:
         store_description:
           type: string
         store_contact_email:
-          type: string
-          format: email
+          oneOf:
+          - type: string
+            format: email
+          - type: string
+            maxLength: 0
         vendor_return_policy:
           type: string
         low_stock_threshold:

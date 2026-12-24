@@ -5,6 +5,7 @@ from django.contrib import admin
 from django.utils.html import format_html
 
 from apps.reviews.models import Review, ReviewHelpful, ReviewImage
+from apps.reviews.services import ReviewService, recompute_ratings
 
 
 class ReviewImageInline(admin.TabularInline):
@@ -47,11 +48,30 @@ class ReviewAdmin(admin.ModelAdmin):
 
     @admin.action(description="Hide selected reviews")
     def hide_reviews(self, request, queryset):
-        queryset.filter(is_hidden=False).update(is_hidden=True)
+        self._set_hidden(request, queryset, True)
 
     @admin.action(description="Restore selected reviews")
     def restore_reviews(self, request, queryset):
-        queryset.filter(is_hidden=True).update(is_hidden=False)
+        self._set_hidden(request, queryset, False)
+
+    def _set_hidden(self, request, queryset, hidden: bool) -> None:
+        for pk in queryset.values_list("pk", flat=True):
+            ReviewService.set_hidden(
+                review_id=pk, hidden=hidden, actor=request.user, request=request,
+            )
+
+    # Ratings are stored on the product and the store, so every change made
+    # here has to refresh them.
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        recompute_ratings(obj.product_id)
+
+    def delete_model(self, request, obj):
+        ReviewService.delete_review(user=request.user, review=obj, request=request)
+
+    def delete_queryset(self, request, queryset):
+        for review in queryset:
+            self.delete_model(request, review)
 
 
 @admin.register(ReviewImage)

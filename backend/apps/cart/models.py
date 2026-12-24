@@ -44,24 +44,6 @@ class Cart(TimeStampedModel):
         return "Cart<%s>" % self.user_id
 
     # -- helpers ---------------------------------------------------------
-    @property
-    def item_count(self) -> int:
-        """Total quantity across all line items (ignores ``is_unavailable``)."""
-        return sum(item.quantity for item in self.items.all())
-
-    @property
-    def subtotal(self):
-        """Sum of (quantity * effective_price) across all *available* items."""
-        from decimal import Decimal
-
-        total = Decimal("0.00")
-        for item in self.items.select_related("product").all():
-            if item.is_unavailable:
-                continue
-            total += item.quantity * item.product.effective_price
-        return total
-
-
 class CartItem(TimeStampedModel):
     """A single line in a cart -- one row per (cart, product) pair."""
 
@@ -105,6 +87,5 @@ class CartItem(TimeStampedModel):
     @property
     def item_total(self):
         """quantity * effective_price -- used by ``CartItemSerializer``."""
-        from decimal import Decimal
 
         return self.quantity * self.product.effective_price

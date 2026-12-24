@@ -1,5 +1,5 @@
 import api from '@services/axiosInstance';
-const unwrap = (r) => r.data?.data ?? r.data;
+import { unwrap } from '@services/envelope';
 
 export const categoryService = {
   tree: () => api.get('/categories/').then(unwrap),

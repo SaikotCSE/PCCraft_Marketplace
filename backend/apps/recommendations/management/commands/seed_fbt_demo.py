@@ -30,22 +30,17 @@ from __future__ import annotations
 
 from django.core.management.base import BaseCommand
 from django.db import transaction
-from django.utils.text import slugify
 
 from apps.categories.models import Category
-from apps.products.models import Product, ProductStatus
+from apps.products.models import Product
 from apps.recommendations.cache import invalidate
 from apps.recommendations.models import FrequentlyBoughtTogetherRule
 
 
 def _active_products_by_category_slug(slug: str):
     return list(
-        Product.objects
-        .filter(
-            is_active=True,
-            status=ProductStatus.ACTIVE,
-            category__slug=slug,
-        )
+        Product.objects.public()
+        .filter(category__slug=slug)
         .order_by("id")
     )
 
@@ -181,9 +176,7 @@ class Command(BaseCommand):
         # Invalidate every cached FBT list so the new rules take effect
         # immediately on the next request.
         invalidated = 0
-        for pid in Product.objects.filter(
-            is_active=True, status=ProductStatus.ACTIVE,
-        ).values_list("id", flat=True):
+        for pid in Product.objects.public().values_list("id", flat=True):
             invalidate(f"rec:co_occur:{pid}")
             invalidated += 1
 

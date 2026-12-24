@@ -16,19 +16,85 @@ sections ``2.10`` and ``MODULE 8``:
 """
 from __future__ import annotations
 
+from decimal import Decimal
+
+from django.db.models import Prefetch
 from rest_framework import serializers
 
 from apps.categories.models import Category
-from apps.categories.serializers import CategoryListSerializer
+from apps.categories.serializers import CategoryInlineSerializer
 from apps.compatibility.models import (
+    CompatibilityAttribute,
+    CompatibilityRule,
     PCBuild,
     PCBuildItem,
     PCBuildSlot,
-    CompatibilityAttribute,
-    CompatibilityRule,
 )
-from apps.products.models import ProductStatus
+from apps.compatibility.services import SLOT_CATEGORY_SLUGS, CompatibilityService
+from apps.products.models import Product
 from apps.products.serializers import ProductListSerializer
+
+
+# ====================================================================
+# Slots
+# ====================================================================
+def resolve_slots(slot_ids: dict, *, strict: bool = True, kept_ids=frozenset()) -> dict:
+    """Turn ``{slot: product id | None}`` into ``{slot: Product | None}``.
+
+    Unknown slots, and products from another category, are always refused.
+    ``strict`` also refuses products shoppers can't buy, except ``kept_ids``;
+    otherwise those become empty slots.
+    """
+    unknown = sorted(set(slot_ids) - set(PCBuildSlot.values))
+    if unknown:
+        raise serializers.ValidationError(
+            "Unknown slot: %s. Valid slots: %s"
+            % (", ".join(unknown), ", ".join(PCBuildSlot.values))
+        )
+    ids = {pid for pid in slot_ids.values() if pid}
+    products = {
+        str(p.pk): p for p in Product.objects.public().for_cards().filter(pk__in=ids)
+    }
+    if kept_ids:
+        kept = Product.objects.for_cards().filter(pk__in=ids & set(kept_ids))
+        products.update({str(p.pk): p for p in kept})
+
+    resolved = {}
+    for slot, pid in slot_ids.items():
+        product = resolved[slot] = products.get(str(pid)) if pid else None
+        label = PCBuildSlot(slot).label
+        if product is None:
+            if pid and strict:
+                raise serializers.ValidationError(
+                    "%s: this product is no longer available." % label
+                )
+            continue
+        parent = product.category.parent
+        if SLOT_CATEGORY_SLUGS[slot] not in (
+            product.category.slug, parent.slug if parent else None,
+        ):
+            raise serializers.ValidationError(
+                "%s: %s belongs to another category." % (label, product.name)
+            )
+    return resolved
+
+
+def evaluate_build(slot_map: dict, context: dict, rules=None) -> dict:
+    """Parts, results, wattage and price of a build, ready to send."""
+    parts = [part for part in slot_map.values() if part is not None]
+    return {
+        "slots": {
+            slot: ProductListSerializer(part, context=context).data if part else None
+            for slot, part in slot_map.items()
+        },
+        "results": [
+            result.as_dict() for result in CompatibilityService.check_build(slot_map, rules)
+        ],
+        "wattage": CompatibilityService.compute_wattage_summary(slot_map),
+        "total_price": str(
+            sum((part.effective_price for part in parts), start=Decimal("0.00"))
+        ),
+    }
 
 
 # ====================================================================
@@ -52,7 +118,7 @@ class CompatibilityAttributeSerializer(serializers.ModelSerializer):
             "updated_at",
             "is_active",
         )
-        read_only_fields = ("id", "created_at", "updated_at", "is_active")
+        read_only_fields = ("id", "created_at", "updated_at")
 
     def validate_name(self, value: str) -> str:
         cleaned = (value or "").strip().lower().replace(" ", "_")
@@ -60,37 +126,9 @@ class CompatibilityAttributeSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Name is required.")
         return cleaned
 
-    def validate_data_type(self, value: str) -> str:
-        from apps.compatibility.models import AttributeDataType
-
-        if value not in AttributeDataType.values:
-            raise serializers.ValidationError("Invalid data_type.")
-        return value
-
-
 # ====================================================================
 # Rules
 # ====================================================================
-class _CategoryBySlugField(serializers.SlugRelatedField):
-    """``SlugRelatedField`` that raises a clean validation error on miss."""
-
-    def to_internal_value(self, data):
-        try:
-            return super().to_internal_value(data)
-        except (KeyError, TypeError) as exc:
-            raise serializers.ValidationError("Category not found: %s" % data) from exc
-
-
-class _AttributeByNameField(serializers.SlugRelatedField):
-    """``CompatibilityAttribute`` lookup by ``name`` (the stable identifier)."""
-
-    def to_internal_value(self, data):
-        try:
-            return super().to_internal_value(data)
-        except (KeyError, TypeError) as exc:
-            raise serializers.ValidationError("Attribute not found: %s" % data) from exc
-
-
 class CompatibilityRuleSerializer(serializers.ModelSerializer):
     """Read/write shape for ``CompatibilityRule``.
 
@@ -100,22 +138,22 @@ class CompatibilityRuleSerializer(serializers.ModelSerializer):
     to refetch.
     """
 
-    category_a = _CategoryBySlugField(
+    category_a = serializers.SlugRelatedField(
         slug_field="slug", queryset=Category.objects.all(),
     )
-    category_b = _CategoryBySlugField(
+    category_b = serializers.SlugRelatedField(
         slug_field="slug", queryset=Category.objects.all(),
     )
-    attribute_a = _AttributeByNameField(
-        slug_field="name", queryset=CompatibilityAttribute.objects.all(),
+    attribute_a = serializers.SlugRelatedField(
+        slug_field="name", queryset=CompatibilityAttribute.all_objects.all(),
     )
-    attribute_b = _AttributeByNameField(
-        slug_field="name", queryset=CompatibilityAttribute.objects.all(),
+    attribute_b = serializers.SlugRelatedField(
+        slug_field="name", queryset=CompatibilityAttribute.all_objects.all(),
     )
 
     # ---- read-only nested views ----
-    category_a_detail = CategoryListSerializer(source="category_a", read_only=True)
-    category_b_detail = CategoryListSerializer(source="category_b", read_only=True)
+    category_a_detail = CategoryInlineSerializer(source="category_a", read_only=True)
+    category_b_detail = CategoryInlineSerializer(source="category_b", read_only=True)
     attribute_a_detail = CompatibilityAttributeSerializer(source="attribute_a", read_only=True)
     attribute_b_detail = CompatibilityAttributeSerializer(source="attribute_b", read_only=True)
 
@@ -149,20 +187,6 @@ class CompatibilityRuleSerializer(serializers.ModelSerializer):
             "updated_at",
         )
 
-    def validate_rule_type(self, value: str) -> str:
-        from apps.compatibility.models import RuleType
-
-        if value not in RuleType.values:
-            raise serializers.ValidationError("Invalid rule_type.")
-        return value
-
-    def validate_severity(self, value: str) -> str:
-        from apps.compatibility.models import RuleSeverity
-
-        if value not in RuleSeverity.values:
-            raise serializers.ValidationError("Invalid severity.")
-        return value
-
     def validate(self, attrs):
         # Block identical a/b sides -- meaningless rule and would loop
         # the engine. Soft constraint (not a DB constraint) so future
@@ -189,26 +213,21 @@ class CompatibilityRuleSerializer(serializers.ModelSerializer):
 # PC Build
 # ====================================================================
 class PCBuildItemWriteSerializer(serializers.Serializer):
-    """One slot in a build write payload.
+    """One slot of a build: ``"<uuid>"`` or ``{"product_id": "<uuid>"}``.
 
-    Accepts either the nested ``{"product_id": "uuid"}`` shape or the
-    flat ``"uuid"``/``null`` shape so the frontend can post whichever
-    is simpler. ``null``/empty string clears the slot.
+    ``null`` or an empty string empties the slot.
     """
 
     product_id = serializers.UUIDField(required=False, allow_null=True)
 
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_null", True)
+        super().__init__(*args, **kwargs)
+
     def to_internal_value(self, data):
         if isinstance(data, dict):
-            data = dict(data)
-            pid = data.get("product_id")
-            if pid == "" or pid == 0:
-                data["product_id"] = None
-            return super().to_internal_value(data)
-        # Flat shape: the slot value IS the product_id (or null/"").
-        if data is None or data == "":
-            return {"product_id": None}
-        return {"product_id": str(data)}
+            data = data.get("product_id")
+        return super().to_internal_value({"product_id": data or None})
 
 
 class PCBuildWriteSerializer(serializers.ModelSerializer):
@@ -229,23 +248,30 @@ class PCBuildWriteSerializer(serializers.ModelSerializer):
         fields = ("name", "is_public", "slots")
 
     def validate_name(self, value: str) -> str:
-        cleaned = (value or "").strip()
+        cleaned = value.strip()
         if not cleaned:
             raise serializers.ValidationError("Name is required.")
-        return cleaned[:120]
+        return cleaned
+
+    def validate_slots(self, value: dict) -> dict:
+        """``{slot: Product | None}`` for the slots that were sent."""
+        ids = {
+            slot: (choice or {}).get("product_id") for slot, choice in value.items()
+        }
+        # A part that has gone off sale since may stay in the build it is in.
+        kept = set()
+        if self.instance is not None:
+            kept = {item.product_id for item in self.instance.items.all() if item.product_id}
+        return resolve_slots(ids, kept_ids=kept)
 
 
 class PCBuildReadSerializer(serializers.ModelSerializer):
-    """Read shape -- nested slots + computed compatibility results.
+    """A build with its parts, compatibility results and wattage.
 
-    The ``slots`` dict always carries every one of the 11 PCBuildSlot
-    keys so the UI can map over a stable list without conditional
-    rendering. Missing products serialise as ``None``.
+    ``slots`` always carries every ``PCBuildSlot`` key, ``null`` when empty.
+    ``total_price`` is what the parts cost now. Load ``items`` with
+    :meth:`prefetch` so a list of builds costs a fixed number of queries.
     """
-
-    slots = serializers.SerializerMethodField()
-    compatibility_results = serializers.SerializerMethodField()
-    wattage = serializers.SerializerMethodField()
 
     class Meta:
         model = PCBuild
@@ -265,125 +291,41 @@ class PCBuildReadSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
-    # -- slots ---------------------------------------------------------
-    def get_slots(self, build: PCBuild):
-        """Return ``{CPU: <product|null>, MOBO: ..., ...}`` for all 11 slots.
+    slots = serializers.DictField(read_only=True)
+    compatibility_results = serializers.ListField(read_only=True)
+    wattage = serializers.DictField(read_only=True)
 
-        We deliberately build the dict ourselves (rather than using a
-        nested serializer on the reverse ``items`` relation) so the
-        response shape is stable regardless of which slots the user
-        has filled. Empty slots serialise as ``None``.
-        """
-        # Prefetch items + product + category if not already loaded.
-        items = list(build.items.all())
-        products_by_id = {}
-        product_ids = [it.product_id for it in items if it.product_id is not None]
-        if product_ids:
-            from apps.products.models import Product
-
-            products = Product.objects.filter(pk__in=product_ids).select_related(
-                "brand", "category", "vendor"
-            )
-            products_by_id = {str(p.pk): p for p in products}
-
-        slot_map: dict[str, dict | None] = {}
-        for slot_key, _label in PCBuildSlot.choices:
-            slot_map[slot_key] = None
-        for it in items:
-            if it.slot not in slot_map:
-                continue
-            product = products_by_id.get(str(it.product_id)) if it.product_id else None
-            slot_map[it.slot] = (
-                ProductListSerializer(product, context=self.context).data
-                if product is not None
-                else None
-            )
-        return slot_map
-
-    # -- compatibility + wattage ---------------------------------------
-    def _build_slot_map(self, build: PCBuild) -> dict[str, object]:
-        """Resolve every filled slot to its product instance.
-
-        Returned as a ``{slot_key: Product}`` dict keyed on PCBuildSlot
-        values — every consumer (system_overhead, compute_estimated_tdp,
-        _product_for_category, check_build) looks up by slot key, so
-        product-pk-keyed entries would silently bypass the engine.
-
-        We start with every slot mapped to ``None`` so callers that
-        iterate the result (compute_wattage_summary, get_compatibility_results)
-        can treat every slot as present even when unfilled.
-        """
-        from apps.products.models import Product
-
-        slot_map: dict[str, object] = {slot_key: None for slot_key, _ in PCBuildSlot.choices}
-        items = list(build.items.select_related("product").all())
-        missing_ids: list = []
-        for it in items:
-            if it.product_id is None:
-                continue
-            product = it.product
-            if product is None:
-                missing_ids.append(it.product_id)
-                continue
-            slot_map[it.slot] = product
-        if missing_ids:
-            for p in Product.objects.filter(pk__in=missing_ids):
-                # Re-bind to whichever slot referenced this pk.
-                for it in items:
-                    if it.product_id == p.pk:
-                        slot_map[it.slot] = p
-        return slot_map
-
-    def get_compatibility_results(self, build: PCBuild):
-        """Run ``CompatibilityService.check_build`` against this build.
-
-        Returns a list of spec §2.10 ``CompatibilityResult`` dicts:
-
-        ``{rule_name, status, message, category_a, category_b}``
-        where ``status`` is one of ``OK`` / ``WARNING`` / ``ERROR`` / ``INFO``.
-        """
-        from apps.compatibility.services import CompatibilityService
-
-        slot_map = self._build_slot_map(build)
-        results = CompatibilityService.check_build_from_slots(slot_map)
-        return [r.as_dict() for r in results]
-
-    def get_wattage(self, build: PCBuild):
-        """Spec §2.10 wattage display payload.
-
-        Shape::
-
-            {
-              "estimated_tdp": str,
-              "psu_wattage": str | None,
-              "psu_headroom": str | None,
-              "psu_max_load": str | None,
-              "status": "ok" | "warning" | "error" | "none",
-              "message": str,
-            }
-        """
-        from apps.compatibility.services import CompatibilityService
-
-        slot_map = self._build_slot_map(build)
-        return CompatibilityService.compute_wattage_summary(slot_map)
-
-
-class PCBuildInlineSerializer(serializers.ModelSerializer):
-    """Lightweight shape used in share / listings (no nested results)."""
-
-    class Meta:
-        model = PCBuild
-        fields = (
-            "id",
-            "name",
-            "status",
-            "total_price",
-            "share_token",
-            "is_public",
-            "created_at",
-            "updated_at",
+    @staticmethod
+    def prefetch() -> Prefetch:
+        return Prefetch(
+            "items",
+            queryset=PCBuildItem.objects.prefetch_related(
+                Prefetch("product", queryset=Product.objects.for_cards())
+            ),
         )
-        read_only_fields = fields
+
+    def to_representation(self, build: PCBuild) -> dict:
+        slot_map = dict.fromkeys(PCBuildSlot.values)
+        slot_map.update({item.slot: item.product for item in build.items.all()})
+        if "compatibility_rules" not in self.context:
+            self.context["compatibility_rules"] = CompatibilityService.active_rules()
+        payload = evaluate_build(
+            slot_map, self.context, rules=self.context["compatibility_rules"],
+        )
+        return {
+            "id": build.pk,
+            "name": build.name,
+            "status": build.status,
+            "total_price": payload["total_price"],
+            "share_token": str(build.share_token),
+            "is_public": build.is_public,
+            "user_id": str(build.user_id) if build.user_id else None,
+            "slots": payload["slots"],
+            "compatibility_results": payload["results"],
+            "wattage": payload["wattage"],
+            "created_at": self.fields["created_at"].to_representation(build.created_at),
+            "updated_at": self.fields["updated_at"].to_representation(build.updated_at),
+        }
 
 
 # ====================================================================
@@ -393,8 +335,8 @@ class CompatibilityCheckRequestSerializer(serializers.Serializer):
     """Body of ``POST /api/v1/compatibility/check/``.
 
     Accepts a flat ``slots`` map of slot_key -> product_id. Unknown slot
-    keys are rejected so typos surface as a 400 instead of silent
-    ignores.
+    keys are rejected, and so is a product in a slot of another category.
+    Products that are no longer on sale count as empty slots.
     """
 
     slots = serializers.DictField(
@@ -404,16 +346,24 @@ class CompatibilityCheckRequestSerializer(serializers.Serializer):
     )
 
     def validate_slots(self, value: dict) -> dict:
-        valid_slots = {key for key, _ in PCBuildSlot.choices}
-        cleaned: dict[str, str | None] = {}
-        for k, v in value.items():
-            if k not in valid_slots:
-                raise serializers.ValidationError(
-                    "Unknown slot: %s. Valid slots: %s"
-                    % (k, sorted(valid_slots))
-                )
-            cleaned[k] = str(v) if v else None
-        return cleaned
+        return resolve_slots(value, strict=False)
+
+
+class FitRequestSerializer(serializers.Serializer):
+    """Body of ``POST /api/v1/compatibility/fit/``: a build and some products."""
+
+    slots = serializers.DictField(child=serializers.UUIDField(allow_null=True))
+    products = serializers.ListField(child=serializers.UUIDField(), max_length=60)
+
+    def validate_slots(self, value: dict) -> dict:
+        return resolve_slots(value, strict=False)
+
+
+class FitResultSerializer(serializers.Serializer):
+    """How one product gets on with a build."""
+
+    status = serializers.ChoiceField(choices=("OK", "WARNING", "ERROR"))
+    message = serializers.CharField()
 
 
 class _CompatibilityResultRowSerializer(serializers.Serializer):
@@ -441,6 +391,7 @@ class CompatibilityCheckResponseSerializer(serializers.Serializer):
     Envelope::
 
         {
+          "slots":       {CPU: product card | null, ...},
           "results":     [CompatibilityResult, ...],   # spec §2.10 wire shape
           "wattage":     {estimated_tdp, psu_wattage,
                            psu_headroom, status, message},
@@ -448,6 +399,7 @@ class CompatibilityCheckResponseSerializer(serializers.Serializer):
         }
     """
 
+    slots = serializers.DictField()
     results = _CompatibilityResultRowSerializer(many=True)
     wattage = serializers.DictField()
     total_price = serializers.CharField()

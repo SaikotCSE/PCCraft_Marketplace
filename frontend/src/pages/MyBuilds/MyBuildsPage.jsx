@@ -3,17 +3,17 @@
 //   GET /api/v1/compatibility/builds/  →  { results: [...], ... }
 //
 // Each row shows name, updated-at, filled-count + a quick action bar:
-//   - Load   → hydrate usePCBuilder + navigate to /pc-builder
-//   - Copy   → write the public share URL to the clipboard (when one exists)
-//   - Share  → open ShareBuildModal to generate + copy a fresh link
-//   - Delete → soft-delete (server marks is_active=false / similar)
+//   - Load         → continue with it in the builder
+//   - Share        → make it public and show the link
+//   - Stop sharing → make it private again
+//   - Delete
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Clipboard,
-  ClipboardCheck,
   Hammer,
+  Lock,
   Share2,
   Trash2,
 } from 'lucide-react';
@@ -21,7 +21,6 @@ import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
 import { usePCBuilder } from '@hooks/usePCBuilder';
-import { useAuthStore } from '@context/useAuthStore';
 import { compatibilityService } from '@services/compatibilityService';
 import { cn } from '@utils/cn';
 import { formatDateTime, formatPrice } from '@utils/formatters';
@@ -31,92 +30,52 @@ import { SLOTS } from '@utils/pcSlots';
 import ConfirmDialog from '@components/common/ConfirmDialog';
 import EmptyState from '@components/common/EmptyState';
 import ErrorState from '@components/common/ErrorState';
+import Pagination from '@components/products/Pagination';
 import ShareBuildModal from '@components/compatibility/ShareBuildModal';
+
+const BUILDS_KEY = ['my-builds'];
+const ACTION =
+  'inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-text-primary transition hover:bg-surface-50';
 
 const MyBuildsPage = () => {
   usePageTitle('My Builds · PCCraft');
 
   const navigate = useNavigate();
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const hydrateFromBuild = usePCBuilder((s) => s.hydrateFromBuild);
-
-  const [builds, setBuilds] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const queryClient = useQueryClient();
+  const [page, setPage] = useState(1);
   const [deleteTarget, setDeleteTarget] = useState(null);
-  const [shareBuildId, setShareBuildId] = useState(null);
-  const [copiedId, setCopiedId] = useState(null);
+  const [shareTarget, setShareTarget] = useState(null);
 
-  const fetchBuilds = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const data = await compatibilityService.listBuilds({ page_size: 50 });
-      const list = Array.isArray(data)
-        ? data
-        : data?.results || data?.items || [];
-      setBuilds(list);
-    } catch (err) {
-      setError(
-        err?.response?.data?.error?.message ||
-          err?.message ||
-          'Could not load your builds.',
-      );
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+  const { data, isPending, error, refetch } = useQuery({
+    queryKey: [...BUILDS_KEY, page],
+    queryFn: () => compatibilityService.listBuilds({ page, page_size: 20 }),
+    placeholderData: keepPreviousData,
+  });
+  const reload = () => queryClient.invalidateQueries({ queryKey: BUILDS_KEY });
 
-  useEffect(() => {
-    if (isAuthenticated) fetchBuilds();
-  }, [isAuthenticated, fetchBuilds]);
+  const handleLoad = (build) => {
+    usePCBuilder.getState().loadBuild(build);
+    navigate(paths.pcBuilder());
+  };
 
-  const handleLoad = useCallback(
-    (build) => {
-      hydrateFromBuild(build);
-      toast.success(`Loaded “${build.name}”.`);
-      navigate(paths.pcBuilder());
-    },
-    [hydrateFromBuild, navigate],
-  );
+  const setPublic = async (build, isPublic) => {
+    const updated = await compatibilityService.updateBuild(build.id, { is_public: isPublic });
+    reload();
+    return updated;
+  };
 
-  const handleDelete = useCallback(async () => {
-    if (!deleteTarget) return;
-    const id = deleteTarget.id;
-    try {
-      await compatibilityService.deleteBuild(id);
-      setBuilds((prev) => prev.filter((b) => b.id !== id));
+  const remove = useMutation({
+    mutationFn: (build) => compatibilityService.deleteBuild(build.id),
+    onSuccess: (_, build) => {
+      // Saving the build that is open in the builder makes a new one then.
+      const builder = usePCBuilder.getState();
+      if (builder.buildId === build.id) usePCBuilder.setState({ buildId: null, ownerId: null });
       toast.success('Build deleted.');
-    } catch (err) {
-      toast.error(err?.message || 'Delete failed.');
-    } finally {
-      setDeleteTarget(null);
-    }
-  }, [deleteTarget]);
-
-  const handleCopyInline = useCallback(async (build) => {
-    if (!build.share_token) return;
-    const url = `${window.location.origin}${paths.sharedBuild(build.share_token)}`;
-    try {
-      await navigator.clipboard?.writeText?.(url);
-      setCopiedId(build.id);
-      toast.success('Link copied.');
-      setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      toast.error('Copy failed.');
-    }
-  }, []);
-
-  const totalSlots = SLOTS.length;
-  const sortedBuilds = useMemo(
-    () =>
-      [...builds].sort((a, b) => {
-        const ta = new Date(a.updated_at || a.created_at || 0).getTime();
-        const tb = new Date(b.updated_at || b.created_at || 0).getTime();
-        return tb - ta;
-      }),
-    [builds],
-  );
+      if (data.results.length === 1 && page > 1) setPage(page - 1);
+      reload();
+    },
+    onSettled: () => setDeleteTarget(null),
+  });
 
   return (
     <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6 lg:px-8">
@@ -136,7 +95,7 @@ const MyBuildsPage = () => {
         <button
           type="button"
           onClick={() => navigate(paths.pcBuilder())}
-          className="rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent-400"
+          className="rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-accent-600"
         >
           + Start a new build
         </button>
@@ -146,12 +105,12 @@ const MyBuildsPage = () => {
         <ErrorState
           className="mb-4"
           title="Could not load your builds."
-          description={error}
-          onRetry={fetchBuilds}
+          description={error.response?.data?.error?.message || 'Please try again.'}
+          onRetry={refetch}
         />
       )}
 
-      {isLoading ? (
+      {error ? null : isPending ? (
         <div className="space-y-2" aria-busy="true">
           {[0, 1, 2].map((i) => (
             <div
@@ -160,7 +119,7 @@ const MyBuildsPage = () => {
             />
           ))}
         </div>
-      ) : sortedBuilds.length === 0 ? (
+      ) : data.results.length === 0 ? (
         <EmptyState
           icon={Hammer}
           title="No builds yet"
@@ -170,23 +129,23 @@ const MyBuildsPage = () => {
         />
       ) : (
         <ul className="space-y-3">
-          {sortedBuilds.map((build) => {
+          {data.results.map((build) => {
             const filledCount = Object.values(build.slots || {}).filter(
               Boolean,
             ).length;
             return (
               <li
                 key={build.id}
-                className="rounded-xl border border-border bg-surface p-4 shadow-sm"
+                className="relative rounded-xl border border-border bg-surface p-4 shadow-sm"
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h3 className="truncate font-heading text-base font-semibold text-text-primary">
+                  <div className="min-w-0 pr-8 sm:pr-0">
+                    <h2 className="truncate font-heading text-base font-semibold text-text-primary">
                       {build.name || 'Untitled build'}
-                    </h3>
+                    </h2>
                     <p className="mt-0.5 text-xs text-text-secondary">
                       Updated {formatDateTime(build.updated_at || build.created_at)} ·{' '}
-                      {filledCount}/{totalSlots} slots · {formatPrice(build.total_price || '0')}
+                      {filledCount}/{SLOTS.length} slots · {formatPrice(build.total_price || '0')}
                     </p>
                   </div>
 
@@ -194,32 +153,32 @@ const MyBuildsPage = () => {
                     <button
                       type="button"
                       onClick={() => handleLoad(build)}
-                      className="rounded-md bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-400"
+                      className="rounded-md bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-accent-600"
                     >
                       Load
                     </button>
 
-                    {build.share_token ? (
+                    <button
+                      type="button"
+                      onClick={() => setShareTarget(build)}
+                      className={ACTION}
+                    >
+                      <Share2 className="h-3.5 w-3.5" />
+                      {build.is_public ? 'Share link' : 'Share'}
+                    </button>
+                    {build.is_public && (
                       <button
                         type="button"
-                        onClick={() => handleCopyInline(build)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-text-primary transition hover:bg-surface-50"
+                        onClick={() =>
+                          setPublic(build, false).then(
+                            () => toast.success('The link no longer works.'),
+                            () => {}, // the API client reports it
+                          )
+                        }
+                        className={ACTION}
                       >
-                        {copiedId === build.id ? (
-                          <ClipboardCheck className="h-3.5 w-3.5 text-emerald-500" />
-                        ) : (
-                          <Clipboard className="h-3.5 w-3.5" />
-                        )}
-                        Copy link
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setShareBuildId(build.id)}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-text-primary transition hover:bg-surface-50"
-                      >
-                        <Share2 className="h-3.5 w-3.5" />
-                        Share
+                        <Lock className="h-3.5 w-3.5" />
+                        Stop sharing
                       </button>
                     )}
 
@@ -227,9 +186,9 @@ const MyBuildsPage = () => {
                       type="button"
                       onClick={() => setDeleteTarget(build)}
                       aria-label={`Delete ${build.name}`}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-transparent px-2 py-1.5 text-xs font-semibold text-text-secondary transition hover:border-danger/40 hover:text-danger"
+                      className="absolute right-2 top-2 rounded-md p-2.5 text-text-secondary transition hover:text-danger-700 sm:static sm:p-1.5"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
@@ -244,11 +203,11 @@ const MyBuildsPage = () => {
                         className={cn(
                           'rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
                           filled
-                            ? 'bg-accent-500/15 text-accent-500'
+                            ? 'bg-accent-500/15 text-accent-700'
                             : 'bg-surface-200 text-text-secondary',
                         )}
                       >
-                        {slot.label.split(' ')[0]}
+                        {slot.label}
                       </span>
                     );
                   })}
@@ -259,10 +218,15 @@ const MyBuildsPage = () => {
         </ul>
       )}
 
+      {data?.pagination.total_pages > 1 && (
+        <Pagination className="mt-6" pagination={data.pagination} onPageChange={setPage} />
+      )}
+
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         onClose={() => setDeleteTarget(null)}
-        onConfirm={handleDelete}
+        onConfirm={() => remove.mutate(deleteTarget)}
+        loading={remove.isPending}
         title="Delete this build?"
         description="This removes the saved build from your account. Components already in your cart are unaffected."
         confirmLabel="Delete"
@@ -270,8 +234,9 @@ const MyBuildsPage = () => {
       />
 
       <ShareBuildModal
-        open={Boolean(shareBuildId)}
-        onClose={() => setShareBuildId(null)}
+        open={Boolean(shareTarget)}
+        onClose={() => setShareTarget(null)}
+        share={() => setPublic(shareTarget, true)}
       />
     </div>
   );

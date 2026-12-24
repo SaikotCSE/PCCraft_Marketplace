@@ -47,7 +47,6 @@ from decimal import Decimal
 
 from django.db import migrations
 
-
 FLAT_SHIPPING_FEE = Decimal("60.00")
 VAT_RATE = Decimal("0.05")
 

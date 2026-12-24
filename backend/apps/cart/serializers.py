@@ -1,66 +1,53 @@
-"""Serializers for the cart app -- Module 3."""
+"""Serializers for the cart app."""
 from __future__ import annotations
 
 from rest_framework import serializers
 
-from apps.cart.models import CartItem
-from apps.products.models import Product
+from apps.cart.models import Cart, CartItem
+from apps.cart.services import CartService
 from apps.products.serializers import ProductListSerializer
 
 
 class CartItemSerializer(serializers.ModelSerializer):
-    """One line in the cart.
-
-    ``product`` is embedded as ``ProductListSerializer`` so the frontend
-    can render the row without a second request; ``item_total`` is the
-    quantity * effective_price (a Decimal string for JSON safety).
-    """
+    """One line of the cart, with the product card it shows."""
 
     product = ProductListSerializer(read_only=True)
-    item_total = serializers.SerializerMethodField()
+    item_total = serializers.CharField(read_only=True)
 
     class Meta:
         model = CartItem
         fields = ("id", "product", "quantity", "is_unavailable", "item_total", "updated_at")
-        read_only_fields = ("id", "product", "is_unavailable", "item_total", "updated_at")
-
-    def get_item_total(self, obj: CartItem):
-        return str(obj.item_total)
+        read_only_fields = fields
 
 
 class CartItemCreateSerializer(serializers.Serializer):
-    """Validate the POST /cart/items/ payload."""
+    """Body of ``POST /cart/items/``."""
 
-    product_id = serializers.PrimaryKeyRelatedField(
-        queryset=Product.objects.filter(is_active=True),
-        source="product",
-    )
-    quantity = serializers.IntegerField(min_value=1, default=1)
+    product_id = serializers.UUIDField()
+    quantity = serializers.IntegerField(min_value=1, max_value=10_000, default=1)
 
 
 class CartItemUpdateSerializer(serializers.Serializer):
-    """Validate the PATCH /cart/items/{id}/ payload."""
+    """Body of ``PATCH /cart/items/<id>/``. Zero removes the line."""
 
-    quantity = serializers.IntegerField(min_value=0)
+    quantity = serializers.IntegerField(min_value=0, max_value=10_000)
 
 
 class CartSerializer(serializers.Serializer):
-    """Cart GET response -- items + computed totals."""
+    """The whole cart. ``item_count`` counts units, for the navbar badge."""
 
     items = CartItemSerializer(many=True)
     subtotal = serializers.CharField()
     item_count = serializers.IntegerField()
     updated_at = serializers.DateTimeField()
 
-    def to_representation(self, instance):
-        # ``instance`` here is a Cart object.
-        from apps.cart.services import CartService
-        from django.utils import timezone
-
-        summary = CartService.get_cart_summary(instance)
+    def to_representation(self, cart: Cart) -> dict:
+        items = CartService.load_items(cart)
         return {
-            "items": summary["items"],
-            "subtotal": summary["subtotal"],
-            "item_count": summary["item_count"],
-            "updated_at": timezone.now().isoformat(),
+            "items": CartItemSerializer(items, many=True, context=self.context).data,
+            "subtotal": str(CartService.subtotal(items)),
+            "item_count": sum(item.quantity for item in items),
+            "updated_at": max(
+                [cart.updated_at, *(item.updated_at for item in items)]
+            ).isoformat(),
         }

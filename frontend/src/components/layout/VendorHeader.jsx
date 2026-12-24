@@ -16,15 +16,18 @@ import { ExternalLink } from 'lucide-react';
 
 import useAuthStore from '@context/useAuthStore';
 import { paths } from '@/routes/routePaths';
+import { VENDOR_APPROVAL_STATUSES } from '@utils/constants';
 
 export default function VendorHeader() {
   const user = useAuthStore((s) => s.user);
-  const storeSlug = user?.vendor_meta?.store_slug || null;
+  // Unapproved stores have no public page yet.
+  const approved = user?.vendor_status === VENDOR_APPROVAL_STATUSES.APPROVED;
+  const storeSlug = user?.store_slug || null;
 
   return (
     <header className="sticky top-0 z-20 border-b border-surface-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/80">
       <div className="flex items-center justify-end gap-3 px-4 py-3 sm:px-6">
-        {storeSlug ? (
+        {storeSlug && approved ? (
           <Link
             to={paths.vendorPublic(storeSlug)}
             target="_blank"

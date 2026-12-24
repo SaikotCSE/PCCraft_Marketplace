@@ -1,0 +1,4 @@
+# What the checks in .github/workflows/ci.yml need on top.
+-r requirements.txt
+ruff==0.17.8
+tblib==3.2.2  # readable failures when tests run in parallel

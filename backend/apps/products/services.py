@@ -2,14 +2,24 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Iterable
+import re
+from collections.abc import Iterable
+from difflib import get_close_matches
+from math import isfinite
+from typing import Any
 
-from django.db import transaction
-from django.utils import timezone
+from django.contrib.postgres.search import SearchQuery, SearchRank
+from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.db import connections, transaction
+from django.db.models import F, ProtectedError, Q, Value
+from django.db.models.functions import Coalesce
 
 from apps.accounts.models import VendorProfile
 from apps.brands.models import Brand
 from apps.categories.models import Category
+from apps.common.audit import log_action
+from apps.common.validators import ImageValidator
 from apps.products.models import (
     PriceHistory,
     Product,
@@ -31,21 +41,71 @@ class ProductServiceError(Exception):
 MAX_PRODUCT_IMAGES = 8
 
 
-def _validate_specs_against_template(category: Category, specs: dict) -> None:
-    """If the category has a ``spec_template``, every key in ``specs`` must
-    be declared there. Unknown keys are rejected so we never drift from
-    the canonical compatibility schema (§2.7)."""
-    template = category.spec_template or []
+def _clean_specs(category: Category, specs: dict) -> dict:
+    """Specs in the types the category's template declares.
+
+    The shop's filters and the compatibility rules read these values, so a
+    number has to be a number. Unknown names and values that can't be
+    converted are refused; empty values are dropped.
+    """
+    template = {entry["key"]: entry for entry in category.spec_template or [] if "key" in entry}
     if not template:
-        return
-    declared = {entry["key"] for entry in template if "key" in entry}
-    unknown = set(specs.keys()) - declared
+        return specs
+    unknown = sorted(set(specs) - set(template))
     if unknown:
         raise ProductServiceError(
             "invalid_specs",
-            "Specs contain keys not declared by the category.",
-            fields={"specs": sorted(unknown)},
+            "%s doesn't have these specs: %s." % (category.name, ", ".join(unknown)),
+            fields={"specs": unknown},
         )
+    cleaned, problems = {}, {}
+    for key, value in specs.items():
+        if value is None or value == "" or value == []:
+            continue
+        try:
+            cleaned[key] = _convert_spec(template[key].get("type") or "str", value)
+        except ValueError as exc:
+            problems[key] = str(exc)
+    if problems:
+        raise ProductServiceError(
+            "invalid_specs",
+            " ".join(f"{template[key].get('label') or key}: {text}" for key, text in problems.items()),
+            fields={f"specs.{key}": [text[0].upper() + text[1:]] for key, text in problems.items()},
+        )
+    return cleaned
+
+
+def _convert_spec(kind: str, value: Any) -> Any:
+    """``value`` as the template type ``kind``, or a ``ValueError`` for people."""
+    if kind in ("int", "float"):
+        try:
+            number = None if isinstance(value, bool) else float(value)
+        except (TypeError, ValueError):
+            number = None
+        if number is None or not isfinite(number):
+            raise ValueError("enter a number.")
+        if number.is_integer():
+            return int(number)
+        if kind == "int":
+            raise ValueError("enter a whole number.")
+        return number
+    if kind == "bool":
+        answer = {"true": True, "yes": True, "false": False, "no": False}.get(
+            str(value).strip().lower(),
+        )
+        if answer is None:
+            raise ValueError("choose yes or no.")
+        return answer
+    if kind == "dict":
+        if not isinstance(value, dict):
+            raise ValueError("enter names and values, like \"2.5 inch: 2\".")
+        return value
+    if kind == "list[str]":
+        parts = value if isinstance(value, list) else str(value).split(",")
+        return [text for part in parts if (text := str(part).strip())]
+    if isinstance(value, (bool, list, dict)):
+        raise ValueError("enter text.")
+    return str(value).strip()
 
 
 class ProductService:
@@ -94,8 +154,7 @@ class ProductService:
                 400) if the SKU is already used by another active
                 product of the same vendor.
         """
-        specs = data.get("specs") or {}
-        _validate_specs_against_template(category, specs)
+        data = {**data, "specs": _clean_specs(category, data.get("specs") or {})}
 
         # Stock-keeping unit uniqueness per vendor (active products only).
         sku = data["sku"]
@@ -160,9 +219,19 @@ class ProductService:
                 collides with another active product of the same
                 vendor.
         """
+        # Only an admin may lift a moderation hide.
+        if product.status == ProductStatus.HIDDEN and data.get("status", product.status) != product.status:
+            raise ProductServiceError(
+                "product_hidden",
+                "This product was hidden by a moderator. Contact support to restore it.",
+                fields={"status": "Hidden by a moderator."},
+            )
         if category is not None:
             product.category = category
-            _validate_specs_against_template(category, data.get("specs") or product.specs)
+        if category is not None or "specs" in data:
+            data = {**data, "specs": _clean_specs(
+                product.category, data.get("specs", product.specs) or {},
+            )}
         if brand is not None:
             product.brand = brand
 
@@ -191,7 +260,6 @@ class ProductService:
             "stock_quantity",
             "low_stock_threshold",
             "status",
-            "is_featured",
             "weight_kg",
             "dimensions_cm",
             "warranty_months",
@@ -231,38 +299,42 @@ class ProductService:
     def _add_images(cls, product: Product, images: Iterable) -> list[ProductImage]:
         """Attach additional images to an existing product.
 
-        Enforces the per-product image limit and persists each image
-        with a stable display order. The first uploaded image is
-        automatically marked primary unless one already exists.
-
-        Args:
-            product: Target ``Product`` instance (must be saved).
-            images: Iterable of upload-file objects (``UploadedFile``
-                or anything ``ProductImage.objects.create`` accepts).
-
-        Returns:
-            List of newly created ``ProductImage`` rows.
+        The first image becomes the primary one unless the product already
+        has one.
 
         Raises:
-            ProductServiceError: ``"too_many_images"`` when the
-                resulting count would exceed ``MAX_PRODUCT_IMAGES``.
+            ProductServiceError: ``too_many_images`` above
+                ``MAX_PRODUCT_IMAGES``, ``invalid_image`` for a file that is
+                too large or isn't a picture.
         """
-        existing = product.images.filter(is_active=True).count()
-        if existing + len(list(images)) > MAX_PRODUCT_IMAGES:
+        images = list(images)
+        current = list(product.images.filter(is_active=True))
+        if len(current) + len(images) > MAX_PRODUCT_IMAGES:
             raise ProductServiceError(
                 "too_many_images",
                 "A product can have at most %d images." % MAX_PRODUCT_IMAGES,
                 fields={"images": "Limit reached."},
             )
-        created: list[ProductImage] = []
-        for idx, image in enumerate(images):
-            created.append(ProductImage.objects.create(
+        validate_image = ImageValidator(max_size_mb=8)
+        for image in images:
+            try:
+                validate_image(image)
+            except ValidationError as exc:
+                message = "%s: %s" % (image.name, " ".join(exc.messages))
+                raise ProductServiceError(
+                    "invalid_image", message, fields={"images": message},
+                ) from exc
+        has_primary = any(img.is_primary for img in current)
+        next_order = max((img.display_order for img in current), default=-1) + 1
+        return [
+            ProductImage.objects.create(
                 product=product,
                 image=image,
-                display_order=existing + idx,
-                is_primary=(existing == 0 and idx == 0),
-            ))
-        return created
+                display_order=next_order + idx,
+                is_primary=(not has_primary and idx == 0),
+            )
+            for idx, image in enumerate(images)
+        ]
 
     @classmethod
     @transaction.atomic
@@ -304,12 +376,14 @@ class ProductService:
             ProductServiceError: ``not_found`` (HTTP 404) when no
                 image with ``image_id`` exists on the product.
         """
-        try:
-            image = product.images.get(pk=image_id)
-        except ProductImage.DoesNotExist:
+        image = product.images.filter(pk=image_id).first()
+        if image is None:
             raise ProductServiceError("not_found", "Image not found.")
         was_primary = image.is_primary
-        image.soft_delete()
+        # Only one image per product may carry the flag, deleted ones included.
+        image.is_primary = False
+        image.is_active = False
+        image.save(update_fields=["is_primary", "is_active", "updated_at"])
         if was_primary:
             first = product.images.filter(is_active=True).order_by("display_order").first()
             if first is not None:
@@ -364,50 +438,15 @@ class ProductService:
             ProductServiceError: ``not_found`` (HTTP 404) if no
                 matching image exists on the product.
         """
-        try:
-            target = product.images.get(pk=image_id)
-        except ProductImage.DoesNotExist:
+        target = product.images.filter(pk=image_id).first()
+        if target is None:
             raise ProductServiceError("not_found", "Image not found.")
-        product.images.filter(is_active=True, is_primary=True).exclude(
+        ProductImage.all_objects.filter(product=product, is_primary=True).exclude(
             pk=target.pk,
         ).update(is_primary=False)
         if not target.is_primary:
             target.is_primary = True
             target.save(update_fields=["is_primary", "updated_at"])
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-    @classmethod
-    def transition_status(cls, product: Product, new_status: str) -> Product:
-        """Set ``product.status`` to a valid :class:`ProductStatus` value.
-
-        A simple state transition used by vendor flows; admin
-        moderation should use :meth:`AdminProductService.moderate_status`
-        so the action is audited.
-
-        Args:
-            product: Product whose status will change.
-            new_status: Target status. Must be one of
-                :attr:`ProductStatus.values`.
-
-        Returns:
-            The updated :class:`Product`.
-
-        Raises:
-            ProductServiceError: ``invalid_status`` (HTTP 400) when
-                ``new_status`` is not a recognised choice.
-        """
-        if new_status not in ProductStatus.values:
-            raise ProductServiceError(
-                "invalid_status",
-                "Unknown status: %s" % new_status,
-                fields={"status": "Invalid choice."},
-            )
-        product.status = new_status
-        product.save(update_fields=["status", "updated_at"])
-        return product
-
 
 # ====================================================================
 # AdminProductService — Module 9 admin product moderation
@@ -453,7 +492,7 @@ class AdminProductService:
     def list_products(
         *,
         status: str | None = None,
-        vendor_id: str | None = None,
+        vendor_id: int | None = None,
         search: str | None = None,
         ordering: str | None = None,
     ):
@@ -463,16 +502,23 @@ class AdminProductService:
         vendors or by previous moderation actions. Filtering /
         ordering matches what the admin UI's filter bar needs.
         """
-        qs = Product.all_objects.select_related("vendor", "brand", "category")
+        qs = Product.all_objects.for_cards()
 
-        if status:
-            qs = qs.filter(status=status)
+        archived = Q(is_active=False) | Q(status=ProductStatus.ARCHIVED)
+        if status == ProductStatus.ARCHIVED:
+            qs = qs.filter(archived)
+        elif status:
+            qs = qs.filter(is_active=True, status=status)
         if vendor_id:
             qs = qs.filter(vendor_id=vendor_id)
         if search:
             term = search.strip()
             if term:
-                qs = qs.filter(name__icontains=term)
+                qs = qs.filter(
+                    Q(name__icontains=term)
+                    | Q(sku__icontains=term)
+                    | Q(vendor__store_name__icontains=term)
+                )
         if ordering:
             # Defensive: only allow ordering on fields that exist on the
             # model to avoid leaking column-name info through 500s.
@@ -486,9 +532,7 @@ class AdminProductService:
     def get_product(product_id):
         """Fetch a single product (any status, any vendor) by UUID."""
         try:
-            return Product.all_objects.select_related(
-                "vendor", "brand", "category"
-            ).get(pk=product_id)
+            return Product.all_objects.for_cards().get(pk=product_id)
         except Product.DoesNotExist as exc:
             raise AdminProductServiceError(
                 "not_found",
@@ -516,9 +560,7 @@ class AdminProductService:
                 no product matches the slug.
         """
         try:
-            return Product.all_objects.select_related(
-                "vendor", "brand", "category"
-            ).get(slug=slug)
+            return Product.all_objects.for_cards().get(slug=slug)
         except Product.DoesNotExist as exc:
             raise AdminProductServiceError(
                 "not_found",
@@ -551,7 +593,14 @@ class AdminProductService:
         a hard-delete option distinct from soft-delete."""
         product = AdminProductService.get_product(product_id)
         snapshot = {"id": str(product.pk), "slug": product.slug}
-        product.delete()
+        try:
+            product.delete()
+        except ProtectedError as exc:
+            raise AdminProductServiceError(
+                "in_use",
+                "Other records still depend on this product. Hide it instead.",
+                http_status=409,
+            ) from exc
         AdminProductService._audit(
             actor=actor,
             action="product.hard_delete",
@@ -581,11 +630,25 @@ class AdminProductService:
     @staticmethod
     @transaction.atomic
     def restore(*, actor, product_id, reason: str | None = None):
-        """Restore a HIDDEN product back to ACTIVE."""
+        """Undo a hide or a soft delete, so the product is on sale again."""
         product = AdminProductService.get_product(product_id)
-        if product.status == ProductStatus.HIDDEN:
+        off_sale = {ProductStatus.HIDDEN, ProductStatus.ARCHIVED}
+        if product.is_active and product.status not in off_sale:
+            return product
+        if (
+            not product.is_active
+            and Product.objects.filter(vendor=product.vendor, sku=product.sku).exists()
+        ):
+            raise AdminProductServiceError(
+                "duplicate_sku",
+                "The vendor has since listed another product with this SKU.",
+                fields={"sku": "Already used."},
+                http_status=409,
+            )
+        product.is_active = True
+        if product.status in off_sale:
             product.status = ProductStatus.ACTIVE
-            product.save(update_fields=["status", "updated_at"])
+        product.save(update_fields=["is_active", "status", "updated_at"])
         AdminProductService._audit(
             actor=actor,
             action="product.restore",
@@ -621,165 +684,68 @@ class AdminProductService:
 
     @staticmethod
     def _audit(*, actor, action: str, target, reason: str | None = None, snapshot=None, metadata=None):
-        """Best-effort audit log entry. Wrapped in try/except so an
-        audit-system outage never blocks a moderation action."""
-        try:
-            from apps.common.audit import log_action  # type: ignore
-        except Exception:  # pragma: no cover
-            logger.warning("apps.common.audit not available; skipping audit for %s", action)
-            return
-        try:
-            log_action(
-                actor=actor,
-                action=action,
-                target=target,
-                reason=reason,
-                snapshot=snapshot,
-                metadata=metadata,
-            )
-        except Exception:  # pragma: no cover
-            logger.exception("audit log failed for %s", action)
+        log_action(
+            actor=actor, action=action, target=target,
+            reason=reason, snapshot=snapshot, metadata=metadata,
+        )
 
 
 # ====================================================================
 # ProductSearchService — Module 11 faceted search backend
 # ====================================================================
 class ProductSearchService:
-    """Stateless facade used by ``/api/v1/search/`` (Module 11 §11.1).
-
-    Build the queryset that the public search view paginates and
-    serializes. Keeps the search-specific filter logic out of the
-    public ``ProductService`` so admin / vendor CRUD isn't polluted
-    with rating / discount / stock filters.
-    """
-
-    MAX_PAGE_SIZE = 40
-    DEFAULT_SORT = "-created_at"
+    """Finds products by words; used by the ``search`` filter."""
 
     @staticmethod
-    def build_queryset(
-        *,
-        q: str = "",
-        category_slugs: list[str] | None = None,
-        brand_slugs: list[str] | None = None,
-        min_price: float | None = None,
-        max_price: float | None = None,
-        in_stock: bool | None = None,
-        discount: bool | None = None,
-        min_rating: float | None = None,
-        vendor_id: str | None = None,
-        ordering: str = "",
-    ):
-        """Compose the public-facing product search queryset.
+    def match(qs, q: str):
+        """Keep the products that match ``q`` and annotate ``_rank``.
 
-        Only ``ACTIVE`` products are exposed to anonymous / customer
-        callers — drafts, paused, archived and hidden rows are
-        filtered out by design.
+        PostgreSQL searches the indexed ``search_vector`` and also looks for
+        substrings, which full-text search alone would miss ("3060" in
+        "RTX3060Ti"). Other databases only do the substring part.
         """
-        from django.contrib.postgres.search import (
-            SearchQuery,
-            SearchRank,
-            SearchVector,
+        substring = (
+            Q(name__icontains=q)
+            | Q(short_description__icontains=q)
+            | Q(sku__icontains=q)
+            | Q(brand__name__icontains=q)
+            | Q(category__name__icontains=q)
         )
-        from django.db.models import Avg, Count, Q
+        if connections[qs.db].vendor != "postgresql":
+            return qs.annotate(_rank=Value(0)).filter(substring)
+        query = SearchQuery(q, search_type="websearch")
+        return qs.annotate(
+            _rank=Coalesce(SearchRank(F("search_vector"), query), 0.0),
+        ).filter(Q(search_vector=query) | substring)
 
-        qs = (
-            Product.objects
-            .select_related("vendor", "category", "brand")
-            .filter(status=ProductStatus.ACTIVE)
-        )
+    @classmethod
+    def correct(cls, q: str) -> str | None:
+        """A better spelling of ``q``, or ``None`` when there isn't one.
 
-        if q:
-            # Use the GIN-indexed ``search_vector`` (name=A, short=B, desc=C)
-            # for the primary full-text match, then fall back to
-            # ``icontains`` on the same fields so a typo in an unindexed
-            # column (e.g. SKU) still surfaces. The GIN lookup alone would
-            # miss anything that hasn't been vectorised yet.
-            try:
-                sq = SearchQuery(q, search_type="websearch")
-                qs = qs.annotate(
-                    _rank=SearchRank(
-                        SearchVector("name", weight="A")
-                        + SearchVector("short_description", weight="B")
-                        + SearchVector("description", weight="C"),
-                        sq,
-                    )
-                ).filter(
-                    Q(search_vector=sq)
-                    | Q(name__icontains=q)
-                    | Q(short_description__icontains=q)
-                    | Q(description__icontains=q)
-                )
-                # Relevance sort needs the rank to be the first ORDER BY
-                # term; downstream callers can override.
-                if ordering in {"relevance", ""}:
-                    qs = qs.order_by("-_rank", "-created_at")
-            except Exception:  # noqa: BLE001
-                # SQLite (tests) has no ``search_vector``; fall back to plain
-                # icontains so the search endpoint still responds.
-                logger.warning("FTS unavailable, falling back to icontains")
-                qs = qs.filter(
-                    Q(name__icontains=q)
-                    | Q(short_description__icontains=q)
-                    | Q(description__icontains=q)
-                    | Q(sku__icontains=q)
-                )
+        Splits model numbers ("rtx4060" becomes "rtx 4060") and replaces words
+        the catalogue doesn't know by the most similar one it does.
+        """
+        words = q.lower().split()
+        known = cls._vocabulary()
+        fixed = []
+        for word in words:
+            parts = re.fullmatch(r"([a-z]{2,})(\d{2,}[a-z]*)", word)
+            if parts and parts.group(1) in known:
+                fixed += parts.groups()
+            elif word.isalpha() and len(word) > 2 and word not in known:
+                fixed += get_close_matches(word, known, n=1, cutoff=0.7) or [word]
+            else:
+                fixed.append(word)
+        return " ".join(fixed) if fixed != words else None
 
-        if category_slugs:
-            qs = qs.filter(category__slug__in=category_slugs)
-        if brand_slugs:
-            qs = qs.filter(brand__slug__in=brand_slugs)
+    @staticmethod
+    def _vocabulary() -> list[str]:
+        """Every word in the names of products on sale, their brands and categories."""
+        def collect() -> list[str]:
+            words = set()
+            names = Product.objects.public().values_list("name", "brand__name", "category__name")
+            for row in names.iterator():
+                words.update(re.findall(r"[a-z]{2,}", " ".join(row).lower()))
+            return sorted(words)
 
-        if min_price is not None:
-            qs = qs.filter(base_price__gte=min_price)
-        if max_price is not None:
-            qs = qs.filter(base_price__lte=max_price)
-
-        if in_stock:
-            qs = qs.filter(stock_quantity__gt=0)
-        if discount:
-            qs = qs.filter(discounted_price__isnull=False)
-
-        # NOTE: ``Review.product`` declares ``related_query_name="review"``
-        # (singular) so cross-app ``__`` lookups must use the query name,
-        # not the manager name (``reviews``). Using ``reviews__rating`` raises
-        # ``FieldError`` at SQL build time.
-        if min_rating is not None:
-            qs = qs.annotate(_avg_rating=Avg("review__rating")).filter(
-                _avg_rating__gte=min_rating,
-            )
-
-        if vendor_id:
-            qs = qs.filter(vendor_id=vendor_id)
-
-        # Annotate review count once so ordering is stable. Same caveat as
-        # above — must use the query name (``review``), not the manager
-        # (``reviews``) which is only resolvable as a Python attribute.
-        qs = qs.annotate(_review_count=Count("review", distinct=True))
-
-        # Spec §11.1: ordering values are
-        # ``relevance | newest | price | -price | rating | popularity``.
-        # ``relevance`` is the default for a non-empty ``q``; ``popularity``
-        # sorts by ``total_sold``; ``rating`` uses the denormalised
-        # ``average_rating`` column (kept in sync by ReviewService).
-        if ordering in {"newest", "relevance", ""}:
-            order_expr = "-created_at"
-        elif ordering == "price":
-            order_expr = "base_price"
-        elif ordering == "-price":
-            order_expr = "-base_price"
-        elif ordering == "rating":
-            order_expr = "-average_rating"
-        elif ordering == "-rating":
-            order_expr = "average_rating"
-        elif ordering == "popularity":
-            order_expr = "-total_sold"
-        elif ordering == "-popularity":
-            order_expr = "total_sold"
-        else:
-            # Unknown / unsupported values fall back to newest so a bad URL
-            # never 500s.
-            order_expr = "-created_at"
-        qs = qs.order_by(order_expr)
-
-        return qs
+        return cache.get_or_set("search:vocabulary", collect, timeout=10 * 60)

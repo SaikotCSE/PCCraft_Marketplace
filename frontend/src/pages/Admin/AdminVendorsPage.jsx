@@ -1,25 +1,18 @@
-// AdminVendorsPage — Module 9 vendor approval queue.
-//
-// Spec §2.9 (Module 9 — Admin Console):
-//   - Four status tabs: PENDING / APPROVED / REJECTED / INFO_REQUESTED
-//   - Each tab pulls `/admin/vendors/?status=...` via adminService
-//   - Pending + INFO_REQUESTED rows expose approve/reject/request-info actions
-//   - Approve + reject require a reason/message via Modal prompts
-//
-// AdminVendorApplicationSerializer exposes (verified against backend):
-//   vendor_id, user_id, email, full_name, phone, is_user_active,
-//   status, business_name, business_type, trade_license_number,
-//   business_address, store_name, store_slug, store_description,
-//   store_contact_email, rejection_reason, approved_at, approved_by,
-//   created_at, updated_at.
-import { useEffect, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+// AdminVendorsPage — vendors by status: read an application and its documents,
+// then approve it, reject it, or ask for more information.
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  keepPreviousData,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import {
   Building2,
   Check,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   ExternalLink,
   FileText,
@@ -28,7 +21,6 @@ import {
   Loader2,
   Mail,
   Maximize2,
-  Search,
   ShieldCheck,
   Store as StoreIcon,
   X,
@@ -37,13 +29,19 @@ import {
 import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
+import { useTableFilters } from '@/hooks/useTableFilters';
+import { paths } from '@/routes/routePaths';
 import EmptyState from '@components/common/EmptyState';
+import ErrorState from '@components/common/ErrorState';
 import Modal from '@components/common/Modal';
 import Skeleton from '@components/common/Skeleton';
 import StatusBadge from '@components/common/StatusBadge';
+import { SearchField } from '@components/common/TableFilters';
+import Pagination from '@components/products/Pagination';
 import { adminService } from '@services/adminService';
 import { cn } from '@/utils/cn';
 import { formatDateTime } from '@/utils/formatters';
+import { BUSINESS_TYPE_LABELS } from '@utils/constants';
 
 // ---------- constants -------------------------------------------------
 
@@ -82,19 +80,8 @@ const AdminVendorsPage = () => {
   usePageTitle('Vendors · Admin · PCCraft');
   const queryClient = useQueryClient();
 
-  const [activeTab, setActiveTab] = useState('PENDING');
-  const [search, setSearch] = useState('');
-  const [page, setPage] = useState(1);
-
-  const [appliedSearch, setAppliedSearch] = useState('');
-  useEffect(() => {
-    const t = setTimeout(() => setAppliedSearch(search.trim()), 300);
-    return () => clearTimeout(t);
-  }, [search]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [activeTab, appliedSearch]);
+  const { filters, set, params, setPage } = useTableFilters({ status: 'PENDING' });
+  const activeTab = filters.status;
 
   const [expandedId, setExpandedId] = useState(null);
   const [docPreview, setDocPreview] = useState(null); // { title, url, kind }
@@ -104,17 +91,16 @@ const AdminVendorsPage = () => {
   const [infoTarget, setInfoTarget] = useState(null);
   const [infoMessage, setInfoMessage] = useState('');
 
-  const filters = {
+  const query = {
     status: activeTab,
-    search: appliedSearch || undefined,
-    page,
+    search: params.search,
+    page: params.page,
     page_size: PAGE_SIZE,
   };
-
-  const query = useQuery({
-    queryKey: ['admin', 'vendors', filters],
-    queryFn: () => adminService.listVendors(filters),
-    keepPreviousData: true,
+  const { data, isPending, isError, refetch } = useQuery({
+    queryKey: ['admin', 'vendors', query],
+    queryFn: () => adminService.listVendors(query),
+    placeholderData: keepPreviousData,
   });
 
   const tabCounts = useVendorTabCounts();
@@ -125,11 +111,9 @@ const AdminVendorsPage = () => {
       toast.success('Vendor approved');
       queryClient.invalidateQueries({ queryKey: ['admin', 'vendors'] });
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
-      queryClient.invalidateQueries({ queryKey: ['admin', 'dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['admin', 'analytics'] });
       setApproveTarget(null);
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Approve failed'),
   });
 
   const rejectMutation = useMutation({
@@ -138,12 +122,10 @@ const AdminVendorsPage = () => {
       toast.success('Vendor rejected');
       queryClient.invalidateQueries({ queryKey: ['admin', 'vendors'] });
       queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
-      queryClient.invalidateQueries({ queryKey: ['admin', 'dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['admin', 'analytics'] });
       setRejectTarget(null);
       setRejectReason('');
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Reject failed'),
   });
 
   const requestInfoMutation = useMutation({
@@ -155,20 +137,9 @@ const AdminVendorsPage = () => {
       setInfoTarget(null);
       setInfoMessage('');
     },
-    onError: (err) =>
-      toast.error(err?.response?.data?.error?.message || 'Request failed'),
   });
 
-  const results = Array.isArray(query.data?.data)
-    ? query.data.data
-    : Array.isArray(query.data)
-    ? query.data
-    : [];
-  const pagination = query.data?.meta?.pagination || {};
-  const totalCount = pagination.total_items ?? results.length;
-  const totalPages =
-    pagination.total_pages ?? Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
-
+  const results = data?.results ?? [];
   const canModerate = activeTab === 'PENDING' || activeTab === 'INFO_REQUESTED';
 
   return (
@@ -192,7 +163,8 @@ const AdminVendorsPage = () => {
               <button
                 key={tab.value}
                 type="button"
-                onClick={() => setActiveTab(tab.value)}
+                aria-pressed={isActive}
+                onClick={() => set({ status: tab.value })}
                 className={cn(
                   'flex flex-1 items-center justify-center gap-2 px-4 py-3 text-sm font-medium transition',
                   isActive
@@ -217,37 +189,27 @@ const AdminVendorsPage = () => {
         </nav>
       </div>
 
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          setAppliedSearch(search.trim());
-        }}
-        className="rounded-lg border border-surface-200 bg-surface-50 p-3"
-      >
-        <div className="relative max-w-md">
-          <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-text-secondary" />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search by store, owner, email…"
-            className="w-full rounded-md border border-border bg-surface py-1.5 pl-8 pr-3 text-sm focus:border-accent-400 focus:outline-none focus:ring-1 focus:ring-accent-400"
-          />
-        </div>
-      </form>
+      <div className="flex">
+        <SearchField
+          value={filters.search}
+          onChange={(search) => set({ search })}
+          placeholder="Search by store, owner, email…"
+        />
+      </div>
 
       <div className="space-y-3">
-        {query.isLoading ? (
+        {isPending ? (
           Array.from({ length: 4 }).map((_, i) => (
             <Skeleton key={i} className="h-28 w-full" />
           ))
+        ) : isError ? (
+          <ErrorState title="Could not load the vendors" onRetry={refetch} />
         ) : results.length === 0 ? (
           <EmptyState
-            title={`No ${activeTab.toLowerCase().replace('_', ' ')} vendors`}
-            description={
-              activeTab === 'PENDING'
-                ? 'No new applications are waiting for review.'
-                : `There are no vendors in the ${activeTab.toLowerCase().replace('_', ' ')} state right now.`
+            title={
+              filters.search
+                ? 'No vendors match your search'
+                : `No ${activeTab.toLowerCase().replace('_', ' ')} vendors`
             }
             className="border-surface-200 bg-surface"
           />
@@ -276,30 +238,8 @@ const AdminVendorsPage = () => {
         )}
       </div>
 
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between rounded-lg border border-surface-200 bg-surface-50 px-4 py-2.5 text-xs text-text-secondary">
-          <span>
-            Page {page} of {totalPages} · {totalCount.toLocaleString()} vendors
-          </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-              disabled={page <= 1}
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" /> Prev
-            </button>
-            <button
-              type="button"
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-              disabled={page >= totalPages}
-              className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 font-medium text-text-secondary hover:bg-surface-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Next <ChevronRight className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
+      {data?.pagination.total_pages > 1 && (
+        <Pagination pagination={data.pagination} onPageChange={setPage} />
       )}
 
       <Modal
@@ -390,10 +330,14 @@ const AdminVendorsPage = () => {
               Reject <strong className="text-text-primary">{rejectTarget.store_name}</strong>.
               The vendor will receive an email with your reason and instructions to update their application.
             </p>
-            <label className="block text-xs font-semibold uppercase tracking-wide text-text-secondary">
+            <label
+              htmlFor="reject-reason"
+              className="block text-xs font-semibold uppercase tracking-wide text-text-secondary"
+            >
               Reason (required, at least 5 chars)
             </label>
             <textarea
+              id="reject-reason"
               value={rejectReason}
               onChange={(e) => setRejectReason(e.target.value)}
               rows={4}
@@ -453,12 +397,16 @@ const AdminVendorsPage = () => {
             <p>
               Send a request for more information to{' '}
               <strong className="text-text-primary">{infoTarget.store_name}</strong>.
-              The application stays in <strong>INFO_REQUESTED</strong> state until they reply.
+              The application waits under “Info requested” until they send new documents.
             </p>
-            <label className="block text-xs font-semibold uppercase tracking-wide text-text-secondary">
+            <label
+              htmlFor="info-message"
+              className="block text-xs font-semibold uppercase tracking-wide text-text-secondary"
+            >
               Message to vendor (required, at least 5 chars)
             </label>
             <textarea
+              id="info-message"
               value={infoMessage}
               onChange={(e) => setInfoMessage(e.target.value)}
               rows={4}
@@ -522,7 +470,7 @@ const VendorCard = ({
             {v.full_name || '—'} · {v.email}
           </p>
           <p className="mt-0.5 text-xs text-text-secondary">
-            Business: {v.business_name || '—'} ({v.business_type || '—'}) ·
+            Business: {v.business_name || '—'} ({BUSINESS_TYPE_LABELS[v.business_type] ?? '—'}) ·
             Submitted {submitted}
           </p>
           {v.rejection_reason && (
@@ -611,7 +559,7 @@ const VendorCard = ({
             <span className="font-mono text-xs">{v.store_slug || '—'}</span>
           </Detail>
           <Detail icon={ShieldCheck} label="Business type">
-            {v.business_type || '—'}
+            {BUSINESS_TYPE_LABELS[v.business_type] ?? '—'}
           </Detail>
           <Detail icon={Building2} label="Business address">
             {addr || '—'}
@@ -629,15 +577,15 @@ const VendorCard = ({
               </p>
             </div>
           )}
-          {v.store_slug && (
+          {v.status === 'APPROVED' && (
             <div className="sm:col-span-2 lg:col-span-3">
-              <a
-                href={`/stores/${v.store_slug}`}
+              <Link
+                to={paths.vendorPublic(v.store_slug)}
                 className="inline-flex items-center gap-1 text-xs font-medium text-accent-600 hover:underline"
               >
-                <ExternalLink className="h-3 w-3" />
-                View public storefront
-              </a>
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                View the store
+              </Link>
             </div>
           )}
         </div>
@@ -694,7 +642,7 @@ const DocumentPreviewModal = ({ doc, onClose }) => {
       size="2xl"
       contentClassName="bg-surface-50"
     >
-      <div className="flex items-center justify-center bg-surface-900/95 p-2">
+      <div className="flex items-center justify-center bg-primary-900/95 p-2">
         {doc.kind === 'image' ? (
           <img
             src={doc.url}
@@ -743,24 +691,21 @@ const DocumentPreviewModal = ({ doc, onClose }) => {
   );
 };
 
-// ---------- useVendorTabCounts: lightweight per-status counts ---------
-//
-// Fires one tiny query (page_size=1) per status on mount so the tab
-// strip can show a counter badge. The main listing query is independent.
+/** How many vendors have each status, for the badges on the tabs. */
 function useVendorTabCounts() {
-  const statuses = ['PENDING', 'APPROVED', 'REJECTED', 'INFO_REQUESTED'];
-  const out = {};
-  statuses.forEach((status) => {
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    const q = useQuery({
+  return useQueries({
+    queries: VENDOR_STATUS_TABS.map(({ value: status }) => ({
       queryKey: ['admin', 'vendors', 'count', status],
-      queryFn: () =>
-        adminService.listVendors({ status, page: 1, page_size: 1 }),
-      staleTime: 30_000,
-    });
-    out[status] = q.data?.meta?.pagination?.total_items;
+      queryFn: () => adminService.listVendors({ status, page_size: 1 }),
+    })),
+    combine: (counts) =>
+      Object.fromEntries(
+        counts.map(({ data }, i) => [
+          VENDOR_STATUS_TABS[i].value,
+          data?.pagination.total_items,
+        ]),
+      ),
   });
-  return out;
 }
 
 export default AdminVendorsPage;

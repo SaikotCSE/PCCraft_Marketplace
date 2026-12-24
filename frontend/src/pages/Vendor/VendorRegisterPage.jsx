@@ -9,21 +9,19 @@
 // On submit we build a `FormData` and POST to /api/v1/auth/register/vendor/.
 // The backend serializer decodes `business_address` from its JSON-string
 // form (see VendorRegisterSerializer.to_internal_value). The two document
-// fields are multipart files; FileUpload enforces 5 MB + MIME limits.
+// fields are multipart files.
 //
 // Vendor accounts do NOT auto-login. The backend returns a pending-review
-// envelope; we redirect to /vendor/pending so the user sees their status.
-import { useMemo, useState } from 'react';
+// envelope; we send them to the login page, which leads on to
+// /vendor/pending, where they see the state of the application.
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { motion, AnimatePresence } from 'framer-motion';
-import { toast } from 'react-hot-toast';
 import {
   User,
   Mail,
   Phone,
-  Lock,
   Store,
   Briefcase,
   FileText,
@@ -44,7 +42,8 @@ import { ROUTES } from '@routes/routePaths';
 import FormField, { PasswordField } from '@components/common/FormField';
 import PasswordStrength from '@components/common/PasswordStrength';
 import Stepper from '@components/common/Stepper';
-import FileUpload from '@components/common/DocumentUpload';
+import DocumentUpload from '@components/common/DocumentUpload';
+import { BUSINESS_TYPE_LABELS } from '@utils/constants';
 
 const STEP_SCHEMAS = [
   vendorAccountSchema,
@@ -65,13 +64,6 @@ const STEPS = [
   { title: 'Business', subtitle: 'Company details' },
   { title: 'Address', subtitle: 'Where you operate from' },
   { title: 'Documents', subtitle: 'Verification files' },
-];
-
-const BUSINESS_TYPES = [
-  { value: 'SOLE_PROP', label: 'Sole proprietorship' },
-  { value: 'PARTNERSHIP', label: 'Partnership' },
-  { value: 'PVT_LTD', label: 'Private limited' },
-  { value: 'OTHER', label: 'Other' },
 ];
 
 export default function VendorRegisterPage() {
@@ -109,31 +101,27 @@ export default function VendorRegisterPage() {
     mode: 'onBlur',
   });
 
-  const { register, handleSubmit, trigger, getValues, formState, setError, setValue, watch } = form;
+  const { register, handleSubmit, getValues, formState, setError, setValue, watch } = form;
   const passwordValue = watch('password');
 
-  // RHF's `register` onChange path doesn't play well with custom dropzones —
-  // it reads the registered ref's `.files`, which is empty for drag-drop or
-  // programmatic updates. We bypass it for file inputs and use `setValue`
-  // directly so the file is stored in form state regardless of how it was
-  // picked.
-  const handleFileChange = (name, file) => {
-    if (!name) return;
+  const pickFile = (name) => (file) =>
     setValue(name, file, { shouldValidate: true, shouldDirty: true });
-  };
 
-  const goNext = async () => {
-    const fields = STEP_FIELDS[step];
-    const valid = await trigger(fields);
-    if (!valid) return;
-    if (step < STEP_SCHEMAS.length - 1) setStep(step + 1);
-  };
+  // Every step starts at its top, wherever the last one ended.
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [step]);
 
   const goBack = () => {
     if (step > 0) setStep(step - 1);
   };
 
+  // The button and the Enter key both land here once the step is valid.
   const onSubmit = async () => {
+    if (step < STEPS.length - 1) {
+      setStep(step + 1);
+      return;
+    }
     setServerError(null);
     const all = getValues();
     const fd = new FormData();
@@ -163,9 +151,14 @@ export default function VendorRegisterPage() {
     fd.append('accept_vendor_terms', all.accept_vendor_terms ? 'true' : 'false');
 
     try {
-      const result = await registerAction('vendor', fd);
-      toast.success('Application submitted! Our team will review and reach out.');
-      navigate(ROUTES.VENDOR.PENDING, { replace: true, state: { application: result } });
+      await registerAction('vendor', fd);
+      navigate(`${ROUTES.AUTH.LOGIN}?next=${ROUTES.VENDOR.PENDING}`, {
+        replace: true,
+        state: {
+          registrationMessage:
+            'Application received. Sign in as a vendor to follow its progress; we also email you the decision.',
+        },
+      });
     } catch (err) {
       const apiError = err.response?.data?.error;
       const fields = apiError?.details?.fields || apiError?.fields;
@@ -184,17 +177,14 @@ export default function VendorRegisterPage() {
         const owningStep = STEP_FIELDS.findIndex((arr) => arr.includes(failingField));
         if (owningStep !== -1 && owningStep !== step) {
           setStep(owningStep);
-          toast.error(
-            `Please fix the highlighted field on step ${owningStep + 1}.`,
-          );
-        } else {
-          toast.error(entries[0][1][0] || 'Please fix the highlighted field.');
+          setServerError(`Please fix the highlighted field on step ${owningStep + 1}.`);
+        } else if (owningStep === -1) {
+          const [, messages] = entries[0];
+          setServerError(Array.isArray(messages) ? messages[0] : 'Please check your entries.');
         }
         return;
       }
-      const message = apiError?.message || 'Application failed. Please try again.';
-      setServerError(message);
-      toast.error(message);
+      setServerError(apiError?.message || 'Application failed. Please try again.');
     }
   };
 
@@ -216,221 +206,212 @@ export default function VendorRegisterPage() {
         </div>
 
         <form onSubmit={handleSubmit(onSubmit)} noValidate className="space-y-4">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={step}
-              initial={{ opacity: 0, x: 12 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -12 }}
-              transition={{ duration: 0.18 }}
-              className="space-y-4"
-            >
-              {step === 0 && (
-                <>
+          <div key={step} className="animate-pccraft-fade-up space-y-4">
+            {step === 0 && (
+              <>
+                <FormField
+                  label="Full name (store owner)"
+                  error={formState.errors.owner_name?.message}
+                  required
+                  registration={register('owner_name')}
+                  leadingIcon={<User className="h-4 w-4" />}
+                />
+
+                <div className="grid gap-4 sm:grid-cols-2">
                   <FormField
-                    label="Full name (store owner)"
-                    error={formState.errors.owner_name?.message}
+                    label="Email"
+                    type="email"
+                    error={formState.errors.email?.message}
                     required
-                    registration={register('owner_name')}
-                    leadingIcon={<User className="h-4 w-4" />}
-                  />
-
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <FormField
-                      label="Email"
-                      type="email"
-                      error={formState.errors.email?.message}
-                      required
-                      registration={register('email')}
-                      autoComplete="email"
-                      leadingIcon={<Mail className="h-4 w-4" />}
-                    />
-
-                    <FormField
-                      label="Phone"
-                      type="tel"
-                      error={formState.errors.phone?.message}
-                      required
-                      registration={register('phone')}
-                      hint="Bangladesh number, e.g. +8801712345678"
-                      autoComplete="tel"
-                      leadingIcon={<Phone className="h-4 w-4" />}
-                    />
-                  </div>
-
-                  <PasswordField
-                    label="Password"
-                    error={formState.errors.password?.message}
-                    required
-                    autoComplete="new-password"
-                    registration={register('password')}
-                  />
-                  {passwordValue && <PasswordStrength password={passwordValue} />}
-
-                  <PasswordField
-                    label="Confirm password"
-                    error={formState.errors.confirm_password?.message}
-                    required
-                    autoComplete="new-password"
-                    registration={register('confirm_password')}
-                  />
-                </>
-              )}
-
-              {step === 1 && (
-                <>
-                  <FormField
-                    label="Business name"
-                    error={formState.errors.business_name?.message}
-                    required
-                    registration={register('business_name')}
-                    leadingIcon={<Store className="h-4 w-4" />}
+                    registration={register('email')}
+                    autoComplete="email"
+                    leadingIcon={<Mail className="h-4 w-4" />}
                   />
 
                   <FormField
-                    label="Business type"
-                    error={formState.errors.business_type?.message}
-                    required
-                    htmlFor="vendor-business-type"
-                  >
-                    <select id="vendor-business-type" {...register('business_type')} defaultValue="">
-                      <option value="" disabled>
-                        Select…
-                      </option>
-                      {BUSINESS_TYPES.map((b) => (
-                        <option key={b.value} value={b.value}>
-                          {b.label}
-                        </option>
-                      ))}
-                    </select>
-                  </FormField>
-
-                  <FormField
-                    label="Business phone (optional)"
+                    label="Phone"
                     type="tel"
-                    error={formState.errors.business_phone?.message}
-                    registration={register('business_phone')}
+                    error={formState.errors.phone?.message}
+                    required
+                    registration={register('phone')}
                     hint="Bangladesh number, e.g. +8801712345678"
                     autoComplete="tel"
                     leadingIcon={<Phone className="h-4 w-4" />}
                   />
+                </div>
 
+                <PasswordField
+                  label="Password"
+                  error={formState.errors.password?.message}
+                  required
+                  autoComplete="new-password"
+                  registration={register('password')}
+                />
+                {passwordValue && <PasswordStrength password={passwordValue} />}
+
+                <PasswordField
+                  label="Confirm password"
+                  error={formState.errors.confirm_password?.message}
+                  required
+                  autoComplete="new-password"
+                  registration={register('confirm_password')}
+                />
+              </>
+            )}
+
+            {step === 1 && (
+              <>
+                <FormField
+                  label="Business name"
+                  error={formState.errors.business_name?.message}
+                  required
+                  registration={register('business_name')}
+                  leadingIcon={<Store className="h-4 w-4" />}
+                />
+
+                <FormField
+                  label="Business type"
+                  error={formState.errors.business_type?.message}
+                  required
+                  htmlFor="vendor-business-type"
+                >
+                  <select id="vendor-business-type" {...register('business_type')}>
+                    <option value="" disabled>
+                      Select…
+                    </option>
+                    {Object.entries(BUSINESS_TYPE_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </FormField>
+
+                <FormField
+                  label="Business phone (optional)"
+                  type="tel"
+                  error={formState.errors.business_phone?.message}
+                  registration={register('business_phone')}
+                  hint="Bangladesh number, e.g. +8801712345678"
+                  autoComplete="tel"
+                  leadingIcon={<Phone className="h-4 w-4" />}
+                />
+
+                <FormField
+                  label="Trade license number"
+                  error={formState.errors.trade_license_number?.message}
+                  required
+                  registration={register('trade_license_number')}
+                  leadingIcon={<Hash className="h-4 w-4" />}
+                />
+              </>
+            )}
+
+            {step === 2 && (
+              <>
+                <FormField
+                  label="Street address"
+                  error={formState.errors.street?.message}
+                  required
+                  registration={register('street')}
+                />
+
+                <div className="grid gap-4 sm:grid-cols-2">
                   <FormField
-                    label="Trade license number"
-                    error={formState.errors.trade_license_number?.message}
+                    label="City"
+                    error={formState.errors.city?.message}
                     required
-                    registration={register('trade_license_number')}
-                    leadingIcon={<Hash className="h-4 w-4" />}
+                    registration={register('city')}
                   />
-                </>
-              )}
-
-              {step === 2 && (
-                <>
                   <FormField
-                    label="Street address"
-                    error={formState.errors.street?.message}
+                    label="District"
+                    error={formState.errors.district?.message}
                     required
-                    registration={register('street')}
+                    registration={register('district')}
                   />
+                </div>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <FormField
-                      label="City"
-                      error={formState.errors.city?.message}
-                      required
-                      registration={register('city')}
-                    />
-                    <FormField
-                      label="District"
-                      error={formState.errors.district?.message}
-                      required
-                      registration={register('district')}
-                    />
-                  </div>
+                <FormField
+                  label="Postal code (optional)"
+                  error={formState.errors.postal_code?.message}
+                  registration={register('postal_code')}
+                />
 
-                  <FormField
-                    label="Postal code (optional)"
-                    error={formState.errors.postal_code?.message}
-                    registration={register('postal_code')}
+                <p className="rounded-md border border-surface-200 bg-surface-50 p-3 text-xs text-text-secondary">
+                  <Briefcase className="mr-1 inline h-3.5 w-3.5" />
+                  Country defaults to Bangladesh. Reach out to support if you operate elsewhere.
+                </p>
+              </>
+            )}
+
+            {step === 3 && (
+              <>
+                <DocumentUpload
+                  label="Trade license document"
+                  required
+                  error={formState.errors.trade_license_doc?.message}
+                  file={watch('trade_license_doc')}
+                  onChange={pickFile('trade_license_doc')}
+                />
+                <FormField
+                  label="NID number"
+                  error={formState.errors.nid_number?.message}
+                  required
+                  registration={register('nid_number')}
+                  hint="National ID number of the business owner"
+                  leadingIcon={<Hash className="h-4 w-4" />}
+                />
+                <DocumentUpload
+                  label="NID document"
+                  required
+                  error={formState.errors.nid_doc?.message}
+                  file={watch('nid_doc')}
+                  onChange={pickFile('nid_doc')}
+                />
+                <p className="rounded-md border border-surface-200 bg-surface-50 p-3 text-xs text-text-secondary">
+                  <FileText className="mr-1 inline h-3.5 w-3.5" />
+                  Documents are reviewed within 2 business days. You&apos;ll receive an email once your
+                  application is approved.
+                </p>
+
+                <label className="flex items-start gap-2 rounded-md border border-surface-200 bg-surface-100 px-3 py-2.5 text-sm text-text-secondary transition hover:border-accent-400 hover:bg-surface-50">
+                  <input
+                    type="checkbox"
+                    {...register('accept_vendor_terms')}
+                    className="mt-0.5 rounded border-surface-300 text-accent-500 focus:ring-accent-500"
                   />
-
-                  <p className="rounded-md border border-surface-200 bg-surface-50 p-3 text-xs text-text-secondary">
-                    <Briefcase className="mr-1 inline h-3.5 w-3.5" />
-                    Country defaults to Bangladesh. Reach out to support if you operate elsewhere.
+                  <span>
+                    I confirm the information above is accurate and I&apos;m authorised to operate this
+                    business in Bangladesh. I agree to PCCraft&apos;s{' '}
+                    <Link
+                      to={ROUTES.LEGAL.TERMS}
+                      target="_blank"
+                      className="font-medium text-accent-500 hover:underline"
+                    >
+                      Vendor Terms
+                    </Link>{' '}
+                    and{' '}
+                    <Link
+                      to={ROUTES.LEGAL.PRIVACY}
+                      target="_blank"
+                      className="font-medium text-accent-500 hover:underline"
+                    >
+                      Privacy Policy
+                    </Link>
+                    .
+                  </span>
+                </label>
+                {formState.errors.accept_vendor_terms && (
+                  <p className="text-xs text-danger-700">
+                    {formState.errors.accept_vendor_terms.message}
                   </p>
-                </>
-              )}
-
-              {step === 3 && (
-                <>
-                  <FileUpload
-                    label="Trade license document"
-                    required
-                    error={formState.errors.trade_license_doc?.message}
-                    hint="PDF, JPG, PNG, or WEBP — up to 5 MB"
-                    registration={register('trade_license_doc')}
-                    onFileChange={handleFileChange}
-                  />
-                  <FormField
-                    label="NID number"
-                    error={formState.errors.nid_number?.message}
-                    required
-                    registration={register('nid_number')}
-                    hint="National ID number of the business owner"
-                    leadingIcon={<Hash className="h-4 w-4" />}
-                  />
-                  <FileUpload
-                    label="NID document"
-                    required
-                    error={formState.errors.nid_doc?.message}
-                    hint="PDF, JPG, PNG, or WEBP — up to 5 MB"
-                    registration={register('nid_doc')}
-                    onFileChange={handleFileChange}
-                  />
-                  <p className="rounded-md border border-surface-200 bg-surface-50 p-3 text-xs text-text-secondary">
-                    <FileText className="mr-1 inline h-3.5 w-3.5" />
-                    Documents are reviewed within 2 business days. You&apos;ll receive an email once your
-                    application is approved.
-                  </p>
-
-                  <label className="flex items-start gap-2 rounded-md border border-surface-200 bg-surface-100 px-3 py-2.5 text-sm text-text-secondary transition hover:border-accent-400 hover:bg-surface-50">
-                    <input
-                      type="checkbox"
-                      {...register('accept_vendor_terms')}
-                      className="mt-0.5 rounded border-surface-300 text-accent-500 focus:ring-accent-500"
-                    />
-                    <span>
-                      I confirm the information above is accurate and I&apos;m authorised to operate this
-                      business in Bangladesh. I agree to PCCraft&apos;s{' '}
-                      <Link
-                        to={ROUTES.LEGAL.TERMS}
-                        className="font-medium text-accent-500 hover:underline"
-                      >
-                        Vendor Terms
-                      </Link>{' '}
-                      and{' '}
-                      <Link
-                        to={ROUTES.LEGAL.PRIVACY}
-                        className="font-medium text-accent-500 hover:underline"
-                      >
-                        Privacy Policy
-                      </Link>
-                      .
-                    </span>
-                  </label>
-                  {formState.errors.accept_vendor_terms && (
-                    <p className="text-xs text-danger">
-                      {formState.errors.accept_vendor_terms.message}
-                    </p>
-                  )}
-                </>
-              )}
-            </motion.div>
-          </AnimatePresence>
+                )}
+              </>
+            )}
+          </div>
 
           {serverError && (
-            <div role="alert" className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger">
+            <div role="alert" className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger-700">
               {serverError}
             </div>
           )}
@@ -448,8 +429,8 @@ export default function VendorRegisterPage() {
 
             {step < STEPS.length - 1 ? (
               <button
-                type="button"
-                onClick={goNext}
+                key="next"
+                type="submit"
                 className="inline-flex items-center gap-1 rounded-md bg-accent-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-accent-600"
               >
                 Next
@@ -457,6 +438,7 @@ export default function VendorRegisterPage() {
               </button>
             ) : (
               <button
+                key="submit"
                 type="submit"
                 disabled={formState.isSubmitting}
                 className="inline-flex items-center gap-1 rounded-md bg-success px-4 py-2 text-sm font-semibold text-white transition hover:bg-success/90 disabled:cursor-not-allowed disabled:opacity-60"

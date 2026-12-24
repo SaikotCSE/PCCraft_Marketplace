@@ -26,7 +26,6 @@ from apps.reviews.views import (
     VendorReviewViewSet,
 )
 
-
 # ---------------------------------------------------------------------
 # Product-scoped (mounted under /api/v1/products/<slug>/...)
 # ---------------------------------------------------------------------

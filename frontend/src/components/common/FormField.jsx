@@ -41,6 +41,7 @@ function fieldId(label, htmlFor) {
  *   leadingIcon?: React.ReactNode,
  *   registration?: object, // react-hook-form { onChange, onBlur, ref, name }
  *   type?: string,         // input type, default "text"
+ *   rows?: number,         // makes it a multi-line field
  *   autoComplete?: string,
  *   placeholder?: string,
  *   children?: React.ReactElement, // legacy: pass the input as children
@@ -57,6 +58,7 @@ const FormField = forwardRef(function FormField(props, ref) {
     leadingIcon,
     registration,
     type = 'text',
+    rows,
     autoComplete,
     placeholder,
     children,
@@ -74,6 +76,7 @@ const FormField = forwardRef(function FormField(props, ref) {
   // 2. Legacy `children` path: caller provides the input; we clone it and
   //    inject id / aria / className. This still works for selects, etc.
   const isRegistrationPath = registration && !children;
+  const Control = rows ? 'textarea' : 'input';
 
   return (
     <div className="space-y-1.5">
@@ -82,7 +85,7 @@ const FormField = forwardRef(function FormField(props, ref) {
         className="flex items-center gap-1 text-sm font-medium text-text-primary"
       >
         {label}
-        {required && <span className="text-danger">*</span>}
+        {required && <span className="text-danger-700">*</span>}
         {trailing && <span className="ml-auto">{trailing}</span>}
       </label>
 
@@ -94,7 +97,7 @@ const FormField = forwardRef(function FormField(props, ref) {
         ) : null}
 
         {isRegistrationPath ? (
-          <input
+          <Control
             ref={(node) => {
               // Forward the ref AND hand it to RHF.
               if (registration.ref) registration.ref(node);
@@ -102,7 +105,7 @@ const FormField = forwardRef(function FormField(props, ref) {
               else if (ref) ref.current = node;
             }}
             id={id}
-            type={type}
+            {...(rows ? { rows } : { type })}
             name={registration.name}
             onChange={registration.onChange}
             onBlur={registration.onBlur}
@@ -120,7 +123,7 @@ const FormField = forwardRef(function FormField(props, ref) {
       </div>
 
       {error ? (
-        <p id={`${id}-error`} className="text-xs text-danger">
+        <p id={`${id}-error`} className="text-xs text-danger-700">
           {error}
         </p>
       ) : hint ? (
@@ -203,7 +206,7 @@ export function PasswordField({
         className="flex items-center gap-1 text-sm font-medium text-text-primary"
       >
         {label}
-        {required && <span className="text-danger">*</span>}
+        {required && <span className="text-danger-700">*</span>}
       </label>
 
       <div className="relative">
@@ -241,7 +244,7 @@ export function PasswordField({
       </div>
 
       {error ? (
-        <p id={`${id}-error`} className="text-xs text-danger">
+        <p id={`${id}-error`} className="text-xs text-danger-700">
           {error}
         </p>
       ) : hint ? (

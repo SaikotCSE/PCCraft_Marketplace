@@ -20,8 +20,7 @@ import logging
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
-from apps.accounts.models import CustomerProfile, CustomUser, UserRole, VendorProfile, VendorStatus
-
+from apps.accounts.models import CustomerProfile, CustomUser, UserRole
 
 logger = logging.getLogger("apps.accounts.signals")
 

@@ -13,9 +13,9 @@ const BD_CURRENCY = 'BDT';
  * @returns {string}              e.g. "৳ 1,25,000.00"
  */
 export function formatPrice(amount, opts = {}) {
-  if (amount === null || amount === undefined || amount === '') return '৳ 0.00';
+  if (amount === null || amount === undefined || amount === '') return '৳\u00a00.00';
   const value = typeof amount === 'string' ? parseFloat(amount) : amount;
-  if (!Number.isFinite(value)) return '৳ 0.00';
+  if (!Number.isFinite(value)) return '৳\u00a00.00';
 
   const formatter = new Intl.NumberFormat(BD_LOCALE, {
     style: 'currency',
@@ -25,8 +25,8 @@ export function formatPrice(amount, opts = {}) {
     ...opts,
   });
 
-  // Intl's BDT symbol is "BDT" in en-BD; we want the ৳ glyph for readability.
-  return formatter.format(value).replace(/^BDT\s?/, '৳ ');
+  // Intl writes "BDT" in en-BD. The space must not break the line.
+  return formatter.format(value).replace(/^BDT\s?/, '৳\u00a0');
 }
 
 /**
@@ -117,4 +117,14 @@ export function truncate(text, maxLength = 60) {
   if (!text) return '';
   if (text.length <= maxLength) return text;
   return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+/** First letters of the first two words of a name: 'Rahim Uddin' → 'RU'. */
+export function initialsOf(name = '') {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('');
 }

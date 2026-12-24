@@ -17,7 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // so the proxy target respects the same .env the React code uses.
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, '');
-  const djangoTarget = env.VITE_DJANGO_PROXY || 'http://127.0.0.1:8765';
+  const djangoTarget = env.VITE_DJANGO_PROXY || 'http://127.0.0.1:8000';
 
   return {
   plugins: [react(), tailwindcss()],
@@ -35,18 +35,37 @@ export default defineConfig(({ mode }) => {
       '@styles': path.resolve(__dirname, 'src/styles'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // Libraries change less often than our code, so browsers can keep them.
+        manualChunks: {
+          react: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'react-router-dom'],
+          data: ['@tanstack/react-query', 'axios', 'zustand'],
+        },
+      },
+    },
+  },
+  test: {
+    environment: 'jsdom',
+    include: ['src/**/*.test.{js,jsx}'],
+    setupFiles: './src/test/setup.js',
+    restoreMocks: true,
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
     proxy: {
       // Forward every `/api/**` request to the Django dev server (port 8000 by default;
-      // override with VITE_DJANGO_PORT in frontend/.env when needed).
+      // override with VITE_DJANGO_PROXY in frontend/.env when needed).
       '/api': {
         target: djangoTarget,
         changeOrigin: true,
         secure: false,
       },
+      // Made by the backend, see apps/seo.
+      '^/(robots\\.txt|sitemap.*\\.xml|share/.*)$': { target: djangoTarget, changeOrigin: true },
       // Forward `/media/**` to the same Django dev server. The DRF serializers
       // return `ImageField` paths as `/media/...` relative URLs; without
       // this proxy the browser 404s on those paths because Vite only

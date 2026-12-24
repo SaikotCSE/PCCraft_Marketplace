@@ -10,24 +10,37 @@
 """
 from __future__ import annotations
 
-from decimal import Decimal
+import re
 
+from django.core.files.storage import default_storage
 from rest_framework import serializers
 
 from apps.orders.models import (
+    RETURN_WINDOW_DAYS,
     Order,
     OrderItem,
     OrderItemStatus,
     OrderStatus,
     PaymentMethod,
-    RETURN_WINDOW_DAYS,
     ReturnEvidence,
     ReturnReason,
     ReturnRequest,
     ReturnStatus,
     ShippingAddress,
 )
-from apps.products.models import Product
+
+
+def _image_url(serializer: serializers.BaseSerializer, stored: str) -> str:
+    """Turn a stored picture reference into a URL the browser can load.
+
+    New lines store the file's name, because S3 links are signed and expire.
+    Older ones hold a full URL or a ``/media/...`` path.
+    """
+    if not stored:
+        return ""
+    url = stored if stored.startswith(("http", "/")) else default_storage.url(stored)
+    request = serializer.context.get("request")
+    return request.build_absolute_uri(url) if request else url
 
 
 # ---------------------------------------------------------------------------
@@ -57,9 +70,10 @@ class ShippingAddressSerializer(serializers.ModelSerializer):
 
     def validate_phone(self, value: str) -> str:
         """Light sanity check -- spec accepts any BD-format phone."""
-        cleaned = (value or "").strip()
-        if len(cleaned) < 7:
-            raise serializers.ValidationError("Phone number looks too short.")
+        cleaned = value.strip()
+        digits = sum(ch.isdigit() for ch in cleaned)
+        if digits < 7 or re.search(r"[^\d+\-() ]", cleaned):
+            raise serializers.ValidationError("Enter a valid phone number.")
         return cleaned
 
 
@@ -71,6 +85,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
 
     product_id = serializers.SerializerMethodField()
     product_slug = serializers.SerializerMethodField()
+    primary_image_url = serializers.SerializerMethodField()
     line_total = serializers.SerializerMethodField()
     vendor_name = serializers.SerializerMethodField()
     vendor_id = serializers.SerializerMethodField()
@@ -93,6 +108,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
             "quantity",
             "line_total",
             "item_status",
+            "tracking_number",
             "shipped_at",
             "delivered_at",
             "can_return",
@@ -109,6 +125,9 @@ class OrderItemSerializer(serializers.ModelSerializer):
         if obj.product_id and obj.product and getattr(obj.product, "slug", None):
             return obj.product.slug
         return obj.product_slug_snapshot or ""
+
+    def get_primary_image_url(self, obj: OrderItem):
+        return _image_url(self, obj.primary_image_url)
 
     def get_line_total(self, obj: OrderItem):
         return str(obj.line_total)
@@ -190,6 +209,9 @@ class OrderSerializer(serializers.ModelSerializer):
             "paid_at",
             "payment_trx_id",
             "payment_gateway_ref",
+            "refunded_at",
+            "refunded_amount",
+            "refund_reference",
             "created_at",
             "updated_at",
         )
@@ -219,8 +241,6 @@ class OrderCreateSerializer(serializers.Serializer):
     to a method the user did not pick.
     """
 
-    _ALLOWED_METHODS = {choice.value for choice in PaymentMethod}
-
     address_id = serializers.PrimaryKeyRelatedField(
         queryset=ShippingAddress.objects.all(),
     )
@@ -228,8 +248,8 @@ class OrderCreateSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="",
         max_length=500,
     )
-    payment_method = serializers.CharField(
-        required=False, allow_blank=True, default="COD", max_length=16,
+    payment_method = serializers.ChoiceField(
+        choices=PaymentMethod.choices, default=PaymentMethod.COD,
     )
 
     def validate_address_id(self, value: ShippingAddress):
@@ -237,22 +257,6 @@ class OrderCreateSerializer(serializers.Serializer):
         if request is None or value.user_id != request.user.pk:
             raise serializers.ValidationError("Address does not belong to you.")
         return value
-
-    def validate_payment_method(self, value: str) -> str:
-        """Return the customer-chosen method, defaulting to ``COD``.
-
-        Unlike the previous "silently coerce everything to COD" policy,
-        we now honor ``BKASH`` / ``NAGAD`` / ``CARD`` so the simulated
-        gateway flow on the order detail page is real end-to-end.
-        """
-        chosen = (value or "COD").strip().upper() or "COD"
-        if chosen not in self._ALLOWED_METHODS:
-            raise serializers.ValidationError(
-                "Unsupported payment method '%s'. Allowed: %s."
-                % (chosen, ", ".join(sorted(self._ALLOWED_METHODS)))
-            )
-        return chosen
-
 
 # ---------------------------------------------------------------------------
 # Vendor PATCH payload
@@ -267,8 +271,6 @@ class OrderItemStatusUpdateSerializer(serializers.Serializer):
         required=False, allow_blank=True, default="", max_length=120,
     )
 
-    def validate_status(self, value: str) -> str:
-        return value
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +363,7 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
             "received_at",
             "refund_initiated_at",
             "refunded_at",
+            "refund_amount",
             "customer_id",
             "customer_name",
             "customer_email",
@@ -400,7 +403,7 @@ class ReturnRequestSerializer(serializers.ModelSerializer):
 
     def get_product_image_url(self, obj: ReturnRequest):
         item = self._item(obj)
-        return item.primary_image_url if item else ""
+        return _image_url(self, item.primary_image_url) if item else ""
 
     def get_unit_price(self, obj: ReturnRequest):
         item = self._item(obj)
@@ -484,6 +487,23 @@ class VendorReturnReviewSerializer(serializers.Serializer):
         return attrs
 
 
+class VendorReturnReceivedSerializer(serializers.Serializer):
+    """Payload for ``PATCH /vendor/returns/{id}/mark-received/``."""
+
+    vendor_notes = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=2000,
+    )
+
+
+class OrderPaySerializer(serializers.Serializer):
+    """Payload for ``POST /orders/{order_number}/pay/``."""
+
+    trx_id = serializers.CharField(max_length=64)
+    gateway_ref = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=128,
+    )
+
+
 class CustomerShipBackSerializer(serializers.Serializer):
     """Payload for ``POST /returns/{id}/ship-back/``."""
 
@@ -524,6 +544,8 @@ __all__ = [
     "ReturnRequestSerializer",
     "ReturnRequestCreateSerializer",
     "VendorReturnReviewSerializer",
+    "VendorReturnReceivedSerializer",
+    "OrderPaySerializer",
     "CustomerShipBackSerializer",
     "AdminReturnActionSerializer",
     "OrderStatus",

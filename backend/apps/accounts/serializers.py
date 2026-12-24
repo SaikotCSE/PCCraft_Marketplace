@@ -7,10 +7,8 @@ Serializers
 * ``VendorRegisterSerializer``    -- validates document MIME types using
   ``FileMimeTypeValidator`` (already on the model fields, this serializer
   adds cross-field + business-address structure checks).
-* ``LoginSerializer``             -- email + password + role. Delegates to
-  ``rest_framework_simplejwt.serializers.TokenObtainPairSerializer`` so
-  the same JWT minting flow is reused for the SIMPLE_JWT
-  ``/api/v1/auth/token/refresh/`` endpoint.
+* ``LoginSerializer``             -- email + password + role. Checks the
+  shape only; ``AuthService.authenticate_login`` checks the credentials.
 * ``UserProfileSerializer``       -- readable + writable fields for
   profile update (name, phone, DOB, gender, avatar).
 * ``VendorProfileSerializer``     -- includes ``status`` (read-only),
@@ -21,27 +19,28 @@ Serializers
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 
-from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Sum
 from django.utils.translation import gettext_lazy as _
-
 from rest_framework import serializers
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.accounts.models import (
     BusinessType,
-    CustomerProfile,
     CustomUser,
     Gender,
     UserRole,
     VendorProfile,
-    VendorStatus,
 )
-from apps.common.validators import BDPhoneValidator
+from apps.common.fields import ClearableImageField
+from apps.common.validators import (
+    BDPhoneValidator,
+    FileMimeTypeValidator,
+    ImageValidator,
+)
 
 User = get_user_model()
 
@@ -49,103 +48,39 @@ User = get_user_model()
 # ====================================================================
 # Shared helpers
 # ====================================================================
+# Plain serializers don't pick up the validators declared on the model.
+_KYC_VALIDATORS = [
+    FileMimeTypeValidator(allowed_mime=["image/", "application/pdf"], max_size_mb=5),
+]
+
+
 def _validate_age_13(dob: date | None) -> None:
     """Raise ``serializers.ValidationError`` if the DOB implies age < 13."""
     if dob is None:
         return
     today = date.today()
-    thirteen = today - timedelta(days=13 * 365 + 4)  # leap-year buffer
-    if dob > thirteen:
-        raise serializers.ValidationError(
-            _("You must be at least 13 years old to register."),
-            code="underage",
-        )
     if dob > today:
         raise serializers.ValidationError(
             _("Date of birth cannot be in the future."),
             code="future_dob",
+        )
+    age = today.year - dob.year - ((today.month, today.day) < (dob.month, dob.day))
+    if age < 13:
+        raise serializers.ValidationError(
+            _("You must be at least 13 years old to register."),
+            code="underage",
         )
 
 
 # ====================================================================
 # Login
 # ====================================================================
-class LoginSerializer(TokenObtainPairSerializer):
-    """Email + password + role. Roles are validated here so the service
-    layer never sees an invalid role string.
-    """
+class LoginSerializer(serializers.Serializer):
+    """Email + password + the portal the user picked on the login page."""
 
-    role = serializers.ChoiceField(
-        choices=[r.value for r in UserRole],
-        required=True,
-    )
-
-    default_error_messages = {
-        **TokenObtainPairSerializer.default_error_messages,
-        "role_mismatch": "This account does not have the selected role.",
-        "email_not_verified": (
-            "Please verify your email before signing in. Check your inbox "
-            "for the 6-digit code, or re-register to receive a new one."
-        ),
-    }
-
-    def _authenticate_user(self, username, password):
-        """Override the parent's USERNAME_FIELD-based authenticate so we
-        accept email. Returns the user or raises ``AuthenticationFailed``.
-
-        Module 1 hardening: an account whose ``is_verified`` is still
-        ``False`` is treated as "email_not_verified", regardless of
-        whether the password matches. The frontend must route the user
-        to the OTP screen instead of letting them into the dashboard.
-        """
-        if not username or not password:
-            self.fail("no_active_account")
-        user = authenticate(
-            request=self.context.get("request"),
-            username=username,
-            password=password,
-        )
-        if user is None or not user.is_active:
-            self.fail("no_active_account")
-        # Admin / superuser accounts never go through the OTP sign-up
-        # flow (``manage.py createsuperuser`` and the Django admin do
-        # not issue a code), so exempt them from the is_verified gate.
-        is_admin_user = (
-            getattr(user, "is_superuser", False)
-            or getattr(user, "role", None) == UserRole.ADMIN
-        )
-        if not is_admin_user and not getattr(user, "is_verified", False):
-            self.fail("email_not_verified")
-        return user
-
-    def validate(self, attrs):
-        # ``attrs`` already has ``email`` (from the parent's ``username_field``)
-        # and ``password``. We add ``role`` (declared above) and
-        # re-implement the parent's credential check to inject role-gating.
-        request = self.context.get("request")
-        authenticate_kwargs = {
-            getattr(self, "username_field", "email"): attrs[self.username_field],
-            "password": attrs["password"],
-        }
-        try:
-            authenticate_kwargs["request"] = request
-        except Exception:
-            pass
-        self.user = self._authenticate_user(
-            attrs[self.username_field], attrs["password"]
-        )
-        if not self.user.role or self.user.role.lower() != attrs["role"].lower():
-            self.fail("role_mismatch")
-        refresh = self.get_token(self.user)
-        return {"access": str(refresh.access_token), "refresh": str(refresh)}
-
-    @classmethod
-    def get_token(cls, user):
-        token = super().get_token(user)
-        token["role"] = getattr(user, "role", None)
-        token["full_name"] = getattr(user, "full_name", "")
-        token["is_verified"] = getattr(user, "is_verified", False)
-        return token
+    email = serializers.EmailField()
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+    role = serializers.ChoiceField(choices=UserRole.choices)
 
 
 # ====================================================================
@@ -174,25 +109,21 @@ class CustomerRegisterSerializer(serializers.Serializer):
         allow_blank=True,
         default="",
     )
-    avatar = serializers.ImageField(required=False, allow_null=True)
+    avatar = serializers.ImageField(
+        required=False, allow_null=True, validators=[ImageValidator(max_size_mb=5)],
+    )
     accept_terms = serializers.BooleanField()
 
     def validate_email(self, value: str) -> str:
         email = value.strip().lower()
-        # Use ``all_objects`` (not ``User.objects``) so unverified rows
-        # are visible. The service layer (``AuthService.register_customer``)
-        # decides whether to overwrite (unverified) or reject (verified).
-        # Defaulting to the active-only manager here would mask the
-        # upsert path and surface false "email_taken" errors to the
-        # frontend for any half-provisioned row.
-        if User.all_objects.filter(email__iexact=email).exists():
-            row = User.all_objects.get(email__iexact=email)
-            if row.is_verified:
-                raise serializers.ValidationError(
-                    "An account with this email already exists.",
-                    code="email_taken",
-                )
-            # Unverified -- service layer will overwrite & re-issue OTP.
+        # An unfinished sign-up may be submitted again; the service layer
+        # then replaces its password and issues a new code.
+        existing = User.all_objects.filter(email__iexact=email).first()
+        if existing is not None and not existing.can_restart_signup:
+            raise serializers.ValidationError(
+                "An account with this email already exists.",
+                code="email_taken",
+            )
         return email
 
     def validate_password(self, value: str) -> str:
@@ -248,8 +179,7 @@ class VendorRegisterSerializer(serializers.Serializer):
     """Vendor sign-up body -- all 4 steps collapsed for the API call.
 
     Multipart upload: ``trade_license_doc`` and ``nid_doc`` are required
-    file fields. MIME-type validation happens at the model layer via
-    ``FileMimeTypeValidator`` (set in ``models.py``).
+    file fields, checked for size and real file type.
     """
 
     # ---- step 1: personal ----
@@ -278,9 +208,9 @@ class VendorRegisterSerializer(serializers.Serializer):
     business_address = _BusinessAddressSerializer()
 
     # ---- step 3: documents ----
-    trade_license_doc = serializers.FileField()
+    trade_license_doc = serializers.FileField(validators=_KYC_VALIDATORS)
     nid_number = serializers.CharField(max_length=40)
-    nid_doc = serializers.FileField()
+    nid_doc = serializers.FileField(validators=_KYC_VALIDATORS)
 
     # ---- storefront ----
     store_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
@@ -323,19 +253,13 @@ class VendorRegisterSerializer(serializers.Serializer):
                     {"business_address": "Must be a JSON object."},
                     code="invalid",
                 )
-            # Build a mutable dict the parent can consume.
-            if hasattr(data, "getlist"):
-                # ``QueryDict``: copy via dict() then assign.
-                new_data = {k: data.get(k) for k in data.keys()}
-            else:
-                new_data = dict(data) if isinstance(data, dict) else dict(data)
-            new_data["business_address"] = parsed
-            data = new_data
+            # A copy, because a ``QueryDict`` can't be changed.
+            data = {key: data.get(key) for key in data} | {"business_address": parsed}
         return super().to_internal_value(data)
 
     def validate_email(self, value: str) -> str:
         email = value.strip().lower()
-        if User.objects.filter(email__iexact=email).exists():
+        if User.all_objects.filter(email__iexact=email).exists():
             raise serializers.ValidationError(
                 "An account with this email already exists.",
                 code="email_taken",
@@ -404,6 +328,9 @@ class UserInlineSerializer(serializers.ModelSerializer):
 class UserProfileSerializer(serializers.ModelSerializer):
     """Customer-facing profile serializer (used for PATCH and read)."""
 
+    # The vendor's application status; the frontend routes vendors by it.
+    vendor_status = serializers.SerializerMethodField()
+
     class Meta:
         model = CustomUser
         fields = (
@@ -418,6 +345,7 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "is_active",
             "is_verified",
             "date_joined",
+            "vendor_status",
         )
         # ``is_verified`` is server-managed (OTP flow / admin override),
         # but the frontend needs the live value on every /auth/profile/
@@ -425,32 +353,15 @@ class UserProfileSerializer(serializers.ModelSerializer):
         # stale claim baked into the access token at login time.
         read_only_fields = ("id", "email", "role", "is_active", "is_verified", "date_joined")
 
-    def validate_phone(self, value: str) -> str:
-        if not value:
-            return value
-        BDPhoneValidator()(value)
-        return value
+    def get_vendor_status(self, obj: CustomUser) -> str | None:
+        if obj.role != UserRole.VENDOR:
+            return None
+        profile = getattr(obj, "vendor_profile", None)
+        return profile.status if profile is not None else None
 
     def validate_date_of_birth(self, value):
         _validate_age_13(value)
         return value
-
-
-class _ClearableImageField(serializers.ImageField):
-    """``ImageField`` variant that treats an empty string as ``None``.
-
-    HTML form submissions serialize a present-but-empty file input as
-    ``""``; DRF's stock ``ImageField.to_internal_value`` raises
-    ``"The submitted data was not a file"`` for that. The frontend
-    sends ``store_logo=<empty>`` / ``store_banner=<empty>`` when the
-    vendor clicks "Remove" in the branding modal — that needs to map
-    to clearing the field (``NULL`` on the model), not to a 400.
-    """
-
-    def to_internal_value(self, data):
-        if data in ("", None):
-            return None
-        return super().to_internal_value(data)
 
 
 # ====================================================================
@@ -471,21 +382,9 @@ class VendorProfileSerializer(serializers.ModelSerializer):
     business_address = serializers.JSONField()
     trade_license_doc = serializers.SerializerMethodField()
     nid_doc = serializers.SerializerMethodField()
-    # Explicitly redeclare `store_logo` / `store_banner` (a) so a PATCH
-    # with empty/null clears them — the ModelSerializer default has no
-    # `allow_null`, which would cause an explicit "remove" to fail
-    # validation and be silently dropped — and (b) so we can normalize
-    # multipart empty-string fields (which DRF rejects as "not a file")
-    # to None. The fields stay writable for normal uploads; we
-    # rewrite their output to absolute URLs in to_representation below
-    # because the Vite dev server only proxies /api/*, not /media/*.
-    #
-    # We use a tiny subclass that maps an empty-string input to ``None``
-    # because HTML forms serialize a present-but-empty file input as
-    # ``""``, and DRF's stock ``ImageField.to_internal_value`` raises
-    # `invalid` on that before the field-level validators run.
-    store_logo = _ClearableImageField(required=False, allow_null=True)
-    store_banner = _ClearableImageField(required=False, allow_null=True)
+    store_logo = ClearableImageField(validators=[ImageValidator(max_size_mb=5)])
+    store_banner = ClearableImageField(validators=[ImageValidator(max_size_mb=10)])
+    units_sold = serializers.SerializerMethodField()
 
     class Meta:
         model = VendorProfile
@@ -510,6 +409,9 @@ class VendorProfileSerializer(serializers.ModelSerializer):
             "store_banner",
             "vendor_return_policy",
             "low_stock_threshold",
+            "average_rating",
+            "total_reviews",
+            "units_sold",
             "approved_at",
             "created_at",
         )
@@ -520,9 +422,15 @@ class VendorProfileSerializer(serializers.ModelSerializer):
             "store_slug",
             "trade_license_doc",
             "nid_doc",
+            "average_rating",
+            "total_reviews",
             "approved_at",
             "created_at",
         )
+
+    def get_units_sold(self, obj: VendorProfile) -> int:
+        products = obj.products(manager="all_objects")
+        return products.aggregate(units=Sum("total_sold"))["units"] or 0
 
     @staticmethod
     def _absolute_file_url(serializer, obj, field_name):
@@ -592,8 +500,8 @@ class TokenResponseSerializer(serializers.Serializer):
 class VendorDocumentUploadSerializer(serializers.Serializer):
     """Resubmit KYC documents after INFO_REQUESTED / REJECTED."""
 
-    trade_license_doc = serializers.FileField(required=False)
-    nid_doc = serializers.FileField(required=False)
+    trade_license_doc = serializers.FileField(required=False, validators=_KYC_VALIDATORS)
+    nid_doc = serializers.FileField(required=False, validators=_KYC_VALIDATORS)
 
     def validate(self, attrs):
         if not attrs.get("trade_license_doc") and not attrs.get("nid_doc"):
@@ -602,25 +510,6 @@ class VendorDocumentUploadSerializer(serializers.Serializer):
                 code="no_documents",
             )
         return attrs
-
-
-# ====================================================================
-# SimpleJWT re-export — referenced from ``settings/base.py``:
-#   ``SIMPLE_JWT['TOKEN_OBTAIN_SERIALIZER'] = 'apps.accounts.serializers.JWTClaimsSerializer'``
-# so the standard ``/api/v1/auth/token/refresh/`` endpoint keeps the
-# custom ``role`` / ``full_name`` claims in the issued access token.
-# ====================================================================
-class JWTClaimsSerializer(TokenObtainPairSerializer):
-    """SimpleJWT serializer that decorates the access token with our
-    custom claims. Used by the built-in ``/token/refresh/`` endpoint."""
-
-    @classmethod
-    def get_token(cls, user):
-        token = super().get_token(user)
-        token["role"] = getattr(user, "role", None)
-        token["full_name"] = getattr(user, "full_name", "")
-        token["is_verified"] = getattr(user, "is_verified", False)
-        return token
 
 
 # ====================================================================
@@ -679,7 +568,7 @@ class AdminVendorApplicationSerializer(serializers.ModelSerializer):
     account info (joined via select_related in the view).
     """
 
-    vendor_id = serializers.UUIDField(source="pk", read_only=True)
+    vendor_id = serializers.CharField(source="pk", read_only=True)
     user_id = serializers.UUIDField(read_only=True)
     email = serializers.EmailField(source="user.email", read_only=True)
     full_name = serializers.CharField(source="user.full_name", read_only=True)
@@ -840,3 +729,50 @@ class ChangePasswordSerializer(serializers.Serializer):
                 code="same_password",
             )
         return attrs
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    """Body for ``POST /api/v1/auth/password/reset/confirm/``.
+
+    The service checks the password policy, because that needs the user.
+    """
+
+    email = serializers.EmailField()
+    code = serializers.RegexField(r"^\d{6}$", error_messages={"invalid": "Enter the 6-digit code."})
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False, min_length=8)
+    confirm_new_password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate(self, attrs):
+        if attrs["new_password"] != attrs["confirm_new_password"]:
+            raise serializers.ValidationError(
+                {"confirm_new_password": "Passwords do not match."},
+                code="password_mismatch",
+            )
+        return attrs
+
+
+# ====================================================================
+# Public storefront (GET /api/v1/vendors/<store_slug>/)
+# ====================================================================
+class PublicStoreSerializer(serializers.ModelSerializer):
+    """What any visitor may see of a store -- no KYC or contact person."""
+
+    product_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = VendorProfile
+        fields = (
+            "id",
+            "store_name",
+            "store_slug",
+            "store_description",
+            "store_contact_email",
+            "store_logo",
+            "store_banner",
+            "vendor_return_policy",
+            "average_rating",
+            "total_reviews",
+            "product_count",
+            "approved_at",
+        )
+        read_only_fields = fields

@@ -11,12 +11,12 @@
 //   - Pagination 20 per page
 //   - Empty state: "No reviews yet for your products."
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { MessageSquare, Reply } from 'lucide-react';
-import toast from 'react-hot-toast';
 
 import { usePageTitle } from '@/hooks/usePageTitle';
+import Pagination from '@/components/products/Pagination';
 import StarRating from '@/components/products/StarRating';
 import { VendorReplyBlock } from '@/components/products/ReviewCard';
 import VendorReplyModal from '@/components/products/VendorReplyModal';
@@ -26,6 +26,7 @@ import { reviewService } from '@/services/reviewService';
 import { paths } from '@/routes/routePaths';
 import { cn } from '@/utils/cn';
 import { formatDate } from '@/utils/formatters';
+import ProductImage from '@components/products/ProductImage';
 
 const PAGE_SIZE = 20;
 const STAR_TABS = [
@@ -50,7 +51,6 @@ const SORT_OPTIONS = [
 
 const VendorReviewsPage = () => {
   usePageTitle('Customer reviews · Vendor · PCCraft');
-  const qc = useQueryClient();
 
   const [star, setStar] = useState('all');
   const [reply, setReply] = useState('all');
@@ -69,16 +69,12 @@ const VendorReviewsPage = () => {
   const query = useQuery({
     queryKey: ['vendor-reviews', params],
     queryFn: () => reviewService.vendorList(params),
-    keepPreviousData: true,
+    placeholderData: keepPreviousData,
   });
 
-  const refresh = () => {
-    qc.invalidateQueries({ queryKey: ['vendor-reviews'] });
-  };
-
-  const results = query.data?.results || [];
-  const total = query.data?.count || 0;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const results = query.data?.results ?? [];
+  const pagination = query.data?.pagination;
+  const isFiltered = star !== 'all' || reply !== 'all';
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
@@ -94,7 +90,7 @@ const VendorReviewsPage = () => {
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full bg-accent-50 px-3 py-1 text-xs font-bold uppercase text-accent-700">
           <MessageSquare className="h-3.5 w-3.5" />
-          {query.isLoading ? '…' : `${total} total`}
+          {query.isLoading ? '…' : `${pagination?.total_items ?? 0} found`}
         </span>
       </header>
 
@@ -182,8 +178,12 @@ const VendorReviewsPage = () => {
       ) : results.length === 0 ? (
         <EmptyState
           icon={MessageSquare}
-          title="No reviews yet for your products."
-          description="Reviews appear here once customers receive their orders and submit feedback."
+          title={isFiltered ? 'No reviews match your filters' : 'No reviews yet for your products'}
+          description={
+            isFiltered
+              ? undefined
+              : 'Reviews appear here once customers receive their orders and submit feedback.'
+          }
         />
       ) : (
         <ul className="space-y-4">
@@ -193,25 +193,20 @@ const VendorReviewsPage = () => {
               className="overflow-hidden rounded-2xl border border-border bg-surface shadow-sm"
             >
               <div className="flex items-center gap-3 border-b border-border bg-surface-50 px-4 py-3">
-                <img
-                  src={
-                    review.product?.primary_image_url ||
-                    review.product?.primary_image?.url ||
-                    'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 3"><rect width="4" height="3" fill="%23e5e7eb"/></svg>'
-                  }
-                  alt={review.product?.name || 'Product'}
-                  className="h-10 w-10 rounded-md border border-border object-cover"
+                <ProductImage
+                  src={review.product?.primary_image}
+                  className="h-10 w-10 shrink-0 rounded-md border border-border object-cover"
                 />
                 <div className="min-w-0 flex-1">
                   {review.product?.slug ? (
                     <Link
                       to={paths.productDetail(review.product.slug)}
-                      className="truncate text-sm font-semibold text-text-primary hover:text-accent-500"
+                      className="block truncate py-0.5 text-sm font-semibold text-text-primary hover:text-accent-500"
                     >
                       {review.product?.name}
                     </Link>
                   ) : (
-                    <span className="truncate text-sm font-semibold text-text-primary">
+                    <span className="block truncate py-0.5 text-sm font-semibold text-text-primary">
                       {review.product?.name || 'Product'}
                     </span>
                   )}
@@ -247,17 +242,11 @@ const VendorReviewsPage = () => {
                       Verified
                     </span>
                   )}
-                  <span
-                    className="ml-auto text-xs text-text-secondary"
-                    title={formatDate(review.created_at)}
-                  >
-                    {formatDate(review.created_at)}
-                  </span>
                 </div>
                 {review.title && (
-                  <h4 className="mt-2 text-sm font-semibold text-text-primary">
+                  <h2 className="mt-2 text-sm font-semibold text-text-primary">
                     {review.title}
-                  </h4>
+                  </h2>
                 )}
                 <p className="mt-1 whitespace-pre-line text-sm text-text-primary">
                   {review.body}
@@ -271,37 +260,14 @@ const VendorReviewsPage = () => {
       )}
 
       {/* Pagination */}
-      {totalPages > 1 && (
-        <div className="mt-6 flex items-center justify-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            disabled={page === 1}
-            className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Previous
-          </button>
-          <span className="text-xs text-text-secondary">
-            Page {page} of {totalPages}
-          </span>
-          <button
-            type="button"
-            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            disabled={page >= totalPages}
-            className="rounded-lg border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-secondary hover:border-accent-400 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            Next
-          </button>
-        </div>
+      {pagination?.total_pages > 1 && (
+        <Pagination className="mt-6" pagination={pagination} onPageChange={setPage} />
       )}
 
       <VendorReplyModal
         open={Boolean(replyTarget)}
-        onClose={() => {
-          setReplyTarget(null);
-          refresh();
-        }}
-        review={replyTarget || {}}
+        onClose={() => setReplyTarget(null)}
+        review={replyTarget}
       />
     </div>
   );

@@ -4,11 +4,12 @@ Endpoint summary:
 
 * Public catalog (mounted under ``/api/v1/products/``):
     - ``GET    /``              list, with filters (see :mod:`filters`).
+    - ``GET    /facets/``       what the filters can offer for that list.
     - ``GET    /{slug}/``       product detail.
     - ``GET    /trending/``     top sellers in the last 30 days (fallback to
       ``total_sold`` when no orders exist yet).
-    - ``GET    /search/``       lightweight search — kept for parity with
-      the front-end's ``productService.search`` stub.
+    - ``GET, POST, DELETE /{slug}/stock-alert/``  a customer's request for an
+      email when a sold-out product is back.
 
 * Vendor catalog (mounted under ``/api/v1/vendor/products/``):
     - ``GET    /``              list the requesting vendor's products.
@@ -24,30 +25,34 @@ Endpoint summary:
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
-from django.db.models import F, Q, Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
-from rest_framework import mixins, status, viewsets
-from rest_framework.views import APIView
+from drf_spectacular.utils import extend_schema
+from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.common.pagination import StandardResultsPagination
-from apps.common.permissions import IsAdmin, IsApprovedVendor
+from apps.common.permissions import IsAdmin, IsApprovedVendor, IsCustomer
+from apps.common.request import query_int
 from apps.common.response import api_response
+from apps.products.facets import build_facets
 from apps.products.filters import ProductFilter
-from apps.products.models import Product, ProductStatus
+from apps.products.models import Product, ProductStatus, StockAlert
 from apps.products.serializers import (
     AdminProductListSerializer,
     AdminProductModerateSerializer,
     ProductComparisonSerializer,
     ProductDetailSerializer,
+    ProductImageSerializer,
     ProductListSerializer,
-    ProductUpdateSerializer,
     ProductWriteSerializer,
 )
 from apps.products.services import (
@@ -58,6 +63,9 @@ from apps.products.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Strict, so that "images/reorder/" is never read as an image id.
+_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 
 
 # ====================================================================
@@ -72,74 +80,70 @@ class PublicProductListView(viewsets.ReadOnlyModelViewSet):
     filterset_class = ProductFilter
 
     def get_queryset(self):
-        qs = (
-            Product.objects.select_related("brand", "category", "vendor")
-            .filter(is_active=True, status=ProductStatus.ACTIVE)
-        )
-        return qs
+        return Product.objects.public().for_cards()
+
+    def retrieve(self, request: Request, *args, **kwargs) -> Response:
+        return api_response(data=self.get_serializer(self.get_object()).data)
 
     def get_serializer_class(self):
         if self.action == "retrieve":
             return ProductDetailSerializer
         return super().get_serializer_class()
 
+    @action(detail=False, methods=("get",), url_path="facets")
+    def facets(self, request: Request) -> Response:
+        """Filter options with counts, for the same parameters as the list."""
+        return api_response(data=build_facets(request.query_params))
+
     @action(detail=False, methods=("get",), url_path="trending")
     def trending(self, request: Request) -> Response:
-        """Top sellers in the last 30 days, capped to 12.
+        """The 12 best sellers of the last 30 days.
 
-        Falls back to ``-total_sold`` when no order data is available
-        yet (the orders app is built in Module 4).
+        Topped up with all-time best sellers while there are few orders.
         """
-        # Import defensively — orders app may not yet have OrderItem.
-        try:
-            from apps.orders.models import OrderItem
-        except ImportError:
-            OrderItem = None
+        from apps.orders.models import OrderItem, OrderItemStatus
 
-        ids: list = []
-        if OrderItem is not None:
-            thirty_days_ago = timezone.now() - timezone.timedelta(days=30)
-            try:
-                recent = (
-                    OrderItem.objects.filter(
-                        order__is_active=True,
-                        order__created_at__gte=thirty_days_ago,
-                        is_active=True,
-                    )
-                    .values("product_id")
-                    .annotate(units=Sum("quantity"))
-                    .order_by("-units")[:12]
-                )
-                ids = [r["product_id"] for r in recent]
-            except Exception:  # pragma: no cover - defensive
-                ids = []
+        limit = 12
+        sold = dict(
+            OrderItem.objects
+            .filter(created_at__gte=timezone.now() - timedelta(days=30))
+            .exclude(item_status=OrderItemStatus.CANCELLED)
+            .values("product_id")
+            .annotate(units=Sum("quantity"))
+            .values_list("product_id", "units")
+        )
+        # Some may be off sale, so keep going down the ranking until 12 are
+        # found; loading every product sold this month would be far slower.
+        ranking = sorted(sold, key=sold.get, reverse=True)
+        products = []
+        for start in range(0, len(ranking), 4 * limit):
+            batch = ranking[start:start + 4 * limit]
+            found = self.get_queryset().in_bulk(batch)
+            products += [found[pk] for pk in batch if pk in found]
+            if len(products) >= limit:
+                break
+        products = products[:limit]
+        if len(products) < limit:
+            products += self.get_queryset().exclude(
+                pk__in=[p.pk for p in products],
+            ).order_by("-total_sold", "-created_at")[:limit - len(products)]
+        return api_response(data=self.get_serializer(products, many=True).data)
 
-        if not ids:
-            qs = self.get_queryset().order_by("-total_sold", "-created_at")[:12]
-        else:
-            qs = self.get_queryset().filter(pk__in=ids).order_by(F("total_sold").desc())
-        data = ProductListSerializer(qs, many=True, context={"request": request}).data
-        return api_response(data=data, status=status.HTTP_200_OK)
-
-    @action(detail=False, methods=("get",), url_path="search")
-    def search(self, request: Request) -> Response:
-        """Lightweight search — delegates to the queryset filter."""
-        term = request.query_params.get("q", "").strip()
-        qs = self.get_queryset()
-        if term:
-            qs = qs.filter(
-                Q(name__icontains=term)
-                | Q(short_description__icontains=term)
-                | Q(sku__icontains=term)
-            )
-        page = self.paginate_queryset(qs)
-        if page is not None:
-            data = ProductListSerializer(
-                page, many=True, context={"request": request},
-            ).data
-            return self.get_paginated_response(data)
-        data = ProductListSerializer(qs, many=True, context={"request": request}).data
-        return api_response(data=data, status=status.HTTP_200_OK)
+    @action(
+        detail=True, methods=("get", "post", "delete"), url_path="stock-alert",
+        permission_classes=(IsAuthenticated, IsCustomer),
+    )
+    def stock_alert(self, request: Request, slug: str | None = None) -> Response:
+        """One email when this product is back in stock: is it wanted, yes, no."""
+        product = self.get_object()
+        mine = StockAlert.objects.filter(user=request.user, product=product)
+        if request.method == "POST":
+            if product.is_in_stock:
+                raise ValidationError("This product is in stock.")
+            StockAlert.objects.get_or_create(user=request.user, product=product)
+        elif request.method == "DELETE":
+            mine.delete()
+        return api_response(data={"subscribed": mine.exists()})
 
     @action(detail=True, methods=("post",), url_path="track-view")
     def track_view(self, request: Request, slug: str | None = None) -> Response:
@@ -155,7 +159,6 @@ class PublicProductListView(viewsets.ReadOnlyModelViewSet):
             request,
             slug=slug or self.kwargs.get("slug", ""),
             session_key=request.headers.get("X-Session-Key", ""),
-            ip_address=request.META.get("REMOTE_ADDR", "") or "",
         )
 
     # ------------------------------------------------------------------
@@ -233,13 +236,7 @@ class PublicProductListView(viewsets.ReadOnlyModelViewSet):
 
         products_in_order = [rows[s] for s in slugs]
         payload = ProductComparisonSerializer.build(products_in_order)
-        # The serializer exposes internal helpers via ``_slug_set`` /
-        # ``slugs`` for ordering checks; drop them before serialization
-        # so the public schema stays clean.
-        slugs = payload.pop("slugs")
-        payload.pop("_slug_set", None)
-
-        data = ProductComparisonSerializer(payload).data
+        data = ProductComparisonSerializer(payload, context={"request": request}).data
         return api_response(data=data, status=status.HTTP_200_OK)
 
 
@@ -249,36 +246,33 @@ class PublicProductListView(viewsets.ReadOnlyModelViewSet):
 class VendorProductViewSet(viewsets.ModelViewSet):
     """``/api/v1/vendor/products/`` -- scoped to the requesting vendor."""
 
+    queryset = Product.objects.none()  # for the API docs; see get_queryset
     permission_classes = (IsApprovedVendor,)
     parser_classes = (MultiPartParser, FormParser, JSONParser)
+    serializer_class = ProductWriteSerializer
     lookup_field = "slug"
     http_method_names = ("get", "post", "patch", "delete", "head", "options")
 
-    def get_serializer_class(self):
-        if self.action in ("partial_update", "update"):
-            return ProductUpdateSerializer
-        return ProductWriteSerializer
-
     def get_queryset(self):
-        from apps.accounts.models import VendorProfile
-        vendor = VendorProfile.objects.filter(user=self.request.user).first()
-        if vendor is None:
-            return Product.objects.none()
-        return (
-            Product.objects.select_related("brand", "category", "vendor")
-            .filter(vendor=vendor)
-        )
+        return Product.objects.for_cards().filter(vendor__user=self.request.user)
 
     def list(self, request: Request, *args, **kwargs) -> Response:
+        """The vendor's products; optional ``?status=`` and ``?search=``."""
         qs = self.get_queryset().order_by("-created_at")
+        status_filter = request.query_params.get("status", "").strip()
+        if status_filter:
+            if status_filter not in ProductStatus.values:
+                raise ValidationError(
+                    {"status": ["Must be one of: %s." % ", ".join(ProductStatus.values)]}
+                )
+            qs = qs.filter(status=status_filter)
+        term = request.query_params.get("search", "").strip()
+        if term:
+            qs = qs.filter(Q(name__icontains=term) | Q(sku__icontains=term))
         page = self.paginate_queryset(qs)
-        if page is not None:
-            data = ProductDetailSerializer(
-                page, many=True, context={"request": request},
-            ).data
-            return self.get_paginated_response(data)
-        data = ProductDetailSerializer(qs, many=True, context={"request": request}).data
-        return api_response(data=data, status=status.HTTP_200_OK)
+        return self.get_paginated_response(
+            ProductDetailSerializer(page, many=True, context={"request": request}).data
+        )
 
     def retrieve(self, request, *args, **kwargs) -> Response:
         product = self.get_object()
@@ -293,8 +287,6 @@ class VendorProductViewSet(viewsets.ModelViewSet):
     def partial_update(self, request: Request, *args, **kwargs) -> Response:
         return self._write(request, instance=self.get_object(), partial=True)
 
-    def update(self, request: Request, *args, **kwargs) -> Response:  # noqa: D401
-        return self._write(request, instance=self.get_object(), partial=False)
 
     def destroy(self, request, *args, **kwargs):
         product = self.get_object()
@@ -324,9 +316,10 @@ class VendorProductViewSet(viewsets.ModelViewSet):
             created = ProductService.add_images(product, files)
         except ProductServiceError as exc:
             return self._error(exc)
-        from apps.products.serializers import ProductImageSerializer
         return api_response(
-            data=ProductImageSerializer(created, many=True).data,
+            data=ProductImageSerializer(
+                created, many=True, context={"request": request},
+            ).data,
             status=status.HTTP_201_CREATED,
         )
 
@@ -354,7 +347,7 @@ class VendorProductViewSet(viewsets.ModelViewSet):
             data={"message": "Reordered."}, status=status.HTTP_200_OK,
         )
 
-    @action(detail=True, methods=("delete",), url_path=r"images/by-id/(?P<image_id>[^/.]+)")
+    @action(detail=True, methods=("delete",), url_path=rf"images/(?P<image_id>{_UUID})")
     def delete_image(self, request: Request, slug: str, image_id: str) -> Response:
         product = self.get_object()
         try:
@@ -366,7 +359,7 @@ class VendorProductViewSet(viewsets.ModelViewSet):
     @action(
         detail=True,
         methods=("patch",),
-        url_path=r"images/(?P<image_id>[^/.]+)/set-primary",
+        url_path=rf"images/(?P<image_id>{_UUID})/set-primary",
     )
     def set_primary_image(self, request: Request, slug: str, image_id: str) -> Response:
         product = self.get_object()
@@ -386,50 +379,29 @@ class VendorProductViewSet(viewsets.ModelViewSet):
         instance: Product | None = None,
         partial: bool = False,
     ) -> Response:
-        from apps.accounts.models import VendorProfile
-        try:
-            vendor = VendorProfile.objects.get(user=request.user)
-        except VendorProfile.DoesNotExist:
-            raise PermissionDenied("Vendor profile required.")
-
-        serializer_class = (
-            ProductUpdateSerializer if (instance and partial)
-            else ProductWriteSerializer
+        serializer = ProductWriteSerializer(
+            instance, data=request.data, partial=partial, context={"request": request},
         )
-        serializer = serializer_class(
-            data=request.data,
-            instance=instance,
-            partial=partial,
-        )
-        if not serializer.is_valid():
-            return api_response(
-                status=status.HTTP_400_BAD_REQUEST,
-                error={
-                    "code": "validation_error",
-                    "message": "One or more fields failed validation.",
-                    "fields": serializer.errors,
-                },
-            )
+        serializer.is_valid(raise_exception=True)
         data = dict(serializer.validated_data)
-
+        category, brand = data.pop("category", None), data.pop("brand", None)
         try:
             if instance is None:
                 product = ProductService.create(
-                    vendor=vendor,
-                    category=data.pop("category"),
-                    brand=data.pop("brand"),
+                    vendor=request.user.vendor_profile,
+                    category=category,
+                    brand=brand,
                     data=data,
+                    images=request.FILES.getlist("images"),
                 )
             else:
                 product = ProductService.update(
-                    instance,
-                    category=data.get("category"),
-                    brand=data.get("brand"),
-                    data=data,
+                    instance, category=category, brand=brand, data=data,
                 )
         except ProductServiceError as exc:
             return self._error(exc)
 
+        product = self.get_queryset().get(pk=product.pk)
         return api_response(
             data=ProductDetailSerializer(product, context={"request": request}).data,
             status=status.HTTP_201_CREATED if instance is None else status.HTTP_200_OK,
@@ -443,7 +415,8 @@ class VendorProductViewSet(viewsets.ModelViewSet):
             "invalid_ids": status.HTTP_400_BAD_REQUEST,
             "not_found": status.HTTP_404_NOT_FOUND,
             "invalid_specs": status.HTTP_400_BAD_REQUEST,
-            "invalid_status": status.HTTP_400_BAD_REQUEST,
+            "invalid_image": status.HTTP_400_BAD_REQUEST,
+            "product_hidden": status.HTTP_403_FORBIDDEN,
         }
         return api_response(
             status=code_to_status.get(exc.code, status.HTTP_400_BAD_REQUEST),
@@ -474,7 +447,7 @@ class AdminProductListView(APIView):
     def get(self, request: Request) -> Response:
         qs = AdminProductService.list_products(
             status=request.query_params.get("status", ""),
-            vendor_id=request.query_params.get("vendor_id", ""),
+            vendor_id=query_int(request, "vendor_id"),
             search=request.query_params.get("search", ""),
             ordering=request.query_params.get("ordering") or "-created_at",
         )
@@ -500,9 +473,6 @@ class AdminProductDetailOrDeleteView(APIView):
             product = AdminProductService.get_product(product_id)
         except AdminProductServiceError as exc:
             return _admin_product_error(exc)
-        # Reuse the public detail serializer for full payload.
-        from apps.products.serializers import ProductDetailSerializer
-
         return api_response(
             data=ProductDetailSerializer(
                 product, context={"request": request}
@@ -646,6 +616,7 @@ class AdminProductHardDeleteView(_SlugProductActionView):
     Body (optional): ``{"reason": "..."}`` recorded in the audit log.
     """
 
+    @extend_schema(operation_id="admin_products_destroy_permanently")
     def delete(self, request: Request, slug: str) -> Response:
         try:
             snapshot = AdminProductService.hard_delete(

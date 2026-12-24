@@ -2,11 +2,10 @@
 
 Similar products for the seed product ``context['product_id']``:
 
-1. Same ``Category`` and same ``Brand`` (the strongest signal we have
-   given ``Product`` has only one category FK).
+1. Same ``Category``, any ``Brand``.
 2. Spec overlap score = ``|matching key/value pairs| / max(|target.specs|, 1)``.
-3. Price band: ``0.5× ≤ effective_price ≤ 2.0×`` target.
-4. Sort: ``spec_score DESC → average_rating DESC → created_at DESC``.
+3. Price band: ``0.35× ≤ effective_price ≤ 3.0×`` target.
+4. Sort: ``spec_score DESC → average_rating DESC``.
 
 Result cached at ``rec:similar:{product_id}`` for 6 hours.
 """
@@ -16,8 +15,8 @@ import logging
 from decimal import Decimal
 from typing import Any
 
-from apps.products.models import Product, ProductStatus
-from apps.recommendations.cache import cached_list
+from apps.products.models import Product
+from apps.recommendations.cache import MAX_ITEMS, cached_list
 from apps.recommendations.engine import RecommendationStrategy
 
 logger = logging.getLogger(__name__)
@@ -51,8 +50,8 @@ class ContentBasedStrategy(RecommendationStrategy):
         def _compute() -> list[int]:
             try:
                 target = (
-                    Product.objects
-                    .filter(is_active=True, status=ProductStatus.ACTIVE, pk=product_id)
+                    Product.objects.public()
+                    .filter(pk=product_id)
                     .only(
                         "id", "base_price", "discounted_price",
                         "discount_start", "discount_end",
@@ -72,12 +71,8 @@ class ContentBasedStrategy(RecommendationStrategy):
                 # the whole point of Newegg's "compare similar" widgets
                 # and matches the frontend's Newegg-style inline table.
                 qs = (
-                    Product.objects
-                    .filter(
-                        is_active=True,
-                        status=ProductStatus.ACTIVE,
-                        category_id=target.category_id,
-                    )
+                    Product.objects.public()
+                    .filter(category_id=target.category_id)
                     .exclude(pk=target.pk)
                     .only(
                         "id", "base_price", "discounted_price",
@@ -103,9 +98,9 @@ class ContentBasedStrategy(RecommendationStrategy):
                     candidates.append((cand.id, score, cand.average_rating or Decimal(0)))
 
                 candidates.sort(key=lambda t: (-t[1], -float(t[2])))
-                return [pid for pid, _score, _rating in candidates[:limit]]
+                return [pid for pid, _score, _rating in candidates[:MAX_ITEMS]]
             except Exception:  # noqa: BLE001 -- spec: never raise
                 logger.exception("ContentBasedStrategy failed product_id=%s", product_id)
                 return []
 
-        return cached_list(cache_key, CACHE_TTL_SECONDS, _compute)
+        return cached_list(cache_key, CACHE_TTL_SECONDS, _compute)[:limit]

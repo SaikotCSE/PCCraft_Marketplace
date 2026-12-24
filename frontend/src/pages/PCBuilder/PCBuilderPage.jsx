@@ -12,18 +12,14 @@
 //   │   SSD_1, SSD_2, HDD             │   (rule results)           │
 //   └─────────────────────────────────┴──────────────────────────┘
 //
-// Mount-time behaviour:
-//   - If the store has any persisted slots (localStorage), kick a
-//     `recheckNow()` so the panel updates from current engine data
-//     rather than the stale snapshot from the last session.
-//   - On auth flip false→true the global login migrator in
-//     `usePCBuilder` POSTs the build to /api/v1/builds/.
+// The store (usePCBuilder) keeps the build and asks the API whether the
+// parts fit; this page only shows it.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, ArrowRight, Flame, Info, Plus, RefreshCcw } from 'lucide-react';
 import toast from 'react-hot-toast';
 
-import { usePageTitle } from '@/hooks/usePageTitle';
 import { usePCBuilder } from '@hooks/usePCBuilder';
 
 import BuildNameInput from '@components/compatibility/BuildNameInput';
@@ -35,175 +31,80 @@ import SlotCard from '@components/compatibility/SlotCard';
 import WattageDisplay from '@components/compatibility/WattageDisplay';
 
 import ErrorState from '@components/common/ErrorState';
+import PageMeta from '@components/common/PageMeta';
+import ProductImage from '@components/products/ProductImage';
 import { useAuthStore } from '@context/useAuthStore';
+import { paths } from '@routes/routePaths';
 import { recommendationService } from '@services/recommendationService';
 import { cn } from '@utils/cn';
 import { formatPrice } from '@utils/formatters';
-import { SLOTS } from '@utils/pcSlots';
-
-// Map a trending product's `category.slug` (always singular — seeded
-// from `apps/categories`) to the PC Builder slot key that should
-// receive it. The frontend `pcSlots.js` carries plural slugs (legacy),
-// so we normalise by stripping the trailing 's' before matching. This
-// makes the mapping resilient if the slot list ever adds new entries.
-function slotKeysForCategorySlug(categorySlug) {
-  if (!categorySlug) return [];
-  const target = String(categorySlug).toLowerCase();
-  return SLOTS.filter((s) => {
-    const slotSlug = String(s.categorySlug || '').toLowerCase();
-    return (
-      slotSlug === target ||
-      slotSlug === `${target}s` ||
-      slotSlug.replace(/s$/, '') === target
-    );
-  }).map((s) => s.key);
-}
+import { SLOTS, slotsForCategory } from '@utils/pcSlots';
 
 const PCBuilderPage = () => {
-  usePageTitle('PC Builder · PCCraft');
-
-  const slots = usePCBuilder((s) => s.slots);
-  const slotProducts = usePCBuilder((s) => s.slotProducts) || {};
-  const results = usePCBuilder((s) => s.results);
-  const wattage = usePCBuilder((s) => s.wattage);
-  const isChecking = usePCBuilder((s) => s.isChecking);
-  const error = usePCBuilder((s) => s.error);
-  const setSlot = usePCBuilder((s) => s.setSlot);
-  const clearSlot = usePCBuilder((s) => s.clearSlot);
-  const recheckNow = usePCBuilder((s) => s.recheckNow);
-  const migratedOnLogin = usePCBuilder((s) => s.migratedOnLogin);
-
+  const { parts, results, wattage, isChecking, error, dropped } = usePCBuilder();
+  const { setSlot, check, saveBuild } = usePCBuilder.getState();
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
-  // Which slot is the modal currently editing? null = closed.
   const [activeSlot, setActiveSlot] = useState(null);
   const [shareOpen, setShareOpen] = useState(false);
 
-  // Re-run the engine on mount so the right-hand panel reflects the
-  // current store, not the last-session's snapshot.
+  // The build may be days old: prices, stock and rules can have changed.
   useEffect(() => {
-    const hasAny = Object.values(slots || {}).some(
-      (v) => v !== null && v !== undefined && v !== '',
+    check();
+  }, [check]);
+
+  // Put together before signing in: keep it in the account from now on.
+  useEffect(() => {
+    const build = usePCBuilder.getState();
+    if (!isAuthenticated || !build.startedAsGuest || build.isSaving) return;
+    if (Object.keys(build.parts).length === 0) return;
+    saveBuild().then(
+      () => toast.success('Your build is saved to your account.'),
+      () => {}, // the Save button is still there
     );
-    if (hasAny) recheckNow();
-    // Intentional: only on mount. The store handles every later change.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isAuthenticated, saveBuild]);
 
-  // One-time toast after a login-migration so the user knows what happened.
-  useEffect(() => {
-    if (migratedOnLogin) {
-      toast.success('Your anonymous build was saved to your account.');
-    }
-  }, [migratedOnLogin]);
+  const handlePicked = (slot, product) => {
+    setSlot(slot.key, product);
+    setActiveSlot(null);
+  };
+  const handleClear = (slot) => setSlot(slot.key, null);
 
-  const handleSelect = useCallback((slot) => {
-    setActiveSlot(slot);
-  }, []);
-
-  const handlePicked = useCallback(
-    (slot, product) => {
-      // product may be null if the modal closes without a selection.
-      if (!product?.id) {
-        setActiveSlot(null);
-        return;
-      }
-      setSlot(slot.key, String(product.id), product);
-      setActiveSlot(null);
+  const {
+    data: trending = [],
+    isFetching: trendingLoading,
+    isError: trendingError,
+    refetch: loadTrending,
+  } = useQuery({
+    queryKey: ['trending', 'builder'],
+    queryFn: async () => {
+      const { results: products } = await recommendationService.getTrending({ limit: 24 });
+      return products.filter((p) => slotsForCategory(p.category).length > 0).slice(0, 6);
     },
-    [setSlot],
-  );
+    staleTime: 5 * 60_000,
+  });
 
-  const handleModalClose = useCallback(() => setActiveSlot(null), []);
-
-  const handleClear = useCallback(
-    (slot) => {
-      clearSlot(slot.key);
-    },
-    [clearSlot],
-  );
-
-  const handleShare = useCallback(async () => {
-    if (!isAuthenticated) {
-      toast.error('Sign in to share your build.');
-      return;
+  /** Fill the first free slot of its kind, or let the shopper swap one. */
+  const handlePickTrending = (product) => {
+    const slots = slotsForCategory(product.category);
+    const free = slots.find((slot) => !parts[slot.key]);
+    if (free) {
+      setSlot(free.key, product);
+      toast.success(`${free.label} added to your build.`);
+    } else {
+      setActiveSlot(slots[0]);
     }
-    setShareOpen(true);
-  }, [isAuthenticated]);
+  };
 
-  // ----- Trending / suggested parts -----
-  // The left column (slots grid) finishes well above the right column
-  // (summary + wattage + report). Fill the empty space with a small
-  // "Popular picks" rail of trending PC parts the user can drop into
-  // their build with a single click.
-  const [trending, setTrending] = useState([]);
-  const [trendingLoading, setTrendingLoading] = useState(false);
-  const [trendingError, setTrendingError] = useState(null);
-
-  const loadTrending = useCallback(async () => {
-    setTrendingLoading(true);
-    setTrendingError(null);
-    try {
-      const data = await recommendationService.getTrending({ limit: 8 });
-      const list = data?.results || data || [];
-      // Only show PC-part categories (skip laptop / monitor / peripherals).
-      const PC_SLUGS = new Set([
-        'cpu', 'motherboard', 'ram', 'gpu', 'power-supply',
-        'cpu-cooler', 'pc-case', 'ssd', 'hdd',
-      ]);
-      const filtered = (Array.isArray(list) ? list : [])
-        .filter((p) => PC_SLUGS.has(String(p?.category?.slug || '').toLowerCase()))
-        .slice(0, 6);
-      setTrending(filtered);
-    } catch (err) {
-      setTrendingError(err?.message || 'Could not load suggestions.');
-    } finally {
-      setTrendingLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    loadTrending();
-  }, [loadTrending]);
-
-  /**
-   * Drop a trending product into the first empty matching slot. If
-   * every matching slot is already filled, beep and open the modal on
-   * the first one so the user can swap. If the category doesn't map to
-   * any slot (shouldn't happen given our filter), open the picker.
-   */
-  const handlePickTrending = useCallback(
-    (product) => {
-      const slotKeys = slotKeysForCategorySlug(product?.category?.slug);
-      if (slotKeys.length === 0) {
-        toast('No matching slot for this category yet.', { icon: 'ℹ️' });
-        return;
-      }
-      const emptyKey = slotKeys.find((k) => !slots?.[k]);
-      if (emptyKey) {
-        const slot = SLOTS.find((s) => s.key === emptyKey);
-        setSlot(emptyKey, String(product.id), product);
-        toast.success(`${slot?.label} added to your build.`);
-        return;
-      }
-      // All matching slots filled — open the first to swap.
-      const slot = SLOTS.find((s) => s.key === slotKeys[0]);
-      setActiveSlot(slot);
-      toast(`All ${slotKeys.length} ${slot?.label} slots are filled — pick another.`, {
-        icon: '⚠️',
-      });
-    },
-    [slots, setSlot],
-  );
-
-  // Top-of-page alert if any ERROR rule is firing.
-  const errorCount = useMemo(
-    () => (results || []).filter((r) => r.status === 'ERROR').length,
-    [results],
-  );
+  const errorCount = results.filter((r) => r.status === 'ERROR').length;
 
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+      <PageMeta
+        title="PC Builder"
+        description="Put your PC together part by part. The builder checks sockets, memory, size and power, and adds up the price."
+        path={paths.pcBuilder()}
+      />
       {/* Header */}
       <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -226,16 +127,16 @@ const PCBuilderPage = () => {
           {errorCount > 0 && (
             <div
               role="alert"
-              className="mb-4 flex items-start gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100"
+              className="mb-4 flex items-start gap-3 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-800"
             >
               <AlertCircle
-                className="mt-0.5 h-4 w-4 shrink-0 text-red-300"
+                className="mt-0.5 h-4 w-4 shrink-0 text-red-600"
                 aria-hidden="true"
               />
               <div>
                 <p className="font-semibold">
                   {errorCount} compatibility issue
-                  {errorCount === 1 ? '' : 's'} need fixing.
+                  {errorCount === 1 ? ' needs' : 's need'} fixing.
                 </p>
                 <p className="mt-0.5 opacity-90">
                   Review the red rows in the report on the right and swap the
@@ -245,32 +146,35 @@ const PCBuilderPage = () => {
             </div>
           )}
 
+          {dropped.length > 0 && (
+            <p
+              role="status"
+              className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-800"
+            >
+              No longer on sale, so we took it out of your build: {dropped.join(', ')}.
+            </p>
+          )}
+
           {error && (
             <ErrorState
               className="mb-4"
               title="Could not run the compatibility check."
               description={error}
-              onRetry={recheckNow}
+              onRetry={check}
             />
           )}
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {SLOTS.map((slot, idx) => {
-              const filledProduct = slotProducts[slot.key];
-              return (
-                <SlotCard
-                  key={slot.key}
-                  slot={slot}
-                  product={filledProduct || null}
-                  onSelect={handleSelect}
-                  onClear={handleClear}
-                  className={cn(
-                    filledProduct && 'shadow-sm',
-                  )}
-                  style={{ animationDelay: `${idx * 60}ms` }}
-                />
-              );
-            })}
+            {SLOTS.map((slot, idx) => (
+              <SlotCard
+                key={slot.key}
+                slot={slot}
+                product={parts[slot.key]}
+                onSelect={setActiveSlot}
+                onClear={handleClear}
+                style={{ animationDelay: `${idx * 60}ms` }}
+              />
+            ))}
           </div>
 
           {/* ----- Popular picks rail -----
@@ -287,7 +191,7 @@ const PCBuilderPage = () => {
 
             <header className="relative mb-4 flex items-end justify-between gap-3">
               <div>
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-700">
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-warning-700">
                   <Flame className="h-3 w-3" /> Trending
                 </div>
                 <h2 className="mt-1.5 font-heading text-lg font-semibold text-text-primary">
@@ -299,7 +203,7 @@ const PCBuilderPage = () => {
               </div>
               <button
                 type="button"
-                onClick={loadTrending}
+                onClick={() => loadTrending()}
                 disabled={trendingLoading}
                 className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-50 px-2.5 py-1 text-[11px] font-semibold text-text-secondary transition hover:bg-surface-100 disabled:opacity-60"
                 aria-label="Refresh suggestions"
@@ -310,14 +214,14 @@ const PCBuilderPage = () => {
             </header>
 
             {trendingError && !trendingLoading && (
-              <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-                {trendingError}
+              <div className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-800">
+                Could not load suggestions.
               </div>
             )}
 
             <div className="relative">
               {trendingLoading && trending.length === 0 ? (
-                <div className="grid grid-cols-2 gap-3 lg:grid-cols-3" aria-busy="true">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3" aria-busy="true">
                   {[0, 1, 2, 3, 4, 5].map((i) => (
                     <div
                       key={i}
@@ -330,26 +234,19 @@ const PCBuilderPage = () => {
                   No popular parts right now — try browsing the catalog.
                 </div>
               ) : (
-                <ul className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+                <ul className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                   {trending.map((p) => {
-                    const thumb =
-                      p.primary_image ||
-                      p.thumbnail_url ||
-                      p.images?.[0]?.image ||
-                      null;
-                    const price = p.effective_price ?? p.discounted_price ?? p.base_price;
+                    const price = p.effective_price;
                     const brand = p.brand?.name;
                     const cat = p.category?.name;
-                    const matchingSlotKeys = slotKeysForCategorySlug(p.category?.slug);
-                    const slotKey = matchingSlotKeys.find((k) => !slots?.[k]) || matchingSlotKeys[0];
-                    const slotFilled = slots?.[slotKey];
+                    const slotFilled = slotsForCategory(p.category).every(
+                      (slot) => parts[slot.key],
+                    );
                     return (
                       <li key={p.id}>
                         <button
                           type="button"
                           onClick={() => handlePickTrending(p)}
-                          disabled={!slotKey}
-                          aria-label={`Add ${p.name} to ${cat || 'your build'}`}
                           className={cn(
                             'group relative flex h-full w-full items-center gap-3 overflow-hidden rounded-xl border bg-surface-50 p-3 text-left transition-all',
                             'hover:-translate-y-0.5 hover:border-accent-500/40 hover:shadow-md',
@@ -358,25 +255,18 @@ const PCBuilderPage = () => {
                               : 'border-emerald-500/30 hover:bg-surface',
                           )}
                         >
-                          {thumb ? (
-                            <img
-                              src={thumb}
-                              alt=""
-                              className="h-16 w-16 shrink-0 rounded-lg object-cover ring-1 ring-surface-300"
-                              loading="lazy"
-                            />
-                          ) : (
-                            <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-surface-200 text-[10px] font-semibold uppercase text-text-secondary">
-                              {cat?.[0] || '?'}
-                            </div>
-                          )}
+                          <ProductImage
+                            src={p.primary_image}
+                            category={p.category}
+                            className="h-16 w-16 shrink-0 rounded-lg object-cover ring-1 ring-surface-300"
+                          />
                           <div className="min-w-0 flex-1">
                             <div className="line-clamp-1 text-[11px] font-semibold uppercase tracking-wide text-text-secondary">
                               {cat || '—'}
                               {brand && (
                                 <>
                                   <span className="mx-1 opacity-50">·</span>
-                                  <span className="opacity-80">{brand}</span>
+                                  <span>{brand}</span>
                                 </>
                               )}
                             </div>
@@ -393,7 +283,7 @@ const PCBuilderPage = () => {
                                 className={cn(
                                   'inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide',
                                   slotFilled
-                                    ? 'bg-amber-500/15 text-amber-700'
+                                    ? 'bg-amber-500/15 text-warning-700'
                                     : 'bg-emerald-500/15 text-emerald-700',
                                 )}
                               >
@@ -429,7 +319,7 @@ const PCBuilderPage = () => {
           aria-label="Build summary"
           className="space-y-4 lg:sticky lg:top-6 lg:self-start"
         >
-          <BuildSummary onShare={handleShare} />
+          <BuildSummary onShare={() => setShareOpen(true)} />
 
           <WattageDisplay wattage={wattage} />
 
@@ -448,15 +338,16 @@ const PCBuilderPage = () => {
       {/* Modals */}
       <ComponentSelectModal
         slot={activeSlot}
-        slots={slots}
+        parts={parts}
         open={Boolean(activeSlot)}
-        onClose={handleModalClose}
+        onClose={() => setActiveSlot(null)}
         onPick={handlePicked}
       />
 
       <ShareBuildModal
         open={shareOpen}
         onClose={() => setShareOpen(false)}
+        share={() => saveBuild({ is_public: true })}
       />
     </div>
   );

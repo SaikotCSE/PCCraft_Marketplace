@@ -19,15 +19,17 @@ from django.db import models
 from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 
+from apps.common.images import WebImageField
 from apps.common.models import TimeStampedModel
+from apps.common.validators import ImageValidator
 
 
-def _category_icon_path(instance: "Category", filename: str) -> str:
+def _category_icon_path(instance: Category, filename: str) -> str:
     """Upload path: ``categories/icons/<uuid4>/<file>``."""
     return "categories/icons/%s/%s" % (uuid.uuid4().hex, filename)
 
 
-def _category_image_path(instance: "Category", filename: str) -> str:
+def _category_image_path(instance: Category, filename: str) -> str:
     """Upload path: ``categories/banners/<uuid4>/<file>``."""
     return "categories/banners/%s/%s" % (uuid.uuid4().hex, filename)
 
@@ -61,17 +63,20 @@ class Category(TimeStampedModel):
 
     description = models.TextField(_("description"), blank=True)
 
-    icon = models.ImageField(
+    icon = WebImageField(
         _("icon"),
         upload_to=_category_icon_path,
+        max_side=512,
         null=True,
         blank=True,
+        validators=[ImageValidator(max_size_mb=2)],
     )
-    image = models.ImageField(
+    image = WebImageField(
         _("banner image"),
         upload_to=_category_image_path,
         null=True,
         blank=True,
+        validators=[ImageValidator(max_size_mb=8)],
     )
 
     # Display ordering inside the parent (lower = first). Default 0 so
@@ -134,7 +139,7 @@ class Category(TimeStampedModel):
             node = node.parent
         return depth
 
-    def get_ancestors(self) -> list["Category"]:
+    def get_ancestors(self) -> list[Category]:
         """Return parent → grandparent → ... → root."""
         chain: list[Category] = []
         node = self.parent
@@ -143,9 +148,20 @@ class Category(TimeStampedModel):
             node = node.parent
         return list(reversed(chain))
 
-    def get_descendants(self) -> models.QuerySet["Category"]:
+    def get_descendants(self) -> models.QuerySet[Category]:
         """Immediate children only (one level deep)."""
         return Category.objects.filter(parent=self)
+
+    @classmethod
+    def ids_with_children(cls, slugs) -> models.QuerySet:
+        """Ids of the given active categories and of their children.
+
+        Products sit on either level, so filtering by a parent category
+        has to look at both.
+        """
+        return cls.objects.filter(
+            models.Q(slug__in=slugs) | models.Q(parent__slug__in=slugs, parent__is_active=True)
+        ).values("pk")
 
     def get_full_slug_path(self) -> str:
         """``"cpus/gaming-cpus"``-style path. Used for breadcrumbs."""

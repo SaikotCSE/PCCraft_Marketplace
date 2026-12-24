@@ -27,8 +27,8 @@ import { cn } from '@/utils/cn';
 
 const TONE_CLASSES = {
   primary: 'bg-accent-500 text-white hover:bg-accent-600 focus:ring-accent-400',
-  danger: 'bg-danger text-white hover:bg-danger/90 focus:ring-danger/40',
-  warning: 'bg-amber-500 text-white hover:bg-amber-600 focus:ring-amber-400',
+  danger: 'bg-danger-700 text-white hover:bg-danger-700/90 focus:ring-danger/40',
+  warning: 'bg-amber-700 text-white hover:bg-amber-700/90 focus:ring-amber-500',
 };
 
 const ConfirmDialog = ({
@@ -78,7 +78,7 @@ const ConfirmDialog = ({
     >
       <div className="flex gap-3">
         {!hideIcon && (
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-danger/10 text-danger">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-danger/10 text-danger-700">
             <AlertTriangle className="h-5 w-5" aria-hidden="true" />
           </div>
         )}
