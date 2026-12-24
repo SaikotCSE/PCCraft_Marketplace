@@ -1,5 +1,5 @@
 # Builds the website and serves it with Caddy, see deploy/Caddyfile.
-FROM node:22-alpine AS build
+FROM node:26-alpine AS build
 WORKDIR /site
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
